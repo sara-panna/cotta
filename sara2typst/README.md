@@ -6,7 +6,7 @@ stage0 とは独立していて、現行仕様(`fn`、`->?`、`where`、`[ ]`、
 
 ```bash
 dune build                                             # OCaml 4.14 以上と dune が必要
-./_build/default/sara2typst/sara2typst.exe prog.pn -o prog.typ
+./_build/default/sara2typst/sara2typst.exe prog.sara -o prog.typ
 typst compile prog.typ prog.pdf                        # Typst 0.13 以上(PNG / SVG も可)
 ```
 
@@ -50,8 +50,8 @@ dune build && sh sara2typst/tests/run.sh          # 期待出力との比較と�
 sh sara2typst/tests/run.sh --update               # 期待出力を書き換える
 ```
 
-`tests/*.pn` を変換して `tests/expected/*.typ` と比べます。コンパイルの確認は `uv run --with typst` で Typst の Python モジュールを使います。
-`err_*.pn` は構文エラーになることを確かめます。
+`tests/*.sara` を変換して `tests/expected/*.typ` と比べます。コンパイルの確認は `uv run --with typst` で Typst の Python モジュールを使います。
+`err_*.sara` は構文エラーになることを確かめます。
 
 ## 制約
 

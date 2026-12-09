@@ -1,16 +1,16 @@
 #!/bin/sh
 # sara2typst のテスト。リポジトリのルートで: dune build && sh sara2typst/tests/run.sh
-#   - 各 tests/*.pn を変換し、expected/*.typ と比べる(--update で書き換える)
+#   - 各 tests/*.sara を変換し、expected/*.typ と比べる(--update で書き換える)
 #   - 変換結果を Typst でコンパイルできるか確かめる(uv があるとき)
-#   - err_*.pn は構文エラー(終了コード 1、行番号つきのメッセージ)になることを確かめる
+#   - err_*.sara は構文エラー(終了コード 1、行番号つきのメッセージ)になることを確かめる
 cd "$(dirname "$0")/../.." || exit 2
 S2T=_build/default/sara2typst/sara2typst.exe
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 update=0; [ "$1" = --update ] && update=1
 ok=0; bad=0
-for f in sara2typst/tests/*.pn; do
-  name=$(basename "$f" .pn)
+for f in sara2typst/tests/*.sara; do
+  name=$(basename "$f" .sara)
   case "$name" in
     err_*)
       if "$S2T" "$f" >/dev/null 2>"$TMP/err"; then

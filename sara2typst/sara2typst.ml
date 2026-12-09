@@ -1,6 +1,6 @@
 (* sara2typst -- さらさら記法を Typst に変換する(紙面記法の清書)
 
-   使い方: sara2typst [オプション] ファイル.pn     (ファイル名が - なら標準入力)
+   使い方: sara2typst [オプション] ファイル.sara     (ファイル名が - なら標準入力)
      -o 出力.typ     出力先(省くと標準出力)
      --page 用紙     ページ設定。auto(既定、内容にあわせた大きさ)か a4 など
      --font 名前     先頭に足すフォント(複数可)
@@ -10,7 +10,7 @@
 
 let usage () =
   prerr_endline
-    "使い方: sara2typst [-o 出力.typ] [--page auto|a4] [--font 名前] [--bare] [--no-prelude] ファイル.pn\n\
+    "使い方: sara2typst [-o 出力.typ] [--page auto|a4] [--font 名前] [--bare] [--no-prelude] ファイル.sara\n\
     \        sara2typst --prelude";
   exit 2
 

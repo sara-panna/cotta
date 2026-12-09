@@ -8,3 +8,5 @@
 - `reference/`: 旧実装の参考(Python 製 pipec v3.1)
 
 記法は `sara-notation`、実装の仕様は `sara-lang` にあります。
+
+ソースファイルの拡張子は `.sara` です(以前は `.pn`)。各ツールはファイルの拡張子を見ないので、古い `.pn` も読めます。

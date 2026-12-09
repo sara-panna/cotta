@@ -1,9 +1,9 @@
 #!/bin/sh
 # sara2c の差分テスト。リポジトリのルートで: dune build && sh sara2c/tests/run.sh
-#   - 各 tests/*.pn を stage0 のインタプリタで実行した結果と、
+#   - 各 tests/*.sara を stage0 のインタプリタで実行した結果と、
 #     sara2c で C23 に変換して gcc / clang でビルドした結果を比べる(標準出力・エラー出力・終了コード)。
 #   - 正常終了するものは PN_STATS=1 で live=0(メモリを残さない)も確かめる。
-#   - err_stack.pn だけは、インタプリタ側が OCaml のスタックあふれでセグフォルトするので、
+#   - err_stack.sara だけは、インタプリタ側が OCaml のスタックあふれでセグフォルトするので、
 #     期待する出力を直接書いてある。
 cd "$(dirname "$0")/../.." || exit 2
 PN=_build/default/stage0/pn.exe
@@ -13,8 +13,8 @@ trap 'rm -rf "$TMP"' EXIT
 ok=0; bad=0
 for cc in gcc clang; do
   command -v "$cc" >/dev/null 2>&1 || { echo "skip: $cc がありません"; continue; }
-  for f in sara2c/tests/*.pn; do
-    name=$(basename "$f" .pn)
+  for f in sara2c/tests/*.sara; do
+    name=$(basename "$f" .sara)
     if [ "$name" = err_stack ]; then
       want_out=""; want_err="実行時エラー: スタックがあふれました"; want_code=1
     else

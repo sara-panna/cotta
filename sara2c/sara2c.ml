@@ -1,10 +1,10 @@
 (* sara2c -- さらさら記法を ISO C23 に変換するコンパイラ(さらに C)
 
-   使い方: sara2c [-o 出力.c] ファイル.pn
+   使い方: sara2c [-o 出力.c] ファイル.sara
            出力先を省くと標準出力に書く。出力はランタイム込みの単体の C ファイル。 *)
 
 let usage () =
-  prerr_endline "使い方: sara2c [-o 出力.c] ファイル.pn";
+  prerr_endline "使い方: sara2c [-o 出力.c] ファイル.sara";
   exit 2
 
 let () =

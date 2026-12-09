@@ -6,7 +6,7 @@ stage0 の字句・構文解析と Core への展開(`../stage0`)を使い、Cor
 
 ```bash
 dune build                                              # OCaml 4.14 以上と dune が必要
-./_build/default/sara2c/sara2c.exe prog.pn -o prog.c    # 変換
+./_build/default/sara2c/sara2c.exe prog.sara -o prog.c    # 変換
 cc -std=c2x -O2 prog.c -o prog                          # gcc 13 以上 / clang 18 以上
 PN_STATS=1 ./prog                                       # main の値と、確保・解放・live を表示
 ```
@@ -32,7 +32,7 @@ PN_STATS=1 ./prog                                       # main の値と、確�
 dune build && sh sara2c/tests/run.sh
 ```
 
-`tests/*.pn` をインタプリタで実行した結果(標準出力、エラー出力、終了コード)と、sara2c で変換して gcc / clang でビルドした結果を比べます。`-Wall -Wextra -pedantic -Werror` で警告なしにビルドできること、正常終了する例で `live=0` になることも確かめます。
+`tests/*.sara` をインタプリタで実行した結果(標準出力、エラー出力、終了コード)と、sara2c で変換して gcc / clang でビルドした結果を比べます。`-Wall -Wextra -pedantic -Werror` で警告なしにビルドできること、正常終了する例で `live=0` になることも確かめます。
 
 ## 制約
 
