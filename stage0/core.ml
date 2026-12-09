@@ -7,7 +7,8 @@
    - 射影の番号は 0 始まり(PN の ① は proj 0)
    - 比較の演算は Up () か Down () を返す
    - Switch は Up / Down などのタグで分ける。Dispatch は、rec の組(相互再帰)で
-     「どの仲間か」を整数の番号で選ぶ。タグと番号は別のもの *)
+     「どの仲間か」を整数の番号で選ぶ。タグと番号は別のもの
+   - 番号は 1 始まり(Up = 1, Down = 2 も同じ)。左上を原点にして、右へ、下へ増える *)
 
 type const =
   | Int of int64
@@ -25,7 +26,7 @@ type core =
   | Tuple of core list
   | Inject of int * core                   (* タグ, 中身 *)
   | Switch of core * arm list
-  | Dispatch of core * (int * core) list   (* 番号の式, (仲間の番号, 本体) *)
+  | Dispatch of core * (int * core) list   (* 番号の式, (仲間の番号(1 始まり), 本体) *)
   | Proj of int * core
   | Lam of string * core                   (* 引数, 本体 *)
   | Rec of string * string * core          (* 自分の名前, 引数, 本体 *)
