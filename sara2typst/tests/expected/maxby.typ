@@ -85,6 +85,6 @@
 #show regex("\p{Han}+"): set text(baseline: 1.47pt)
 
 #sara-sig($ "maxBy" ( k colon A arrow.r.double "Int" ) colon ( A bar.v A ) arrow.r.double A $)
-#sara-def($ "maxBy" k colon.eq & hole arr ( ( "①" arr k ) < ( "②" arr k ) ) class("closing", "?") arr rail("T", "F", "②", "①") $)
+#sara-def($ "maxBy" k colon.eq & hole arr ( ( "①" arr k ) < ( "②" arr k ) ) class("closing", "?") arr rail(bb(T), bb(F), "②", "①") $)
 #sara-sig($ "maximumBy?" ( k colon A arrow.r.double "Int" ) colon A^* arrow.r.double A class("binary", "+|") "()" $)
-#sara-def($ "maximumBy?" k colon.eq & hole arr "(:)?" arr rail("T", "F", hole arr roof("↗", "maxBy" thin k, "") arr "inU", hole arr "inD") $)
+#sara-def($ "maximumBy?" k colon.eq & hole arr "(:)?" arr rail(bb(T), bb(F), hole arr roof("↗", "maxBy" thin k, "") arr "inU", hole arr "inD") $)

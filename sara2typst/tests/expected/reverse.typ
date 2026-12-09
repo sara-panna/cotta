@@ -88,5 +88,5 @@
 #sara-sig($ "reverse" colon A^* arrow.r.double A^* $)
 #sara-def($ "reverse" colon.eq & hole arr "rev" thin chevron.l chevron.r $)
 #sara-sig($ "rec" "rev" colon A^* arrow.r.double A^* arrow.r.double A^* $)
-#sara-def($ "rec" "rev" "acc" colon.eq & hole \ & arr "(:)?" \ & arr rail("T#List" ( h bar.v t ), "F#Empty", t arr "rev" thin ( bundle(h; "acc";) arr "(:)" ), "acc") $)
+#sara-def($ "rec" "rev" "acc" colon.eq & hole \ & arr "(:)?" \ & arr rail("List" ( h bar.v t ), "Empty", t arr "rev" thin ( bundle(h; "acc";) arr "(:)" ), "acc") $)
 #sara-def($ "reverse2" colon.eq & hole arr roof("↗", class("normal", arrow.t.b) arr "(:)", chevron.l chevron.r) $)

@@ -198,11 +198,12 @@ and branch cs =
     | _ -> false
   in
   if arms_two_rail then begin
-    (* 札: T / F に # のメモと、中身の名前を添える *)
+    (* 札: 𝕋 / 𝔽(メモがあればその代わりにメモ)に、中身の名前を添える *)
     let label p =
       let tag, memo = match p with Memo (n, m) | App (Memo (n, m), _) -> (n, Some m) | p -> ((match head_tag p with Some n -> n | None -> ""), None) in
-      let letter = if tag = "Up" then "T" else "F" in
-      let s = q (letter ^ match memo with Some m -> "#" ^ m | None -> "") in
+      (* 二重線の 𝕋 / 𝔽。#メモがあれば、手書きと同じく 𝕋 / 𝔽 の代わりにメモを書く *)
+      let letter = if tag = "Up" then "bb(T)" else "bb(F)" in
+      let s = match memo with Some m -> q m | None -> letter in
       match p with App (_, arg) -> s ^ " " ^ ex ~pat:true arg | _ -> s
     in
     let find tag =
