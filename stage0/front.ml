@@ -408,7 +408,7 @@ let rec uses_input = function
       uses_input fallback
       || List.exists (fun (t, b, _) -> uses_input t || uses_input b) clauses
 
-let nil = Inject (down, Unit)
+let nil = Inject (tag2, Unit)
 
 module Names = Set.Make (String)
 
@@ -418,7 +418,7 @@ let rec lower scope input line = function
   | Dot (e, i) -> Proj (i, lower scope input line e)
   | Name (("inU" | "inD") as t, _) ->
       let x = fresh "x" in
-      Lam (x, Inject ((if t = "inU" then up else down), Var x))
+      Lam (x, Inject ((if t = "inU" then tag1 else tag2), Var x))
   | Name (x, l) ->
       if not (Names.mem x scope) then
         error l (x ^ " はまだ定義されていません");
@@ -428,11 +428,11 @@ let rec lower scope input line = function
   | Pair es -> Tuple (List.map (lower scope input line) es)
   | ListLit es ->
       List.fold_right
-        (fun e t -> Inject (up, Tuple [ lower scope input line e; t ]))
+        (fun e t -> Inject (tag1, Tuple [ lower scope input line e; t ]))
         es nil
   | ConsFn ->
       let p = fresh "p" in
-      Lam (p, Inject (up, Var p))
+      Lam (p, Inject (tag1, Var p))
   | ConsTest ->
       (* リストはもともと Up (先頭, 残り) か Down () *)
       let x = fresh "x" in
@@ -458,8 +458,8 @@ let rec lower scope input line = function
       List.fold_right
         (fun (test, body, l) rest ->
           Switch (lower scope input l test,
-            [ { tag = up; name = "Up"; bind = fresh "u"; body = lower scope input l body };
-              { tag = down; name = "Down"; bind = fresh "u"; body = rest } ]))
+            [ { tag = tag1; name = "Up"; bind = fresh "u"; body = lower scope input l body };
+              { tag = tag2; name = "Down"; bind = fresh "u"; body = rest } ]))
         clauses
         (lower scope input line fallback)
 
@@ -470,8 +470,8 @@ and need input line =
 
 and condition scope x line test =
   Switch (lower scope (Some x) line test,
-    [ { tag = up; name = "Up"; bind = fresh "u"; body = Inject (up, Var x) };
-      { tag = down; name = "Down"; bind = fresh "u"; body = Inject (down, Var x) } ])
+    [ { tag = tag1; name = "Up"; bind = fresh "u"; body = Inject (tag1, Var x) };
+      { tag = tag2; name = "Down"; bind = fresh "u"; body = Inject (tag2, Var x) } ])
 
 (* パイプの1段。x が手前から流れてきた値 *)
 and stage scope x line = function
@@ -493,7 +493,7 @@ and stage scope x line = function
         { tag; name; bind = payload;
           body = wrap (lower scope' (Some payload) line body) }
       in
-      Switch (Var x, [ arm up "Up" u; arm down "Down" d ])
+      Switch (Var x, [ arm tag1 "Up" u; arm tag2 "Down" d ])
   | Cond (test, l) ->
       if not (uses_input test) then error l ("条件の中で _ を使っていません。x -> (_ = 0)? のように調べる値を流すか、"
                  ^ "{ (x = 0)? -> ... ; else -> ... } のガードを使ってください");

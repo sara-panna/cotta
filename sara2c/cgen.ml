@@ -175,8 +175,8 @@ let rec expr g fc env (e : core) : string =
       emit fc "pn_val %s = pn_tuple(%d, (pn_val[]){ %s });" t (List.length ts)
         (String.concat ", " ts);
       t
-  | Inject (tag, Unit) when tag = up -> "pn_up0"
-  | Inject (tag, Unit) when tag = down -> "pn_down0"
+  | Inject (tag, Unit) when tag = tag1 -> "pn_tag1_unit"
+  | Inject (tag, Unit) when tag = tag2 -> "pn_tag2_unit"
   | Inject (tag, p) ->
       let tp = expr g fc env p in
       let t = fresh g "t" in
@@ -287,10 +287,10 @@ and switch g fc env ~tail s arms : string =
   let find t = List.find_opt (fun a -> a.tag = t) arms in
   let builtin =
     List.for_all
-      (fun (a : arm) -> (a.tag = up && a.name = "Up") || (a.tag = down && a.name = "Down"))
+      (fun (a : arm) -> (a.tag = tag1 && a.name = "Up") || (a.tag = tag2 && a.name = "Down"))
       arms
   in
-  (match (builtin, arms, find up, find down) with
+  (match (builtin, arms, find tag1, find tag2) with
    | true, [ _; _ ], Some u, Some d ->
        emit fc "if (%s) {" cond;
        indented (fun () -> arm_body ~brk:false u);
@@ -299,7 +299,7 @@ and switch g fc env ~tail s arms : string =
        emit fc "}"
    | _ ->
        let label =
-         if builtin then (fun a -> if a.tag = up then "上" else "下")
+         if builtin then (fun a -> if a.tag = tag1 then "上" else "下")
          else member_labels g arms
        in
        emit fc "switch (%s) {" tag_expr;
@@ -395,7 +395,7 @@ let generate ~(source : string) (defs : def list) : string =
   add (Printf.sprintf "/* sara2c が %s から生成した ISO C23 のコード */\n" source);
   add "/* ビルド: cc -std=c2x -O2 prog.c -o prog */\n\n";
   add Runtime.header;
-  add "\n/* 上と下: Up / Down のタグの別名 */\nenum : uint8_t { 上 = PN_UP, 下 = PN_DOWN };\n";
+  add "\n/* Up と Down(1 番目と 2 番目の構成子)の名前。上と下は、その別名 */\nenum : uint8_t { PN_UP = PN_TAG_1, PN_DOWN = PN_TAG_2 };\nenum : uint8_t { 上 = PN_UP, 下 = PN_DOWN };\n";
   add "\n/* ---- 定数と大域変数 ---- */\n";
   Buffer.add_buffer b g.const_decls;
   Buffer.add_buffer b global_decls;

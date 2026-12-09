@@ -38,8 +38,10 @@ and arm = { tag : int; name : string; bind : string; body : core }
 
 type def = { name : string; value : core }
 
-let up = 1
-let down = 2
+(* 和の構成子のタグは、構成子の位置(1 始まり)。コンパイラが自分で作る2択(比較、条件、->? など)は、
+   1 番目(成り立つ。Up)と 2 番目(成り立たない。Down)を使う。名前ではなく位置の約束 *)
+let tag1 = 1
+let tag2 = 2
 
 let prim_name = function
   | Add -> "add" | Sub -> "sub" | Mul -> "mul" | Div -> "div" | Mod -> "mod"
@@ -128,7 +130,7 @@ exception Runtime_error of string
 
 let fail msg = raise (Runtime_error msg)
 
-let truth b = VInject ((if b then up else down), VUnit)
+let truth b = VInject ((if b then tag1 else tag2), VUnit)
 
 let overflow () = fail "整数があふれました"
 
@@ -210,8 +212,8 @@ let run (defs : def list) =
 (* Up (先頭, 残り) が Down () まで続くものは <...> と表示する *)
 let rec show v =
   let rec items acc = function
-    | VInject (tag, VTuple [| h; t |]) when tag = up -> items (h :: acc) t
-    | VInject (tag, VUnit) when tag = down -> Some (List.rev acc)
+    | VInject (tag, VTuple [| h; t |]) when tag = tag1 -> items (h :: acc) t
+    | VInject (tag, VUnit) when tag = tag2 -> Some (List.rev acc)
     | _ -> None
   in
   match v with
@@ -224,5 +226,5 @@ let rec show v =
   | VInject (t, p) ->
       (match items [] v with
        | Some xs -> "<" ^ String.concat ", " (List.map show xs) ^ ">"
-       | None -> (if t = up then "Up " else "Down ") ^ show p)
+       | None -> (if t = tag1 then "Up " else "Down ") ^ show p)
 

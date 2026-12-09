@@ -4,9 +4,11 @@
  *   - 変数を使うときは pn_dup、使い終わったら pn_drop。
  *   - 関数に渡した引数と、関数が返す値は「所有」している(受け取った側が drop する)。
  *   - 末尾呼び出しはトランポリンで行うので、末尾再帰はスタックを積まない。
- *   - 定数と unit / Up () / Down () は不滅(rc = PN_IMMORTAL)で、dup / drop は何もしない。
+ *   - 定数と unit / 1 番目の構成子 () / 2 番目の構成子 () は不滅(rc = PN_IMMORTAL)で、dup / drop は何もしない。
  * 値の約束は stage0 のインタプリタ(core.ml)と同じ:
- *   Up はタグ 1、Down はタグ 2(0 はどのタグでもない)、リストは Up (先頭, 残り) か Down ()。
+ *   和のタグは構成子の位置(1 始まり)。0 はどのタグでもない。
+ *   比較の結果などは、1 番目(成り立つ。Up)か 2 番目(成り立たない。Down)。
+ *   リストは 1 番目の (先頭, 残り) か 2 番目の ()。
  */
 #ifndef PN_RT_H
 #define PN_RT_H
@@ -46,8 +48,8 @@ typedef pn_obj *pn_val;
 /* clo は呼ばれた関数自身(借用)、arg は引数(所有) */
 typedef pn_val (*pn_fn)(pn_obj *clo, pn_val arg);
 
-/* Up / Down のタグ。値は core.ml の up / down と同じ */
-enum : uint8_t { PN_UP = 1, PN_DOWN = 2 };
+/* 和の構成子のタグは、位置(1 始まり)。値は core.ml の tag1 / tag2 と同じ。名前(Up など)は、生成するコードが付ける */
+enum : uint8_t { PN_TAG_INVALID = 0, PN_TAG_1 = 1, PN_TAG_2 = 2 };
 
 enum pn_kind : uint8_t { PN_INT, PN_STR, PN_UNIT, PN_TUPLE, PN_INJECT, PN_FUN };
 
@@ -68,8 +70,8 @@ static_assert(sizeof(void *) >= 4, "pointer size");
 static uint64_t pn_allocs;
 static uint64_t pn_frees;
 static pn_val pn_unit;
-static pn_val pn_up0;   /* Up ()   */
-static pn_val pn_down0; /* Down () */
+static pn_val pn_tag1_unit; /* 1 番目の構成子 () */
+static pn_val pn_tag2_unit; /* 2 番目の構成子 () */
 
 [[noreturn]] static void pn_fail(const char *msg) {
   fflush(stdout);
@@ -288,8 +290,8 @@ PN_API bool pn_lt_b(pn_val a, pn_val b) {
   return r;
 }
 
-PN_API pn_val pn_eq(pn_val a, pn_val b) { return pn_eq_b(a, b) ? pn_up0 : pn_down0; }
-PN_API pn_val pn_lt(pn_val a, pn_val b) { return pn_lt_b(a, b) ? pn_up0 : pn_down0; }
+PN_API pn_val pn_eq(pn_val a, pn_val b) { return pn_eq_b(a, b) ? pn_tag1_unit : pn_tag2_unit; }
+PN_API pn_val pn_lt(pn_val a, pn_val b) { return pn_lt_b(a, b) ? pn_tag1_unit : pn_tag2_unit; }
 
 /* ---- 表示(stage0 の Core.show と同じ書式) ---- */
 
@@ -309,12 +311,12 @@ PN_API void pn_show_str(FILE *o, pn_val v) {
   fputc('"', o);
 }
 
-/* Up (先頭, 残り) が Down () まで続くか */
+/* 1 番目の (先頭, 残り) が 2 番目の () まで続くか */
 PN_API bool pn_is_list(pn_val v) {
   for (;;) {
     if (v->kind != PN_INJECT) return false;
-    if (v->tag == PN_DOWN) return v->f[0]->kind == PN_UNIT;
-    if (v->tag != PN_UP) return false;
+    if (v->tag == PN_TAG_2) return v->f[0]->kind == PN_UNIT;
+    if (v->tag != PN_TAG_1) return false;
     pn_val p = v->f[0];
     if (p->kind != PN_TUPLE || p->n != 2) return false;
     v = p->f[1];
@@ -339,7 +341,7 @@ PN_API void pn_show(FILE *o, pn_val v) {
       if (pn_is_list(v)) {
         fputc('<', o);
         bool first = true;
-        while (v->tag == PN_UP) {
+        while (v->tag == PN_TAG_1) {
           if (!first) fputs(", ", o);
           first = false;
           pn_show(o, v->f[0]->f[0]);
@@ -347,7 +349,8 @@ PN_API void pn_show(FILE *o, pn_val v) {
         }
         fputc('>', o);
       } else {
-        fputs(v->tag == PN_UP ? "Up " : "Down ", o);
+        /* 表示だけは、名前を決め打ちしている(名前の表を C に出すまでの暫定) */
+        fputs(v->tag == PN_TAG_1 ? "Up " : "Down ", o);
         pn_show(o, v->f[0]);
       }
       break;
@@ -384,8 +387,8 @@ PN_API void pn_init(void) {
   sigaction(SIGSEGV, &sa, nullptr);
 #endif
   pn_unit = pn_immortal(pn_alloc(PN_UNIT, 0));
-  pn_up0 = pn_immortal(pn_inject(PN_UP, pn_unit));
-  pn_down0 = pn_immortal(pn_inject(PN_DOWN, pn_unit));
+  pn_tag1_unit = pn_immortal(pn_inject(PN_TAG_1, pn_unit));
+  pn_tag2_unit = pn_immortal(pn_inject(PN_TAG_2, pn_unit));
 }
 
 /* PN_STATS=1 で確保・解放・live を表示する(そのとき live が 0 でなければ終了コード 2) */
