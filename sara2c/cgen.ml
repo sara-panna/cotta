@@ -29,7 +29,7 @@ let rec fv = function
         (fun acc a -> S.union acc (S.remove a.bind (fv a.body)))
         (fv s) arms
   | Dispatch (s, arms) ->
-      List.fold_left (fun acc (_, b) -> S.union acc (fv b)) (fv s) arms
+      List.fold_left (fun acc (_, _, b) -> S.union acc (fv b)) (fv s) arms
   | Lam (x, b) -> S.remove x (fv b)
   | Rec (self, x, b) -> S.remove self (S.remove x (fv b))
 
@@ -41,6 +41,7 @@ type g = {
   const_decls : Buffer.t;
   const_inits : Buffer.t;
   protos : Buffer.t;
+  members : Buffer.t; (* rec の組の仲間の番号の名前 *)
   fns : Buffer.t;
   mutable globals : (string * string) list; (* 定義の名前 → C の名前 *)
 }
@@ -259,9 +260,19 @@ and dispatch g fc env ~tail s arms : string =
   let r = fresh g "r" in
   if not tail then emit fc "pn_val %s = nullptr;" r;
   emit fc "switch (pn_index(%s)) {" ts;
+  (* 仲間の名前を、番号の名前にする。C の名前にならない字を含むときは、番号だけにする *)
+  let ident_ok n =
+    n <> ""
+    && (match n.[0] with '0' .. '9' -> false | _ -> true)
+    && String.for_all (function 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true | _ -> false) n
+  in
+  let label (i, n, _) = if ident_ok n then "仲間_" ^ n else Printf.sprintf "仲間_%d" i in
+  Buffer.add_string g.members
+    (Printf.sprintf "enum : uint32_t { %s };\n"
+       (String.concat ", " (List.map (fun ((i, _, _) as a) -> Printf.sprintf "%s = %d" (label a) i) arms)));
   List.iter
-    (fun (i, body) ->
-      emit fc "case %d: {" i;
+    (fun ((_, _, body) as a) ->
+      emit fc "case %s: {" (label a);
       fc.ind <- fc.ind + 1;
       emit fc "pn_drop(%s);" ts;
       if tail then tail_expr g fc env body
@@ -331,6 +342,7 @@ let generate ~(source : string) (defs : def list) : string =
       const_decls = Buffer.create 256;
       const_inits = Buffer.create 256;
       protos = Buffer.create 256;
+      members = Buffer.create 256;
       fns = Buffer.create 4096;
       globals = [];
     }
@@ -361,6 +373,8 @@ let generate ~(source : string) (defs : def list) : string =
   add "\n/* ---- 定数と大域変数 ---- */\n";
   Buffer.add_buffer b g.const_decls;
   Buffer.add_buffer b global_decls;
+  add "\n/* ---- rec の組の仲間の番号 ---- */\n";
+  Buffer.add_buffer b g.members;
   add "\n/* ---- 関数 ---- */\n";
   Buffer.add_buffer b g.protos;
   add "\n";

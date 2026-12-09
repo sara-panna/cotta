@@ -523,7 +523,7 @@ let lower_group scope (ds : definition list) : Core.def list =
           Let (m.dname, wrapper j mm, k))
         (List.mapi (fun j m -> (j, m)) members) body
     in
-    (i + 1, body)
+    (i + 1, d.dname, body)
   in
   let merged =
     Rec (group, param, Dispatch (Proj (0, Var param), List.mapi arm members))

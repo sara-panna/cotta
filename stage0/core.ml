@@ -26,7 +26,8 @@ type core =
   | Tuple of core list
   | Inject of int * core                   (* タグ, 中身 *)
   | Switch of core * arm list
-  | Dispatch of core * (int * core) list   (* 番号の式, (仲間の番号(1 始まり), 本体) *)
+  | Dispatch of core * (int * string * core) list
+      (* 番号の式, (仲間の番号(1 始まり), 仲間の名前, 本体)。名前は読み手向けの札で、評価には使わない *)
   | Proj of int * core
   | Lam of string * core                   (* 引数, 本体 *)
   | Rec of string * string * core          (* 自分の名前, 引数, 本体 *)
@@ -75,7 +76,8 @@ let rec to_sexp = function
   | Switch (s, arms) -> node "switch" (to_sexp s :: List.map arm_to_sexp arms)
   | Dispatch (s, arms) ->
       node "dispatch"
-        (to_sexp s :: List.map (fun (i, b) -> List [ num i; to_sexp b ]) arms)
+        (to_sexp s
+         :: List.map (fun (i, n, b) -> List [ num i; Atom n; to_sexp b ]) arms)
   | Proj (i, t) -> node "proj" [ num i; to_sexp t ]
   | Lam (x, b) -> node "lam" [ Atom x; to_sexp b ]
   | Rec (self, x, b) -> node "rec" [ Atom self; Atom x; to_sexp b ]
@@ -189,8 +191,8 @@ let rec eval env = function
   | Dispatch (s, arms) ->
       (match eval env s with
        | VInt n ->
-           (match List.find_opt (fun (i, _) -> Int64.of_int i = n) arms with
-            | Some (_, body) -> eval env body
+           (match List.find_opt (fun (i, _, _) -> Int64.of_int i = n) arms with
+            | Some (_, _, body) -> eval env body
             | None -> fail "合う仲間がありません")
        | _ -> fail "番号のない値では選べません")
   | Proj (i, t) ->
