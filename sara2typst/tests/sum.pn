@@ -1,0 +1,7 @@
+type Annotation A := Value A +| ZeroMark +| Missing +| Unannotated;
+
+ann -> { Value(Plain(s)) |-> s ;
+         Value(Annotated(base: b | kind: .Ruby)) |-> b ;
+         ZeroMark |-> "無標" ;
+         Missing |-> "欠損" ;
+         Unannotated |-> "未注釈" };

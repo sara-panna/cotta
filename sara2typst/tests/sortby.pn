@@ -1,0 +1,10 @@
+rec sortBy : (A => Int) => A* => A*;
+rec sortBy k := _ -> (:)? -> {
+  Up(p | rest) |->
+       rest -> partition ( (_ -> k) < (p -> k) )?
+            -> ( _.kept    -> sortBy k
+               | <p>
+               | _.dropped -> sortBy k )
+            -> (① ++ ② ++ ③) ;
+  Down |-> <>
+};

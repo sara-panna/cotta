@@ -1,0 +1,13 @@
+type Stream A := Empty +| Cons ( head: A | tail: (() => Stream A) );
+
+rec from : Int => Stream Int;
+rec from n := ( head: n | tail: [ (n + 1) -> from ] ) -> Cons;
+
+head2? : Stream A => A +| ();
+head2? := _ -> {
+  Empty |-> _ -> inD;
+  Cons(head: _ | tail: t) |-> (() -> t) -> {
+    Empty |-> _ -> inD;
+    Cons(head: h2 | tail: _) |-> h2 -> inU
+  }
+};

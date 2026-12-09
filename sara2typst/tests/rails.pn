@@ -1,0 +1,10 @@
+(* ->? でレールのまま進める *)
+run : Str => Str +| ParseErr +| EvalErr +| ShowErr;
+run := _ ->? parse ->? eval ->? show;
+
+inRange := x -> ∈ [0, 10)? -> inU;
+evens := xs -> keep (_ mod 2 = 0)?;
+msg := f"error: {msg}";
+typed := x -> : A* -> f;
+addWeighted := fn [ (x | y) |-> (x * 2) + y ];
+slice := s -> slice? (.start + 1 ..= .end - 1);

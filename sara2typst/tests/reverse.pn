@@ -1,0 +1,8 @@
+(* リストの反転 *)
+reverse : A* => A*;
+reverse := _ -> rev <>;
+
+rec rev : A* => A* => A*;
+rec rev acc := _ -> (:)? -> { Up#List(h | t) |-> t -> rev ((h | acc) -> (:)) ; Down#Empty |-> acc };
+
+reverse2 := _ -> <> /[ 上下 -> (:) ];
