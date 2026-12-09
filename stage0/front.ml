@@ -141,7 +141,8 @@ type definition = {
 }
 
 type item =
-  | Signature of string * string option  (* 名前, 結果の型(=> の右が型の名前ひとつのときだけ) *)
+  | Signature of string * string option list
+      (* 名前, => で区切った各部分の型(型の名前ひとつのときだけ Some)。最後が結果、それより前が引数 *)
   | Group of bool * definition list  (* rec か, 定義の組 *)
   | Type of string * string list     (* type 宣言(登録は読んだ時点で済んでいる) *)
   | Alias of string                  (* 別名の定義(同上) *)
@@ -378,16 +379,18 @@ let program (toks : (token * int) array) : item list =
       let item =
         match peek st, peek2 st with
         | NAME n, SYM ":" ->
-            (* 署名は読み飛ばすが、最後の => の右が名前ひとつなら、結果の型として覚える *)
-            let last = ref [] in
+            (* 署名は => で区切って、各部分が名前ひとつなら、その型として覚える(あとで型の検査に使う) *)
+            advance st; advance st;
+            let segs = ref [] and cur = ref [] in
             while peek st <> SYM ";" && peek st <> EOF do
               (match peek st with
-               | SYM "=>" -> last := []
-               | NAME t -> last := !last @ [ t ]
-               | _ -> last := !last @ [ "" ]);
+               | SYM "=>" -> segs := !cur :: !segs; cur := []
+               | NAME t -> cur := !cur @ [ t ]
+               | _ -> cur := !cur @ [ "" ]);
               advance st
             done;
-            Signature (n, (match !last with [ t ] when t <> "" -> Some t | _ -> None))
+            segs := !cur :: !segs;
+            Signature (n, List.rev_map (function [ t ] when t <> "" -> Some t | _ -> None) !segs)
         | NAME s, SYM "->" when (not is_rec) && peek3 st = NAME "usetype" ->
             let l = line st in
             advance st; advance st; advance st;
@@ -458,6 +461,12 @@ module Names = Set.Make (String)
 let expected : string option ref = ref None
 let result_sums : (string * string) list ref = ref []
 
+(* 引数の型(署名の => の左)。引数の名前(Core の変数名)から和の名前。
+   パイプの最初の段の分岐は、流れてくる値の型(flow)を、枝の名前を決める手がかりにする *)
+let arg_sums : (string * string list) list ref = ref []   (* 定義の名前 → 引数ごとの型(宣言した和だけ。他は "") *)
+let arg_types : (string * string) list ref = ref []        (* 変数名 → 和の名前 *)
+let flow : string option ref = ref None
+
 let with_exp e f =
   let old = !expected in
   expected := e;
@@ -523,12 +532,26 @@ and lower_t scope input line = function
   | Pipe (head, stages) ->
       let exp = !expected in
       let n = List.length stages in
+      (* 最初の段に流れてくる値の型: 頭が引数(_ か引数の名前)で、その型が署名にあるとき *)
+      let head_type =
+        match head with
+        | Hole -> Option.bind input (fun x -> List.assoc_opt x !arg_types)
+        | Name (v, _) when Names.mem v scope -> List.assoc_opt v !arg_types
+        | _ -> None
+      in
       let _, v =
         List.fold_left
           (fun (i, value) (s, l) ->
             let x = fresh "x" in
-            (* 最後の段だけが結果の位置 *)
-            (i + 1, Let (x, value, with_exp (if i = n then exp else None) (fun () -> stage scope x l s))))
+            (* 最後の段だけが結果の位置。最初の段だけが、頭の型を知っている *)
+            let old = !flow in
+            flow := (if i = 1 then head_type else None);
+            let r =
+              try with_exp (if i = n then exp else None) (fun () -> stage scope x l s)
+              with ex -> flow := old; raise ex
+            in
+            flow := old;
+            (i + 1, Let (x, value, r)))
           (1, with_exp None (fun () -> lower scope input line head))
           stages
       in
@@ -558,6 +581,10 @@ and stage scope x line = function
   | Branch arms ->
       let arm tag name { names; body } =
         let payload = fresh "b" in
+        (* 枝の中で束縛した名前は、引数と同じ名前でも別物 *)
+        let saved = !arg_types in
+        arg_types := List.filter (fun (v, _) -> not (List.mem v names)) saved;
+        Fun.protect ~finally:(fun () -> arg_types := saved) @@ fun () ->
         let scope', wrap =
           match names with
           | [] -> scope, (fun k -> k)
@@ -594,10 +621,16 @@ and stage scope x line = function
           None cands
         |> Option.value ~default:[]
       in
+      let flowing = !flow in
       let sum =
-        match common with
-        | [ s ] -> s
-        | ss ->
+        match flowing, common with
+        | Some f, _ when not (List.mem f common) ->
+            let n = (match cands with (n, _, _, _) :: _ -> n | [] -> "") in
+            error line
+              (n ^ " などの枝は、流れてくる値の型 " ^ f ^ " の構成子ではありません(署名の引数の型は " ^ f ^ ")")
+        | Some f, _ -> f
+        | None, [ s ] -> s
+        | None, ss ->
             (match !Prelude.prefer with
              | Some p when List.mem p ss -> p
              | _ ->
@@ -646,6 +679,20 @@ let lambdas args body = List.fold_right (fun a b -> Lam (a, b)) args body
 
 let body_of scope d args input =
   let scope = List.fold_left (fun s a -> Names.add a s) scope args in
+  (* 署名の引数の型を、引数の名前に結びつける。引数は、(引数の名前 @ 流れてくる値)の順 *)
+  let types =
+    match List.assoc_opt d.dname !arg_sums with
+    | Some ts ->
+        List.concat
+          (List.mapi
+             (fun i a -> match List.nth_opt ts i with Some t when t <> "" -> [ (a, t) ] | _ -> [])
+             args)
+    | None -> []
+  in
+  let saved = !arg_types and saved_flow = !flow in
+  arg_types := types;
+  flow := None;
+  Fun.protect ~finally:(fun () -> arg_types := saved; flow := saved_flow) @@ fun () ->
   with_exp (List.assoc_opt d.dname !result_sums) (fun () -> lower scope input d.line d.rhs)
 
 let lower_single scope is_rec d : Core.def =
@@ -720,7 +767,18 @@ let compile (src : string) : Core.def list =
   result_sums :=
     List.filter_map
       (function
-        | Signature (n, Some t) when List.mem t (Prelude.sums ()) -> Some (n, t)
+        | Signature (n, segs) ->
+            (match List.rev segs with
+             | Some t :: _ when List.mem t (Prelude.sums ()) -> Some (n, t)
+             | _ -> None)
+        | _ -> None)
+      items;
+  arg_sums :=
+    List.filter_map
+      (function
+        | Signature (n, segs) ->
+            let args = List.filteri (fun i _ -> i < List.length segs - 1) segs in
+            Some (n, List.map (function Some t when List.mem t (Prelude.sums ()) -> t | _ -> "") args)
         | _ -> None)
       items;
   Prelude.prefer := None;
