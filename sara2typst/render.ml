@@ -39,7 +39,7 @@ let width s =
   !w
 
 let rec vlen = function
-  | Hole | Nth _ | Unit | ConsFn | Transpose | Swap | Empty -> 1
+  | Hole | Nth _ | Circled _ | Unit | ConsFn | Transpose | Swap | Empty -> 1
   | ConsTest -> 4
   | Num n -> String.length n
   | Str s | FStr s -> width s + 2
@@ -120,6 +120,11 @@ let rec ex ?(pat = false) (e : expr) : string =
   match e with
   | Hole -> "hole"
   | Nth i -> q [| "①"; "②"; "③" |].(i - 1)
+  | Circled c ->
+      let cp = if c >= 'a' then 0x24D0 + Char.code c - Char.code 'a' else 0x24B6 + Char.code c - Char.code 'A' in
+      let b = Buffer.create 4 in
+      Buffer.add_utf_8_uchar b (Uchar.of_int cp);
+      q (Buffer.contents b)
   | Num n -> number n
   | Str s -> q ("“" ^ s ^ "”")
   | FStr s -> q ("f“" ^ s ^ "”")

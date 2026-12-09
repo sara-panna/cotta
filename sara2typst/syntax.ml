@@ -42,6 +42,18 @@ let symbols =
     ("③", "③"); ("⊤", "⊤"); ("∈", "∈"); ("∅", "∅"); ("↕", "↕"); ("↗", "↗");
     ("↖", "↖"); ("↙", "↙"); ("↘", "↘"); ("≤", "<="); ("≥", ">="); ("≠", "!=") ]
 
+(* ⓐ〜ⓩ と Ⓐ〜Ⓩ。穴の成分の取り出し(①②③ の英字版)。正規化後は "circ:a" *)
+let circled_letters =
+  let enc cp =
+    let b = Buffer.create 4 in
+    Buffer.add_utf_8_uchar b (Uchar.of_int cp);
+    Buffer.contents b
+  in
+  List.init 26 (fun i -> (enc (0x24D0 + i), "circ:" ^ String.make 1 (Char.chr (Char.code 'a' + i))))
+  @ List.init 26 (fun i -> (enc (0x24B6 + i), "circ:" ^ String.make 1 (Char.chr (Char.code 'A' + i))))
+
+let is_circ s = String.length s = 6 && String.sub s 0 5 = "circ:"
+
 let lex (src : string) : tk array * comment list =
   let n = String.length src in
   let out = ref [] and comments = ref [] in
@@ -54,7 +66,7 @@ let lex (src : string) : tk array * comment list =
     j >= n || (match src.[j] with ' ' | '\t' | '\r' | '\n' -> true | _ -> false)
     || (j + 2 < n && String.sub src j 3 = "\xe3\x80\x80")
   in
-  let sym_at () = List.find_opt (fun (s, _) -> starts s) symbols in
+  let sym_at () = List.find_opt (fun (s, _) -> starts s) (symbols @ circled_letters) in
   let push t ~adj ~len =
     out := { t; line = !line; adj; sp_after = is_space_at (!i + len); idx = !count } :: !out;
     incr count
@@ -186,6 +198,7 @@ type ty =
 type expr =
   | Hole
   | Nth of int
+  | Circled of char                  (* ⓐ: 穴の成分 a *)
   | Num of string
   | Str of string
   | FStr of string
@@ -398,6 +411,7 @@ and starts_atom st =
   | ID x -> not (List.mem x keywords)
   | NUM _ | STR _ | FSTR _ | CHR _ -> true
   | SYM ("(" | "[" | "⟨" | "_" | "①" | "②" | "③" | "⊤" | "∅" | "↕") -> true
+  | SYM c when is_circ c -> true
   | SYM "<" -> not t.sp_after
   | SYM "." -> not t.adj && not t.sp_after
   | SYM _ -> box_ahead st
@@ -481,6 +495,7 @@ and atom st =
   | FSTR s -> advance st; FStr s
   | CHR s -> advance st; Chr s
   | SYM "_" -> advance st; Hole
+  | SYM c when is_circ c -> advance st; Circled c.[5]
   | SYM "①" -> advance st; Nth 1
   | SYM "②" -> advance st; Nth 2
   | SYM "③" -> advance st; Nth 3
