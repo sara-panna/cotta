@@ -26,7 +26,7 @@ type token =
 
 let symbols =
   (* 長いものを先に調べる *)
-  [ "|->"; "->"; ":="; "=>"; "+|"; "("; ")"; "{"; "}"; "<"; ">"; "|"; ";";
+  [ "|->"; "->?"; "->"; ":="; "=>"; "+|"; "("; ")"; "{"; "}"; "<"; ">"; "|"; ";";
     ":"; "?"; "#"; "+"; "-"; "*"; "/"; "="; "." ; ","]
 
 let lex (src : string) : (token * int) array =
@@ -131,6 +131,7 @@ type expr =
   | Apply of expr * expr             (* f a *)
   | Op of prim * expr * expr
   | Pipe of expr * (expr * int) list (* 先頭, 段(式, 行) *)
+  | Try of expr * int                (* ->? の段。成功側(Up)だけを進める。パイプの段としてだけ書ける *)
   | Branch of (string * int * branch_arm) list   (* 構成子の名前, 行, 枝。名前は lower で表を引く *)
   | Guard of (expr * expr * int) list * expr   (* (条件, 式, 行) の列と else *)
 
@@ -177,6 +178,12 @@ let name st =
 let rec pipeline st =
   let head = comparison st in
   let rec stages acc =
+    if peek st = SYM "->?" then begin
+      let l = line st in
+      advance st;
+      let s = comparison st in
+      stages ((Try (s, l), l) :: acc)
+    end else
     if accept st "->" then begin
       let l = line st in
       (* { の次が「構成子の名前 |->」(か # のメモ)なら、構成子ごとの分岐。
@@ -444,7 +451,7 @@ let fresh base = incr counter; Printf.sprintf "%%%s%d" base !counter
 let rec uses_input = function
   | Hole -> true
   | Dot (e, _) -> uses_input e
-  | Name _ | Lit _ | ConsFn | ConsTest | Branch _ -> false
+  | Name _ | Lit _ | ConsFn | ConsTest | Branch _ | Try _ -> false
   | Pair es | ListLit es -> List.exists uses_input es
   | Cond (e, _) -> uses_input e
   | Apply (f, a) -> uses_input f || uses_input a
@@ -558,6 +565,7 @@ and lower_t scope input line = function
       in
       v
   | Branch _ -> error line "分岐は -> の後に書きます"
+  | Try (_, l) -> error l "->? は、パイプの段として書きます(左が Up か Down の値)"
   | Guard (clauses, fallback) ->
       (* 枝は () を受ける関数に包んで渡す(遅延)。展開すると、元の枝に戻る *)
       let thunk body = Lam (Opt.fresh "u", body) in
@@ -580,6 +588,22 @@ and condition scope x line test =
 
 (* パイプの1段。x が手前から流れてきた値 *)
 and stage scope x line = function
+  | Try (s, l) ->
+      (* 成功側(Up)だけを進める。Down は、何も評価せずそのまま通す。
+         後ろに置けるのは関数(名前か呼び出し)だけ。名前が ? で終われば、成否はその関数が返す(flat)。
+         そうでなければ、結果を Up で包む(lift)。関数の式は、Up のときだけ評価する(遅延) *)
+      let rec head_name = function
+        | Name (n, _) -> Some n
+        | Apply (f, _) -> head_name f
+        | _ -> None
+      in
+      let flat =
+        match head_name s with
+        | Some n -> String.ends_with ~suffix:"?" n
+        | None -> error l "->? の後ろには、関数(名前か呼び出し)を置きます"
+      in
+      let f = with_exp None (fun () -> lower scope None l s) in
+      std_call (if flat then "try_flat" else "try_lift") [ Var x; Lam (Opt.fresh "u", f) ]
   | Branch arms ->
       let arm tag name { names; body } =
         let payload = fresh "b" in

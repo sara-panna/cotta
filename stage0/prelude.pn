@@ -26,3 +26,10 @@ std'cond t x := t -> { Up |-> x -> Up ; Down |-> x -> Down };
 
 (* ガード { (条件)? -> a ; else -> b }: 条件が Up なら a、Down なら b。a と b は、() を受ける関数(遅延) *)
 std'guard t a b := t -> { Up |-> () -> a ; Down |-> () -> b };
+
+(* ->?: 左は 2 レール(Up か Down)。Up の中身だけに関数を適用して、Down は何も評価せずそのまま通す。
+   関数の式 f は、() を受ける関数に包んで渡す(Up のときだけ評価する)。
+   try_flat: 関数の名前が ? で終わるとき。成否はその関数が返す。
+   try_lift: そうでないとき。結果を Up で包む。 *)
+std'try_flat l f := l -> { Up(v) |-> v -> (() -> f) ; Down(e) |-> e -> Down };
+std'try_lift l f := l -> { Up(v) |-> v -> (() -> f) -> Up ; Down(e) |-> e -> Down };
