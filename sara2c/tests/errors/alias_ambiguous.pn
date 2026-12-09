@@ -1,0 +1,5 @@
+(* 期待: コンパイルエラー: 4行目: Red はどの型の構成子か決まりません(色 / 信号)。「色 -> usetype;」で、優先する型を選びます *)
+type 色 := Red +| Green +| Blue;
+type 信号 := Red +| Yellow;
+赤 := Red;
+main := 1;

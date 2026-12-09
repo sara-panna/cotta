@@ -1,0 +1,6 @@
+(* 期待: コンパイルエラー: 5行目: Yellow は 色 の構成子ではありません(署名の結果の型は 色) *)
+type 色 := Red +| Green +| Blue;
+type 信号 := Red +| Yellow;
+rec f : Int => 色;
+f x := () -> Yellow;
+main := 1;

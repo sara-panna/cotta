@@ -1,0 +1,6 @@
+(* 期待: コンパイルエラー: 5行目: Red などの枝は、流れてくる値の型 信号 の構成子ではありません(署名の引数の型は 信号) *)
+type 色 := Red +| Green +| Blue;
+type 信号 := Red +| Yellow;
+rec g : 信号 => Int;
+g := _ -> { Red |-> 1 ; Green |-> 2 };
+main := 1;

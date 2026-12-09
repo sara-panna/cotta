@@ -1,0 +1,5 @@
+(* 期待: コンパイルエラー: 4行目: 猫 は型ではありません *)
+type 色 := Red +| Green +| Blue;
+type 信号 := Red +| Yellow;
+猫 -> usetype;
+main := 1;

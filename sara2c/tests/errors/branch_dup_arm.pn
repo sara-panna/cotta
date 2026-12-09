@@ -1,0 +1,5 @@
+(* 期待: コンパイルエラー: 4行目: Red の枝が2つあります *)
+type 色 := Red +| Green;
+rec f : 色 => Int;
+f := _ -> { Red |-> 1 ; Green |-> 2 ; Red |-> 3 };
+main := 1;
