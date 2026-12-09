@@ -226,5 +226,5 @@ let rec show v =
   | VInject (t, p) ->
       (match items [] v with
        | Some xs -> "<" ^ String.concat ", " (List.map show xs) ^ ">"
-       | None -> (if t = tag1 then "Up " else "Down ") ^ show p)
+       | None -> Prelude.name_of_tag t ^ " " ^ show p)
 

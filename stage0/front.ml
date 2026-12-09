@@ -143,6 +143,8 @@ type definition = {
 type item =
   | Signature of string
   | Group of bool * definition list  (* rec か, 定義の組 *)
+  | Type of string * string list     (* type 宣言(登録は読んだ時点で済んでいる) *)
+  | Alias of string                  (* 別名の定義(同上) *)
 
 type state = {
   toks : (token * int) array;
@@ -377,13 +379,34 @@ let program (toks : (token * int) array) : item list =
         | NAME n, SYM ":" ->
             while peek st <> SYM ";" && peek st <> EOF do advance st done;
             Signature n
+        | NAME "type", NAME sum when not is_rec ->
+            let l = line st in
+            advance st; advance st;
+            (* 型の引数は読み飛ばす *)
+            while peek st <> SYM ":=" && peek st <> EOF do advance st done;
+            expect st ":=";
+            (* 構成子は上から順に。各構成子の先頭の名前だけを使い、引数の型は読み飛ばす *)
+            let rec ctors acc =
+              let c = name st in
+              while peek st <> SYM "+|" && peek st <> SYM ";" && peek st <> EOF do advance st done;
+              if accept st "+|" then ctors (c :: acc) else List.rev (c :: acc)
+            in
+            let cs = ctors [] in
+            (try Prelude.declare sum cs with Prelude.Error m -> error l m);
+            Type (sum, cs)
         | _ ->
             let rec group acc =
               let d = definition st in
               if peek st = NAME "and" then (advance st; group (d :: acc))
               else List.rev (d :: acc)
             in
-            Group (is_rec, group [])
+            (match group [] with
+             | [ { dname; params = []; rhs = Name (t, _); line = l } ]
+               when (not is_rec) && Prelude.find_pattern t <> None ->
+                 (* 定義が構成子の名前だけなら、その構成子の別名 *)
+                 (try Prelude.add_alias dname t with Prelude.Error m -> error l m);
+                 Alias dname
+             | ds -> Group (is_rec, ds))
       in
       expect st ";";
       items (item :: acc)
@@ -463,8 +486,8 @@ let rec lower scope input line = function
       List.fold_right
         (fun (test, body, l) rest ->
           Switch (lower scope input l test,
-            [ { tag = tag1; name = "Up"; bind = fresh "u"; body = lower scope input l body };
-              { tag = tag2; name = "Down"; bind = fresh "u"; body = rest } ]))
+            [ { tag = tag1; name = Prelude.name_of_tag tag1; bind = fresh "u"; body = lower scope input l body };
+              { tag = tag2; name = Prelude.name_of_tag tag2; bind = fresh "u"; body = rest } ]))
         clauses
         (lower scope input line fallback)
 
@@ -475,8 +498,8 @@ and need input line =
 
 and condition scope x line test =
   Switch (lower scope (Some x) line test,
-    [ { tag = tag1; name = "Up"; bind = fresh "u"; body = Inject (tag1, Var x) };
-      { tag = tag2; name = "Down"; bind = fresh "u"; body = Inject (tag2, Var x) } ])
+    [ { tag = tag1; name = Prelude.name_of_tag tag1; bind = fresh "u"; body = Inject (tag1, Var x) };
+      { tag = tag2; name = Prelude.name_of_tag tag2; bind = fresh "u"; body = Inject (tag2, Var x) } ])
 
 (* パイプの1段。x が手前から流れてきた値 *)
 and stage scope x line = function
@@ -600,15 +623,24 @@ let lower_group scope (ds : definition list) : Core.def list =
        members
 
 let compile (src : string) : Core.def list =
+  (* 標準を先に読んで構成子を登録し、そのあとで利用者のソースを読む *)
+  Prelude.reset ();
+  Prelude.loading_std := true;
+  List.iter
+    (function
+      | Type _ | Alias _ -> ()
+      | _ -> error 1 "標準(prelude.pn)には type と別名だけを書けます")
+    (program (lex Stdsrc.source));
+  Prelude.loading_std := false;
   let items = program (lex src) in
   let signed =
-    List.filter_map (function Signature n -> Some n | Group _ -> None) items
+    List.filter_map (function Signature n -> Some n | _ -> None) items
   in
   let _, defs =
     List.fold_left
       (fun (scope, acc) item ->
         match item with
-        | Signature _ -> (scope, acc)
+        | Signature _ | Type _ | Alias _ -> (scope, acc)
         | Group (is_rec, ds) ->
             List.iter
               (fun d ->

@@ -48,6 +48,9 @@ typedef pn_obj *pn_val;
 /* clo は呼ばれた関数自身(借用)、arg は引数(所有) */
 typedef pn_val (*pn_fn)(pn_obj *clo, pn_val arg);
 
+/* タグ(1 始まり)から構成子の名前。生成するコードの main が埋める */
+static const char *pn_tag_name[256];
+
 /* 和の構成子のタグは、位置(1 始まり)。値は core.ml の tag1 / tag2 と同じ。名前(Up など)は、生成するコードが付ける */
 enum : uint8_t { PN_TAG_INVALID = 0, PN_TAG_1 = 1, PN_TAG_2 = 2 };
 
@@ -349,8 +352,9 @@ PN_API void pn_show(FILE *o, pn_val v) {
         }
         fputc('>', o);
       } else {
-        /* 表示だけは、名前を決め打ちしている(名前の表を C に出すまでの暫定) */
-        fputs(v->tag == PN_TAG_1 ? "Up " : "Down ", o);
+        /* 構成子の名前は、生成するコードが pn_tag_name に入れる。なければ「タグ3」のように番号 */
+        if (pn_tag_name[v->tag]) fprintf(o, "%s ", pn_tag_name[v->tag]);
+        else fprintf(o, "タグ%u ", (unsigned)v->tag);
         pn_show(o, v->f[0]);
       }
       break;

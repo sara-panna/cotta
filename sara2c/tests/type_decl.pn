@@ -1,0 +1,15 @@
+(* type で宣言した和。構成子のタグは宣言順の通し番号(標準の二択が 1、2 なので、色は 3、4、5)。
+   別名は、定義が構成子の名前だけのとき。 *)
+type 色 := Red +| Green +| Blue;
+type 形 A := Circle A +| Square A;
+緑 := Green;
+
+rec 名前 : 色 => Str;
+名前 := _ -> { Red |-> "赤" ; Green |-> "緑" ; Blue |-> "青" };
+
+rec 面積 : 形 => Int;
+面積 := _ -> { Circle(r) |-> r * r * 3 ; Square(s) |-> s * s };
+
+main := ( () -> Red -> 名前 | () -> 緑 -> 名前 | () -> Blue -> 名前
+        | 5 -> Circle -> 面積 | 5 -> Square -> 面積
+        | () -> Green | 7 -> Circle | 2 -> Up | 2 -> Down );
