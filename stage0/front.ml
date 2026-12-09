@@ -131,6 +131,7 @@ type expr =
   | Apply of expr * expr             (* f a *)
   | Op of prim * expr * expr
   | Pipe of expr * (expr * int) list (* 先頭, 段(式, 行) *)
+  | Recv of string list * expr * int  (* (h | t) |-> 本体: 流れてきた値を名前に受ける(束縛)。パイプの段としてだけ書ける *)
   | Try of expr * int                (* ->? の段。成功側(Up)だけを進める。パイプの段としてだけ書ける *)
   | Branch of (string * int * branch_arm) list   (* 構成子の名前, 行, 枝。名前は lower で表を引く *)
   | Guard of (expr * expr * int) list * expr   (* (条件, 式, 行) の列と else *)
@@ -175,6 +176,21 @@ let name st =
   | NAME x -> advance st; x
   | _ -> error (line st) "ここには名前が必要です"
 
+(* ( 名前 | 名前 ... ) |-> が続くか(流れてきた値を名前に受ける段) *)
+let recv_ahead st =
+  let n = Array.length st.toks in
+  let tok i = if st.pos + i < n then fst st.toks.(st.pos + i) else EOF in
+  let rec names i =
+    match tok i with
+    | NAME _ ->
+        (match tok (i + 1) with
+         | SYM "|" -> names (i + 2)
+         | SYM ")" -> tok (i + 2) = SYM "|->"
+         | _ -> false)
+    | _ -> false
+  in
+  tok 0 = SYM "(" && names 1
+
 let rec pipeline st =
   let head = comparison st in
   let rec stages acc =
@@ -196,7 +212,11 @@ let rec pipeline st =
             | NAME n, SYM "(" -> Prelude.find_pattern n <> None
             | _ -> false)
       in
-      let s = if two_way then branch st else comparison st in
+      let s =
+        if recv_ahead st then recv st
+        else if two_way then branch st
+        else comparison st
+      in
       stages ((s, l) :: acc)
     end else List.rev acc
   in
@@ -334,6 +354,18 @@ and guard st =
   in
   clauses []
 
+(* (h | t) |-> 本体。受ける名前は、本体の中でだけ使える *)
+and recv st =
+  let l = line st in
+  expect st "(";
+  let rec go acc =
+    let x = name st in
+    if accept st "|" then go (x :: acc) else (expect st ")"; List.rev (x :: acc))
+  in
+  let names = go [] in
+  expect st "|->";
+  Recv (names, pipeline st, l)
+
 and branch st =
   let l = line st in
   expect st "{";
@@ -351,13 +383,12 @@ and branch st =
         go []
       end else []
     in
-    List.iter
-      (fun n ->
-        if Prelude.reserved n then
-          error al ("「" ^ n ^ "」は標準の構成子の名前です(名前には使えません)"))
-      names;
     expect st "|->";
-    (tag, al, { names; body = pipeline st })
+    let body = pipeline st in
+    (* 枝の名前 Up(h | t) |-> 本体 は、Up |-> _ -> (h | t) |-> 本体 の糖衣。
+       名前を受ける段(Recv)に書き換える。_ は、枝の中身 *)
+    let body = if names = [] then body else Pipe (Hole, [ (Recv (names, body, al), al) ]) in
+    (tag, al, { names = []; body })
   in
   let rec arms acc =
     let a = arm () in
@@ -451,7 +482,7 @@ let fresh base = incr counter; Printf.sprintf "%%%s%d" base !counter
 let rec uses_input = function
   | Hole -> true
   | Dot (e, _) -> uses_input e
-  | Name _ | Lit _ | ConsFn | ConsTest | Branch _ | Try _ -> false
+  | Name _ | Lit _ | ConsFn | ConsTest | Branch _ | Try _ | Recv _ -> false
   | Pair es | ListLit es -> List.exists uses_input es
   | Cond (e, _) -> uses_input e
   | Apply (f, a) -> uses_input f || uses_input a
@@ -566,6 +597,7 @@ and lower_t scope input line = function
       v
   | Branch _ -> error line "分岐は -> の後に書きます"
   | Try (_, l) -> error l "->? は、パイプの段として書きます(左が Up か Down の値)"
+  | Recv (_, _, l) -> error l "(名前) |-> は、パイプの段として書きます(-> の後)"
   | Guard (clauses, fallback) ->
       (* 枝は () を受ける関数に包んで渡す(遅延)。展開すると、元の枝に戻る *)
       let thunk body = Lam (Opt.fresh "u", body) in
@@ -588,6 +620,25 @@ and condition scope x line test =
 
 (* パイプの1段。x が手前から流れてきた値 *)
 and stage scope x line = function
+  | Recv (names, body, l) ->
+      (* 流れてきた値 x を名前に受ける。名前が 1 つなら x そのもの、2 つ以上なら束の何番目か *)
+      List.iter
+        (fun n ->
+          if Prelude.reserved n then
+            error l ("「" ^ n ^ "」は標準の構成子の名前です(名前には使えません)"))
+        names;
+      let scope' = List.fold_left (fun s n -> Names.add n s) scope names in
+      (* 受けた名前は、同じ名前の引数とは別物 *)
+      let saved = !arg_types in
+      arg_types := List.filter (fun (v, _) -> not (List.mem v names)) saved;
+      Fun.protect ~finally:(fun () -> arg_types := saved) @@ fun () ->
+      let k = lower scope' (Some x) l body in
+      (match names with
+       | [ n ] -> Let (n, Var x, k)
+       | ns ->
+           List.fold_right
+             (fun (i, n) k -> Let (n, Proj (i, Var x), k))
+             (List.mapi (fun i n -> (i + 1, n)) ns) k)
   | Try (s, l) ->
       (* 成功側(Up)だけを進める。Down は、何も評価せずそのまま通す。
          後ろに置けるのは関数(名前か呼び出し)だけ。名前が ? で終われば、成否はその関数が返す(flat)。
@@ -605,26 +656,10 @@ and stage scope x line = function
       let f = with_exp None (fun () -> lower scope None l s) in
       std_call (if flat then "try_flat" else "try_lift") [ Var x; Lam (Opt.fresh "u", f) ]
   | Branch arms ->
-      let arm tag name { names; body } =
+      (* 枝の名前(Up(h | t))は、パース時に Recv(名前を受ける段)に書き換えてあるので、ここでは本体だけ *)
+      let arm tag name ({ body; _ } : branch_arm) =
         let payload = fresh "b" in
-        (* 枝の中で束縛した名前は、引数と同じ名前でも別物 *)
-        let saved = !arg_types in
-        arg_types := List.filter (fun (v, _) -> not (List.mem v names)) saved;
-        Fun.protect ~finally:(fun () -> arg_types := saved) @@ fun () ->
-        let scope', wrap =
-          match names with
-          | [] -> scope, (fun k -> k)
-          | [ n ] ->
-              Names.add n scope, (fun k -> Let (n, Var payload, k))
-          | ns ->
-              List.fold_left (fun s n -> Names.add n s) scope ns,
-              (fun k ->
-                List.fold_right
-                  (fun (i, n) k -> Let (n, Proj (i, Var payload), k))
-                  (List.mapi (fun i n -> (i + 1, n)) ns) k)
-        in
-        { tag; name; bind = payload;
-          body = wrap (lower scope' (Some payload) line body) }
+        { tag; name; bind = payload; body = lower scope (Some payload) line body }
       in
       (* 枝の名前を表で引く。同じ和の構成子が、1つずつ全部そろっていること *)
       let cands =
