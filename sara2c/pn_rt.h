@@ -46,6 +46,9 @@ typedef pn_obj *pn_val;
 /* clo は呼ばれた関数自身(借用)、arg は引数(所有) */
 typedef pn_val (*pn_fn)(pn_obj *clo, pn_val arg);
 
+/* Up / Down のタグ。値は core.ml の up / down と同じ */
+enum : uint8_t { PN_UP = 0, PN_DOWN = 1 };
+
 enum pn_kind : uint8_t { PN_INT, PN_STR, PN_UNIT, PN_TUPLE, PN_INJECT, PN_FUN };
 
 struct pn_obj {
@@ -380,8 +383,8 @@ PN_API void pn_init(void) {
   sigaction(SIGSEGV, &sa, nullptr);
 #endif
   pn_unit = pn_immortal(pn_alloc(PN_UNIT, 0));
-  pn_up0 = pn_immortal(pn_inject(0, pn_unit));
-  pn_down0 = pn_immortal(pn_inject(1, pn_unit));
+  pn_up0 = pn_immortal(pn_inject(PN_UP, pn_unit));
+  pn_down0 = pn_immortal(pn_inject(PN_DOWN, pn_unit));
 }
 
 /* PN_STATS=1 で確保・解放・live を表示する(そのとき live が 0 でなければ終了コード 2) */

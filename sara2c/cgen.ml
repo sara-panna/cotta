@@ -186,43 +186,67 @@ and tail_expr g fc env (e : core) : unit =
       drop_owned fc env;
       emit fc "return %s;" r
 
-(* eq / lt を直接分岐するときは、Up () / Down () を作らずに C の比較で分ける *)
+(* Up / Down の枝は、C では 上 / 下 と書く(生成するコードの先頭で PN_UP / PN_DOWN の別名にする)。
+   rec の組の中継(%group)は、タグが「何番目の仲間か」なので、数のまま書く *)
+and tag_label ~updown tag =
+  if not updown then string_of_int tag
+  else if tag = up then "上"
+  else if tag = down then "下"
+  else string_of_int tag
+
+(* eq / lt を直接分岐するときは、Up () / Down () を作らずに C の比較で分ける。
+   枝が上と下の2つなら if / else、それ以外は switch。
+   定数を左に置く(どの行も聞いているのは tag だから、上か下かを目で拾いやすい) *)
 and switch g fc env ~tail s arms : string =
-  let tag_expr, payload_expr, scrut =
+  let updown = (match s with Proj (0, _) -> false | _ -> true) in
+  let cond, tag_expr, payload_expr, scrut =
     match s with
     | Prim (((Eq | Lt) as p), [ a; b ]) ->
         let ta = expr g fc env a in
         let tb = expr g fc env b in
         let c = fresh g "c" in
         emit fc "bool %s = %s_b(%s, %s);" c (prim_fn p) ta tb;
-        (Printf.sprintf "(%s ? 0 : 1)" c, "pn_unit", None)
+        (Printf.sprintf "%s" c, Printf.sprintf "(%s ? 上 : 下)" c, "pn_unit", None)
     | _ ->
         let ts = expr g fc env s in
-        (Printf.sprintf "pn_tag(%s)" ts, Printf.sprintf "pn_payload(%s)" ts, Some ts)
+        let tg = Printf.sprintf "pn_tag(%s)" ts in
+        (Printf.sprintf "上 == %s" tg, tg, Printf.sprintf "pn_payload(%s)" ts, Some ts)
   in
   let r = fresh g "r" in
   if not tail then emit fc "pn_val %s = nullptr;" r;
-  emit fc "switch (%s) {" tag_expr;
-  List.iter
-    (fun arm ->
-      emit fc "case %d: {" arm.tag;
-      fc.ind <- fc.ind + 1;
-      let b = fresh g "b" in
-      emit fc "pn_val %s = pn_dup(%s);" b payload_expr;
-      Option.iter (fun ts -> emit fc "pn_drop(%s);" ts) scrut;
-      let env' = { vars = M.add arm.bind b env.vars; owned = b :: env.owned } in
-      if tail then tail_expr g fc env' arm.body
-      else begin
-        let v = expr g fc env' arm.body in
-        emit fc "pn_drop(%s);" b;
-        emit fc "%s = %s;" r v;
-        emit fc "break;"
-      end;
-      fc.ind <- fc.ind - 1;
-      emit fc "}")
-    arms;
-  emit fc "default: pn_fail(\"合う枝がありません\");";
-  emit fc "}";
+  (* 1つの枝の中身。switch では末尾に break が要る *)
+  let arm_body ~brk arm =
+    let b = fresh g "b" in
+    emit fc "pn_val %s = pn_dup(%s);" b payload_expr;
+    Option.iter (fun ts -> emit fc "pn_drop(%s);" ts) scrut;
+    let env' = { vars = M.add arm.bind b env.vars; owned = b :: env.owned } in
+    if tail then tail_expr g fc env' arm.body
+    else begin
+      let v = expr g fc env' arm.body in
+      emit fc "pn_drop(%s);" b;
+      emit fc "%s = %s;" r v;
+      if brk then emit fc "break;"
+    end
+  in
+  let indented f = fc.ind <- fc.ind + 1; f (); fc.ind <- fc.ind - 1 in
+  let find t = List.find_opt (fun a -> a.tag = t) arms in
+  (match (updown, arms, find up, find down) with
+   | true, [ _; _ ], Some u, Some d ->
+       emit fc "if (%s) {" cond;
+       indented (fun () -> arm_body ~brk:false u);
+       emit fc "} else {";
+       indented (fun () -> arm_body ~brk:false d);
+       emit fc "}"
+   | _ ->
+       emit fc "switch (%s) {" (if updown then tag_expr else "pn_tag(" ^ Option.get scrut ^ ")");
+       List.iter
+         (fun arm ->
+           emit fc "case %s: {" (tag_label ~updown arm.tag);
+           indented (fun () -> arm_body ~brk:true arm);
+           emit fc "}")
+         arms;
+       emit fc "default: pn_fail(\"合う枝がありません\");";
+       emit fc "}");
   if tail then begin
     emit fc "unreachable();";
     ""
@@ -305,6 +329,7 @@ let generate ~(source : string) (defs : def list) : string =
   add (Printf.sprintf "/* sara2c が %s から生成した ISO C23 のコード */\n" source);
   add "/* ビルド: cc -std=c2x -O2 prog.c -o prog */\n\n";
   add Runtime.header;
+  add "\n/* 上と下: Up / Down のタグの別名 */\nenum : uint8_t { 上 = PN_UP, 下 = PN_DOWN };\n";
   add "\n/* ---- 定数と大域変数 ---- */\n";
   Buffer.add_buffer b g.const_decls;
   Buffer.add_buffer b global_decls;
