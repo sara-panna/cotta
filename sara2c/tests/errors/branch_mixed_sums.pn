@@ -1,4 +1,4 @@
 (* 期待: コンパイルエラー: 4行目: Red は、ほかの枝と別の型の構成子です *)
 type 色 := Red +| Green;
 type 信号 := Red +| Yellow;
-main := () -> Yellow -> { Up |-> 1 ; Red |-> 2 };
+main := () -> 信号.Yellow -> { Up |-> 1 ; Red |-> 2 };

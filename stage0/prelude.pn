@@ -4,10 +4,10 @@ type 二択 A B := Up A +| Down B;
 
 (* 別名。定義が構成子の名前だけなら、その構成子の別名になる(枝にも式にも書ける)。
    上と下は、1次元の紙面の字。inU と inD は、値を包む関数としての名前。 *)
-上 := Up;
-下 := Down;
-inU := Up;
-inD := Down;
+上 := 二択.Up;
+下 := 二択.Down;
+inU := 二択.Up;
+inD := 二択.Down;
 
 (* ---- 糖衣の展開 ----
    コンパイラは、糖衣を下の定義の呼び出しに展開して、そのあとインライン展開する(opt.ml)。
@@ -15,14 +15,14 @@ inD := Down;
    名前は std' で始まる(利用者は使えない)。 *)
 
 (* リスト: <a, b> は std'cons a (std'cons b std'nil)。リストは、1 番目(Up)が (先頭 | 残り)、2 番目(Down)が () *)
-std'nil := () -> Down;
-std'cons h t := (h | t) -> Up;
+std'nil := () -> 二択.Down;
+std'cons h t := (h | t) -> 二択.Up;
 (* (:) は、(先頭 | 残り) を受けるリストの構築。(:)? は、そのまま通す(リストはもともと Up か Down) *)
-std'consfn := _ -> Up;
+std'consfn := _ -> 二択.Up;
 std'cons_test := _;
 
 (* (条件)? は、条件の結果(Up か Down)で、流れてきた値に Up か Down を付ける *)
-std'cond t x := t -> { Up |-> x -> Up ; Down |-> x -> Down };
+std'cond t x := t -> { Up |-> x -> 二択.Up ; Down |-> x -> 二択.Down };
 
 (* ガード { (条件)? -> a ; else -> b }: 条件が Up なら a、Down なら b。a と b は、() を受ける関数(遅延) *)
 std'guard t a b := t -> { Up |-> () -> a ; Down |-> () -> b };
@@ -31,5 +31,5 @@ std'guard t a b := t -> { Up |-> () -> a ; Down |-> () -> b };
    関数の式 f は、() を受ける関数に包んで渡す(Up のときだけ評価する)。
    try_flat: 関数の名前が ? で終わるとき。成否はその関数が返す。
    try_lift: そうでないとき。結果を Up で包む。 *)
-std'try_flat l f := l -> { Up(v) |-> v -> (() -> f) ; Down(e) |-> e -> Down };
-std'try_lift l f := l -> { Up(v) |-> v -> (() -> f) -> Up ; Down(e) |-> e -> Down };
+std'try_flat l f := l -> { Up(v) |-> v -> (() -> f) ; Down(e) |-> e -> 二択.Down };
+std'try_lift l f := l -> { Up(v) |-> v -> (() -> f) -> 二択.Up ; Down(e) |-> e -> 二択.Down };
