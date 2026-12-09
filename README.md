@@ -1,0 +1,8 @@
+# cotta(パンナコッタ)
+
+さらさら記法(sara notation)まわりの実装を置くリポジトリです。名前はパンナコッタから。
+
+- `stage0/`: OCaml 製の PN 最小処理系(字句・構文 → Core 展開 → 評価)
+- `reference/`: 旧実装の参考(Python 製 pipec v3.1)
+
+記法は `sara-notation`、実装の仕様は `sara-lang` にあります。
