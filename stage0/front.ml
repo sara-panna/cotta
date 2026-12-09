@@ -1,0 +1,571 @@
+(* PN stage0 の前半: PN の一部を読んで Core にする。型検査はしない。
+
+   使える形:
+     定義   [rec] 名前 引数... := 式 [and 名前 引数... := 式 ...] ;
+     署名   名前 : 型 ;            (中身は読み飛ばす)
+     式     ->、穴 _、①②③、( a | b )、<a, b>、(:)、(:)?、(条件)?、
+            { Up(h | t) |-> 式 ; Down |-> 式 }、inU、inD、
+            + - * / mod = < >、条件ガード { (条件)? -> 式 ; else -> 式 }、整数、文字列、(* コメント *) *)
+
+open Core
+
+exception Compile_error of string
+
+let error line msg =
+  raise (Compile_error (Printf.sprintf "%d行目: %s" line msg))
+
+(* ---- 字句 ---- *)
+
+type token =
+  | NAME of string
+  | NUM of int64
+  | STR of string
+  | CIRCLED of int
+  | SYM of string
+  | EOF
+
+let symbols =
+  (* 長いものを先に調べる *)
+  [ "|->"; "->"; ":="; "=>"; "+|"; "("; ")"; "{"; "}"; "<"; ">"; "|"; ";";
+    ":"; "?"; "#"; "+"; "-"; "*"; "/"; "="; "." ; ","]
+
+let lex (src : string) : (token * int) array =
+  let n = String.length src in
+  let out = ref [] and line = ref 1 and i = ref 0 in
+  let starts s =
+    let k = String.length s in
+    !i + k <= n && String.sub src !i k = s
+  in
+  let push t = out := (t, !line) :: !out in
+  let is_start c =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_'
+  in
+  let is_rest c = is_start c || (c >= '0' && c <= '9') || c = '\'' in
+  while !i < n do
+    let c = src.[!i] in
+    if c = '\n' then (incr line; incr i)
+    else if c = ' ' || c = '\t' || c = '\r' then incr i
+    else if starts "(*" then begin
+      i := !i + 2;
+      while !i < n && not (starts "*)") do
+        if src.[!i] = '\n' then incr line;
+        incr i
+      done;
+      if !i >= n then error !line "コメントが閉じていません";
+      i := !i + 2
+    end
+    else if starts "①" then (push (CIRCLED 0); i := !i + 3)
+    else if starts "②" then (push (CIRCLED 1); i := !i + 3)
+    else if starts "③" then (push (CIRCLED 2); i := !i + 3)
+    else if is_start c then begin
+      let j = ref !i in
+      while !j < n && is_rest src.[!j] do incr j done;
+      (* maximumBy? のように、名前の末尾の ? は名前の一部 *)
+      if !j < n && src.[!j] = '?' then incr j;
+      push (NAME (String.sub src !i (!j - !i)));
+      i := !j
+    end
+    else if c >= '0' && c <= '9' then begin
+      let j = ref !i in
+      while !j < n && ((src.[!j] >= '0' && src.[!j] <= '9') || src.[!j] = '_') do
+        incr j
+      done;
+      (match Int64.of_string_opt (String.sub src !i (!j - !i)) with
+       | Some v -> push (NUM v)
+       | None -> error !line "整数が大きすぎます");
+      i := !j
+    end
+    else if c = '"' then begin
+      let b = Buffer.create 16 in
+      incr i;
+      while !i < n && src.[!i] <> '"' do
+        if src.[!i] = '\\' && !i + 1 < n then begin
+          incr i;
+          Buffer.add_char b
+            (match src.[!i] with 'n' -> '\n' | 't' -> '\t' | ch -> ch)
+        end else
+          Buffer.add_char b src.[!i];
+        incr i
+      done;
+      if !i >= n then error !line "文字列が閉じていません";
+      incr i;
+      push (STR (Buffer.contents b))
+    end
+    else if c = '<' && !i + 1 < n
+            && not (List.mem src.[!i + 1] [ ' '; '\t'; '\r'; '\n' ]) then
+      (* 比較の < は前後に空白が必要なので、直後に空白がない < はリストの始まり *)
+      (push (SYM "<list"); incr i)
+    else
+      match List.find_opt starts symbols with
+      | Some s -> push (SYM s); i := !i + String.length s
+      | None -> error !line ("読めない文字があります: " ^ String.make 1 c)
+  done;
+  push EOF;
+  Array.of_list (List.rev !out)
+
+(* ---- 構文 ---- *)
+
+type expr =
+  | Hole
+  | Nth of int                       (* ①②③ *)
+  | Name of string * int             (* 名前, 行 *)
+  | Lit of const
+  | Pair of expr list                (* ( a | b ) と () *)
+  | ListLit of expr list
+  | ConsFn                           (* (:) *)
+  | ConsTest                         (* (:)? *)
+  | Cond of expr * int               (* ( 条件 )? *)
+  | Apply of expr * expr             (* f a *)
+  | Op of prim * expr * expr
+  | Pipe of expr * (expr * int) list (* 先頭, 段(式, 行) *)
+  | Branch of branch_arm * branch_arm
+  | Guard of (expr * expr * int) list * expr   (* (条件, 式, 行) の列と else *)
+
+and branch_arm = { names : string list; body : expr }
+
+type definition = {
+  dname : string;
+  params : string list;
+  rhs : expr;
+  line : int;
+}
+
+type item =
+  | Signature of string
+  | Group of bool * definition list  (* rec か, 定義の組 *)
+
+type state = {
+  toks : (token * int) array;
+  mutable pos : int;
+  mutable in_list : bool;          (* リストの中の > は閉じ括弧 *)
+}
+
+let peek st = fst st.toks.(st.pos)
+let peek2 st = fst st.toks.(min (st.pos + 1) (Array.length st.toks - 1))
+let line st = snd st.toks.(st.pos)
+let advance st = st.pos <- st.pos + 1
+
+let accept st s =
+  if peek st = SYM s then (advance st; true) else false
+
+let expect st s =
+  if not (accept st s) then error (line st) ("ここには " ^ s ^ " が必要です")
+
+let name st =
+  match peek st with
+  | NAME x -> advance st; x
+  | _ -> error (line st) "ここには名前が必要です"
+
+let rec pipeline st =
+  let head = comparison st in
+  let rec stages acc =
+    if accept st "->" then begin
+      let l = line st in
+      let two_way =
+        peek st = SYM "{"
+        && (match peek2 st with NAME ("Up" | "Down") -> true | _ -> false)
+      in
+      let s = if two_way then branch st else comparison st in
+      stages ((s, l) :: acc)
+    end else List.rev acc
+  in
+  match stages [] with [] -> head | s -> Pipe (head, s)
+
+and comparison st =
+  let a = additive st in
+  if accept st "=" then Op (Eq, a, additive st)
+  else if accept st "<" then Op (Lt, a, additive st)
+  else if (not st.in_list) && accept st ">" then Op (Lt, additive st, a)
+  else a
+
+and additive st =
+  let rec go a =
+    if accept st "+" then go (Op (Add, a, term st))
+    else if accept st "-" then go (Op (Sub, a, term st))
+    else a
+  in
+  go (term st)
+
+and term st =
+  let rec go a =
+    if accept st "*" then go (Op (Mul, a, application st))
+    else if accept st "/" then go (Op (Div, a, application st))
+    else if peek st = NAME "mod" then (advance st; go (Op (Mod, a, application st)))
+    else a
+  in
+  go (application st)
+
+and application st =
+  let starts_atom () =
+    match peek st with
+    | NAME ("mod" | "and" | "rec") -> false
+    | NAME _ | NUM _ | STR _ | CIRCLED _ | SYM "(" -> true
+    | SYM "<list" -> true
+    | _ -> false
+  in
+  let rec go f = if starts_atom () then go (Apply (f, atom st)) else f in
+  go (atom st)
+
+and atom st =
+  let l = line st in
+  match peek st with
+  | NUM n -> advance st; Lit (Int n)
+  | STR s -> advance st; Lit (Str s)
+  | CIRCLED i -> advance st; Nth i
+  | NAME "_" -> advance st; Hole
+  | NAME x -> advance st; Name (x, l)
+  | SYM ("<" | "<list") ->
+      advance st;
+      if accept st ">" then ListLit []
+      else begin
+        let rec items acc =
+          let e = pipeline st in
+          if accept st "," then items (e :: acc)
+          else (expect st ">"; List.rev (e :: acc))
+        in
+        let outer = st.in_list in
+        st.in_list <- true;
+        let es = items [] in
+        st.in_list <- outer;
+        ListLit es
+      end
+  | SYM "{" -> guard st
+  | SYM "(" ->
+      advance st;
+      let outer = st.in_list in
+      st.in_list <- false;
+      let restore e = st.in_list <- outer; e in
+      restore @@
+      if accept st ":" then begin
+        expect st ")";
+        if accept st "?" then ConsTest else ConsFn
+      end
+      else if accept st ")" then Pair []
+      else begin
+        let rec items acc =
+          let e = pipeline st in
+          if accept st "|" then items (e :: acc)
+          else (expect st ")"; List.rev (e :: acc))
+        in
+        match items [] with
+        | [ e ] -> if accept st "?" then Cond (e, l) else e
+        | es -> Pair es
+      end
+  | _ -> error l "式が必要です"
+
+and guard st =
+  let outer = st.in_list in
+  st.in_list <- false;
+  expect st "{";
+  let rec clauses acc =
+    let l = line st in
+    if peek st = NAME "else" then begin
+      advance st;
+      expect st "->";
+      let fallback = pipeline st in
+      ignore (accept st ";");
+      expect st "}";
+      st.in_list <- outer;
+      Guard (List.rev acc, fallback)
+    end else begin
+      let test =
+        match comparison st with
+        | Cond (t, _) -> t
+        | _ -> error l "ガードは (条件)? -> 式 を並べ、最後に else -> 式 を置きます"
+      in
+      expect st "->";
+      let body = pipeline st in
+      if peek st = SYM "}" then error (line st) "ガードの最後には else -> 式 が必要です";
+      expect st ";";
+      clauses ((test, body, l) :: acc)
+    end
+  in
+  clauses []
+
+and branch st =
+  let l = line st in
+  expect st "{";
+  let arm () =
+    let al = line st in
+    let tag =
+      match name st with
+      | ("Up" | "Down") as t -> t
+      | _ -> error al "枝は Up か Down で始めます"
+    in
+    if accept st "#" then ignore (name st);    (* 人向けのメモ *)
+    let names =
+      if accept st "(" then begin
+        let rec go acc =
+          let x = name st in
+          if accept st "|" then go (x :: acc)
+          else (expect st ")"; List.rev (x :: acc))
+        in
+        go []
+      end else []
+    in
+    expect st "|->";
+    (tag, { names; body = pipeline st })
+  in
+  let first = arm () in
+  expect st ";";
+  let second = arm () in
+  ignore (accept st ";");
+  expect st "}";
+  match first, second with
+  | ("Up", u), ("Down", d) | ("Down", d), ("Up", u) -> Branch (u, d)
+  | _ -> error l "Up と Down を1つずつ書きます"
+
+let definition st =
+  let l = line st in
+  let n = name st in
+  let rec params acc =
+    match peek st with
+    | NAME x -> advance st; params (x :: acc)
+    | _ -> List.rev acc
+  in
+  let ps = params [] in
+  expect st ":=";
+  { dname = n; params = ps; rhs = pipeline st; line = l }
+
+let program (toks : (token * int) array) : item list =
+  let st = { toks; pos = 0; in_list = false } in
+  let rec items acc =
+    if peek st = EOF then List.rev acc
+    else begin
+      let is_rec = peek st = NAME "rec" in
+      if is_rec then advance st;
+      let item =
+        match peek st, peek2 st with
+        | NAME n, SYM ":" ->
+            while peek st <> SYM ";" && peek st <> EOF do advance st done;
+            Signature n
+        | _ ->
+            let rec group acc =
+              let d = definition st in
+              if peek st = NAME "and" then (advance st; group (d :: acc))
+              else List.rev (d :: acc)
+            in
+            Group (is_rec, group [])
+      in
+      expect st ";";
+      items (item :: acc)
+    end
+  in
+  items []
+
+(* ---- Core への展開 ---- *)
+
+let counter = ref 0
+let fresh base = incr counter; Printf.sprintf "%%%s%d" base !counter
+
+(* この式の「手前から流れてくる値」を使うかどうか。
+   パイプの2段目より後と、分岐の枝の中は、別の値が流れる。 *)
+let rec uses_input = function
+  | Hole | Nth _ -> true
+  | Name _ | Lit _ | ConsFn | ConsTest | Branch _ -> false
+  | Pair es | ListLit es -> List.exists uses_input es
+  | Cond (e, _) -> uses_input e
+  | Apply (f, a) -> uses_input f || uses_input a
+  | Op (_, a, b) -> uses_input a || uses_input b
+  | Pipe (head, _) -> uses_input head
+  | Guard (clauses, fallback) ->
+      uses_input fallback
+      || List.exists (fun (t, b, _) -> uses_input t || uses_input b) clauses
+
+let nil = Inject (down, Unit)
+
+module Names = Set.Make (String)
+
+(* input: 穴が指す Core の名前。scope: 使える名前 *)
+let rec lower scope input line = function
+  | Hole -> Var (need input line)
+  | Nth i -> Proj (i, Var (need input line))
+  | Name (("inU" | "inD") as t, _) ->
+      let x = fresh "x" in
+      Lam (x, Inject ((if t = "inU" then up else down), Var x))
+  | Name (x, l) ->
+      if not (Names.mem x scope) then
+        error l (x ^ " はまだ定義されていません");
+      Var x
+  | Lit c -> Const c
+  | Pair [] -> Unit
+  | Pair es -> Tuple (List.map (lower scope input line) es)
+  | ListLit es ->
+      List.fold_right
+        (fun e t -> Inject (up, Tuple [ lower scope input line e; t ]))
+        es nil
+  | ConsFn ->
+      let p = fresh "p" in
+      Lam (p, Inject (up, Var p))
+  | ConsTest ->
+      (* リストはもともと Up (先頭, 残り) か Down () *)
+      let x = fresh "x" in
+      Lam (x, Var x)
+  | Cond (test, l) ->
+      if not (uses_input test) then error l ("条件の中で _ を使っていません。x -> (_ = 0)? のように調べる値を流すか、"
+                 ^ "{ (x = 0)? -> ... ; else -> ... } のガードを使ってください");
+      (* 条件は単独の段としてだけ書ける(下の stage で扱う) *)
+      let x = fresh "x" in
+      Lam (x, condition scope x l test)
+  | Apply (f, a) -> App (lower scope input line f, lower scope input line a)
+  | Op (p, a, b) ->
+      Prim (p, [ lower scope input line a; lower scope input line b ])
+  | Pipe (head, stages) ->
+      List.fold_left
+        (fun value (s, l) ->
+          let x = fresh "x" in
+          Let (x, value, stage scope x l s))
+        (lower scope input line head)
+        stages
+  | Branch _ -> error line "分岐は -> の後に書きます"
+  | Guard (clauses, fallback) ->
+      List.fold_right
+        (fun (test, body, l) rest ->
+          Switch (lower scope input l test,
+            [ { tag = up; bind = fresh "u"; body = lower scope input l body };
+              { tag = down; bind = fresh "u"; body = rest } ]))
+        clauses
+        (lower scope input line fallback)
+
+and need input line =
+  match input with
+  | Some x -> x
+  | None -> error line "ここには流れてくる値がないので _ は使えません"
+
+and condition scope x line test =
+  Switch (lower scope (Some x) line test,
+    [ { tag = up; bind = fresh "u"; body = Inject (up, Var x) };
+      { tag = down; bind = fresh "u"; body = Inject (down, Var x) } ])
+
+(* パイプの1段。x が手前から流れてきた値 *)
+and stage scope x line = function
+  | Branch (u, d) ->
+      let arm tag { names; body } =
+        let payload = fresh "b" in
+        let scope', wrap =
+          match names with
+          | [] -> scope, (fun k -> k)
+          | [ n ] ->
+              Names.add n scope, (fun k -> Let (n, Var payload, k))
+          | ns ->
+              List.fold_left (fun s n -> Names.add n s) scope ns,
+              (fun k ->
+                List.fold_right
+                  (fun (i, n) k -> Let (n, Proj (i, Var payload), k))
+                  (List.mapi (fun i n -> (i, n)) ns) k)
+        in
+        { tag; bind = payload;
+          body = wrap (lower scope' (Some payload) line body) }
+      in
+      Switch (Var x, [ arm up u; arm down d ])
+  | Cond (test, l) ->
+      if not (uses_input test) then error l ("条件の中で _ を使っていません。x -> (_ = 0)? のように調べる値を流すか、"
+                 ^ "{ (x = 0)? -> ... ; else -> ... } のガードを使ってください");
+      condition scope x l test
+  | s when uses_input s -> lower scope (Some x) line s
+  | Lit _ | ListLit _ | Pair _ | Op _ | Guard _ ->
+      error line "流れてきた値を捨てています"
+  | s -> App (lower scope None line s, Var x)
+
+(* 定義の引数の列。右辺が _ で始まるなら、入力の引数を1つ足す *)
+let arguments d =
+  if uses_input d.rhs then
+    let x = fresh "in" in
+    (d.params @ [ x ], Some x)
+  else (d.params, None)
+
+let lambdas args body = List.fold_right (fun a b -> Lam (a, b)) args body
+
+let body_of scope d args input =
+  let scope = List.fold_left (fun s a -> Names.add a s) scope args in
+  lower scope input d.line d.rhs
+
+let lower_single scope is_rec d : Core.def =
+  let args, input = arguments d in
+  let inner = if is_rec then Names.add d.dname scope else scope in
+  let body = body_of inner d args input in
+  let value =
+    match is_rec, args with
+    | true, first :: rest -> Rec (d.dname, first, lambdas rest body)
+    | true, [] -> error d.line "rec は関数にだけ付けられます"
+    | false, _ -> lambdas args body
+  in
+  { Core.name = d.dname; value }
+
+(* rec a ... and b ... は、(どれを実行するか | 引数の束) を受ける
+   1つの再帰関数にまとめる *)
+let lower_group scope (ds : definition list) : Core.def list =
+  let group = fresh "group" in
+  let members = List.map (fun d -> (d, arguments d)) ds in
+  let wrapper i (_, (args, _)) =
+    let names = List.map (fun _ -> fresh "a") args in
+    lambdas names
+      (App (Var group,
+            Tuple [ Inject (i, Unit);
+                    Tuple (List.map (fun a -> Var a) names) ]))
+  in
+  let inner =
+    List.fold_left (fun s d -> Names.add d.dname s) scope ds
+  in
+  let param = fresh "p" in
+  let arm i (d, (args, input)) =
+    if args = [] then error d.line "and の組にできるのは関数だけです";
+    let body = body_of inner d args input in
+    let body =
+      List.fold_right
+        (fun (j, a) k -> Let (a, Proj (j, Proj (1, Var param)), k))
+        (List.mapi (fun j a -> (j, a)) args) body
+    in
+    (* 組の仲間の名前を使えるようにする *)
+    let body =
+      List.fold_right
+        (fun (j, ((m : definition), _ as mm)) k ->
+          Let (m.dname, wrapper j mm, k))
+        (List.mapi (fun j m -> (j, m)) members) body
+    in
+    { tag = i; bind = fresh "u"; body }
+  in
+  let merged =
+    Rec (group, param, Switch (Proj (0, Var param), List.mapi arm members))
+  in
+  { Core.name = group; value = merged }
+  :: List.mapi
+       (fun i ((d, _) as m) -> { Core.name = d.dname; value = wrapper i m })
+       members
+
+let compile (src : string) : Core.def list =
+  let items = program (lex src) in
+  let signed =
+    List.filter_map (function Signature n -> Some n | Group _ -> None) items
+  in
+  let _, defs =
+    List.fold_left
+      (fun (scope, acc) item ->
+        match item with
+        | Signature _ -> (scope, acc)
+        | Group (is_rec, ds) ->
+            List.iter
+              (fun d ->
+                if Names.mem d.dname scope then
+                  error d.line (d.dname ^ " は定義済みです"))
+              ds;
+            let out =
+              match ds with
+              | [ d ] -> [ lower_single scope is_rec d ]
+              | _ ->
+                  if not is_rec then
+                    error (List.hd ds).line "and の組には rec が必要です";
+                  List.iter
+                    (fun d ->
+                      if not (List.mem d.dname signed) then
+                        error d.line (d.dname ^ " に型の署名がありません"))
+                    ds;
+                  lower_group scope ds
+            in
+            let scope =
+              List.fold_left (fun s d -> Names.add d.dname s) scope ds
+            in
+            (scope, acc @ out))
+      (Names.empty, []) items
+  in
+  defs

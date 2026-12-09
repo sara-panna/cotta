@@ -1,0 +1,21 @@
+(* リストの反転 *)
+rec rev acc := _ -> (:)? -> {
+  Up#List(h | t) |-> t -> rev ((h | acc) -> (:)) ;
+  Down#Empty     |-> acc
+};
+
+(* 呼び合う2つの関数 *)
+rec even : Int => Str;
+rec odd  : Int => Str;
+
+rec even := _ -> (_ = 0)? -> {
+  Up   |-> "偶数" ;
+  Down |-> (_ - 1) -> odd
+}
+and odd := _ -> (_ = 0)? -> {
+  Up   |-> "奇数" ;
+  Down |-> (_ - 1) -> even
+};
+
+main := ( <1, 2, 3> -> rev <>
+        | 1_000_001 -> even );
