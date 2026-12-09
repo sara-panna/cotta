@@ -4,7 +4,7 @@
 
 ## pipec-v3.1-python (files4.zip)
 
-Python 製のコンパイラ pipec(PN v3.1 → 単体 C11)。HM 型推論、Perceus、64B セルのスラブアロケータ、fork-join プールなどを含む。
+Python 製のコンパイラ pipec(さらさら記法 v3.1 → 単体 C11)。HM 型推論、Perceus、64B セルのスラブアロケータ、fork-join プールなどを含む。
 
 - 仕様 v3.3 との差: `mod`、`⊤`、`|->`、`*[ ... ]`、`in` / `∈`、`f x`、`.IDENT`、`f"..."` 未対応。`==` や後置 `*` の古い構文。整数は63bit、Float は binary32。出力は C11。
 - zip には `examples/` と `tests/` が入っていない(`run.py` と README は参照しているが無い)。README の「35通過」は再現できない。
