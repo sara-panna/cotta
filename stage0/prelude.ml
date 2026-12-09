@@ -15,17 +15,27 @@ type ctor = {
   csum : string;                  (* どの和の構成子か *)
   csumid : int;                   (* 和の番号(宣言順、1 始まり。表示用の札) *)
   ctag : int;                     (* その和の中の位置(1 始まり) *)
-  mutable aliases : string list;  (* 別名。枝にも式にも書ける *)
+  born : int;                     (* 宣言された順(上から下へ。これより上の位置からは見えない) *)
+  mutable alias_born : (string * int) list;  (* 別名と、その宣言された順 *)
   mutable std_aliases : string list; (* そのうち、標準(prelude.pn)が付けたもの *)
 }
 
 let ctors : ctor list ref = ref []   (* 宣言順 *)
 let loading_std = ref false
 
-let reset () = ctors := []; loading_std := false
+(* 宣言(型と別名)の通し番号。いまの位置から見える宣言は、番号が limit 以下のものだけ。
+   下の宣言は、上の文の意味に影響しない(上から下へだけ伝わる) *)
+let step = ref 0
+let limit = ref max_int
+
+let reset () = ctors := []; loading_std := false; step := 0; limit := max_int
+
+let named c n =
+  (c.cname = n && c.born <= !limit)
+  || List.exists (fun (a, b) -> a = n && b <= !limit) c.alias_born
 
 (* 名前(別名も)に当てはまる構成子を、宣言順に全部。別の和が同じ名前を持つことがある *)
-let candidates n = List.filter (fun c -> c.cname = n || List.mem n c.aliases) !ctors
+let candidates n = List.filter (fun c -> named c n) !ctors
 
 let sum_list cs = List.fold_left (fun acc c -> if List.mem c.csum acc then acc else acc @ [ c.csum ]) [] cs
 
@@ -46,7 +56,7 @@ let resolve n =
 
 (* 型を明示した名前(色.Red): その型の構成子 *)
 let ctor_in sum n =
-  List.find_opt (fun c -> c.csum = sum && (c.cname = n || List.mem n c.aliases)) !ctors
+  List.find_opt (fun c -> c.csum = sum && named c n) !ctors
 
 (* 存在するかだけ(曖昧でもよい) *)
 let find_pattern n = match candidates n with [] -> None | c :: _ -> Some c
@@ -60,21 +70,23 @@ let declare sum names =
     raise (Error (sum ^ " は定義済みの型です"));
   if List.length names > 255 then raise (Error "構成子が多すぎます(1つの和に 255 まで)");
   let id = List.length (sums_of !ctors) + 1 in
+  incr step;
   if id > 255 then raise (Error "和が多すぎます(255 まで)");
   List.iteri
     (fun i n ->
       (* 同じ名前の構成子は、別の型になら宣言できる。同じ型の中や、別名とは重ならない *)
-      if List.exists (fun c -> (c.csum = sum && c.cname = n) || List.mem n c.aliases) !ctors then
+      if List.exists (fun c -> (c.csum = sum && c.cname = n) || List.mem_assoc n c.alias_born) !ctors then
         raise (Error (n ^ " は定義済みの構成子です"));
       ctors :=
         !ctors
-        @ [ { cname = n; csum = sum; csumid = id; ctag = i + 1; aliases = []; std_aliases = [] } ])
+        @ [ { cname = n; csum = sum; csumid = id; ctag = i + 1; born = !step; alias_born = []; std_aliases = [] } ])
     names
 
 (* 別名を、決まった構成子に足す *)
 let add_alias_ctor alias c =
   if candidates alias <> [] then raise (Error (alias ^ " は定義済みの構成子です"));
-  c.aliases <- c.aliases @ [ alias ];
+  incr step;
+  c.alias_born <- c.alias_born @ [ (alias, !step) ];
   if !loading_std then c.std_aliases <- c.std_aliases @ [ alias ]
 
 (* 別名を足す: alias := target; の形の定義 *)
@@ -84,10 +96,10 @@ let add_alias alias target =
   | Some c -> add_alias_ctor alias c
 
 (* 同じ和の構成子を、宣言順に *)
-let members sum = List.filter (fun c -> c.csum = sum) !ctors
+let members sum = List.filter (fun c -> c.csum = sum && c.born <= !limit) !ctors
 
 (* 和の名前を、宣言順に(重複なし) *)
-let sums () = sums_of !ctors
+let sums () = sums_of (List.filter (fun c -> c.born <= !limit) !ctors)
 
 (* 和の番号とタグから構成子の名前。見つからなければ「タグ3」のように *)
 let name_of s t =

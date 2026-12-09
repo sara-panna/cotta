@@ -153,6 +153,7 @@ type item =
   | Group of bool * definition list  (* rec か, 定義の組 *)
   | Type of string * string list     (* type 宣言(登録は読んだ時点で済んでいる) *)
   | Alias of string                  (* 別名の定義(同上) *)
+  | Vis of int                       (* この項目から見える宣言の番号(上から下へ) *)
 
 type state = {
   toks : (token * int) array;
@@ -483,7 +484,7 @@ let program (toks : (token * int) array) : item list =
              | ds -> Group (is_rec, ds))
       in
       expect st ";";
-      items (item :: acc)
+      items (item :: Vis !Prelude.step :: acc)
     end
   in
   items []
@@ -892,6 +893,7 @@ let run_items ~is_std scope items =
   List.fold_left
     (fun (scope, acc) item ->
       match item with
+      | Vis n -> Prelude.limit := n; (scope, acc)
       | Signature _ | Type _ | Alias _ -> (scope, acc)
       | Group (is_rec, ds) ->
           List.iter
@@ -934,8 +936,10 @@ let compile (src : string) : Core.def list =
   Prelude.loading_std := false;
   let std_scope, std_defs = run_items ~is_std:true Names.empty std_items in
   Opt.std_defs := List.map (fun (d : Core.def) -> (d.name, d.value)) std_defs;
+  Prelude.limit := max_int;
   let items = program (lex src) in
   let _, defs = run_items ~is_std:false std_scope items in
+  Prelude.limit := max_int;
   (* 糖衣は標準の定義の呼び出しになっているので、展開して片付ける。標準の定義そのものは出力しない *)
   List.map
     (fun (d : Core.def) ->

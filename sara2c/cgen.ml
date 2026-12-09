@@ -261,13 +261,13 @@ and member_labels g (arms : arm list) : arm -> string =
           arms)
       (Prelude.sums ())
   in
-  (* 別の型にも同じ名前の構成子があるときは、PN_色_RED のように型の名前を前につけて、enum の名前がぶつからないようにする *)
-  let shared (a : arm) = List.length (Prelude.candidates a.name) > 1 in
+  (* 宣言した型の構成子は、いつも PN_色_RED のように型の名前を前につける。
+     同じ名前の別の型があるかどうかで名前が変わらないようにする(位置や他の宣言に左右されない) *)
   let base (a : arm) =
     let u = String.uppercase_ascii a.name in
     let u =
       match owner with
-      | Some s when shared a && ident_ok s -> String.uppercase_ascii s ^ "_" ^ u
+      | Some s when ident_ok s -> String.uppercase_ascii s ^ "_" ^ u
       | _ -> u
     in
     if ident_ok a.name && not (taken u) then u else Printf.sprintf "MEMBER_%d" a.tag
