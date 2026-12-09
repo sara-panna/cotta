@@ -260,15 +260,25 @@ and dispatch g fc env ~tail s arms : string =
   let r = fresh g "r" in
   if not tail then emit fc "pn_val %s = nullptr;" r;
   emit fc "switch (pn_index(%s)) {" ts;
-  (* 仲間の名前を、番号の名前にする。C の名前にならない字を含むときは、番号だけにする *)
+  (* 仲間の名前を、番号の名前にする: even → PN_EVEN。
+     C の名前にならない字(日本語など)を含むときや、同じ名前になってしまうとき
+     (even と Even など)、PN_UP / PN_DOWN とぶつかるときは、PN_MEMBER_2 のように番号だけにする。
+     stdio.h の EOF のようなマクロとぶつからないよう、PN_ を前につける *)
   let ident_ok n =
     n <> ""
     && (match n.[0] with '0' .. '9' -> false | _ -> true)
     && String.for_all (function 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true | _ -> false) n
   in
-  let label (i, n, _) = if ident_ok n then "仲間_" ^ n else Printf.sprintf "仲間_%d" i in
+  let upper = List.map (fun (_, n, _) -> String.uppercase_ascii n) arms in
+  let taken x = List.length (List.filter (( = ) x) upper) > 1 || x = "UP" || x = "DOWN" in
+  let base ((i, n, _) : int * string * core) =
+    let u = String.uppercase_ascii n in
+    if ident_ok n && not (taken u) then u else Printf.sprintf "MEMBER_%d" i
+  in
+  let label a = "PN_" ^ base a in
+  let enum_tag = "PN_AUTOGEN_" ^ String.concat "_" (List.map base arms) in
   Buffer.add_string g.members
-    (Printf.sprintf "enum : uint32_t { %s };\n"
+    (Printf.sprintf "enum %s : uint32_t { %s };\n" enum_tag
        (String.concat ", " (List.map (fun ((i, _, _) as a) -> Printf.sprintf "%s = %d" (label a) i) arms)));
   List.iter
     (fun ((_, _, body) as a) ->
