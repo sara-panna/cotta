@@ -28,6 +28,8 @@ let rec fv = function
       List.fold_left
         (fun acc a -> S.union acc (S.remove a.bind (fv a.body)))
         (fv s) arms
+  | Dispatch (s, arms) ->
+      List.fold_left (fun acc (_, b) -> S.union acc (fv b)) (fv s) arms
   | Lam (x, b) -> S.remove x (fv b)
   | Rec (self, x, b) -> S.remove self (S.remove x (fv b))
 
@@ -168,6 +170,7 @@ let rec expr g fc env (e : core) : string =
   | Lam (x, b) -> closure g fc env ~self:None ~param:x ~body:b
   | Rec (self, x, b) -> closure g fc env ~self:(Some self) ~param:x ~body:b
   | Switch (s, arms) -> switch g fc env ~tail:false s arms
+  | Dispatch (s, arms) -> dispatch g fc env ~tail:false s arms
 
 (* 関数の末尾の位置。どの道も return で終わる *)
 and tail_expr g fc env (e : core) : unit =
@@ -181,24 +184,17 @@ and tail_expr g fc env (e : core) : unit =
       let tv = expr g fc env v in
       tail_expr g fc { vars = M.add x tv env.vars; owned = tv :: env.owned } k
   | Switch (s, arms) -> ignore (switch g fc env ~tail:true s arms)
+  | Dispatch (s, arms) -> ignore (dispatch g fc env ~tail:true s arms)
   | _ ->
       let r = expr g fc env e in
       drop_owned fc env;
       emit fc "return %s;" r
 
-(* Up / Down の枝は、C では 上 / 下 と書く(生成するコードの先頭で PN_UP / PN_DOWN の別名にする)。
-   rec の組の中継(%group)は、タグが「何番目の仲間か」なので、数のまま書く *)
-and tag_label ~updown tag =
-  if not updown then string_of_int tag
-  else if tag = up then "上"
-  else if tag = down then "下"
-  else string_of_int tag
-
 (* eq / lt を直接分岐するときは、Up () / Down () を作らずに C の比較で分ける。
-   枝が上と下の2つなら if / else、それ以外は switch。
+   枝が上と下の2つなら if / else、それ以外は switch。Up / Down の枝は、C では
+   上 / 下 と書く(生成するコードの先頭で PN_UP / PN_DOWN の別名にする)。
    定数を左に置く(どの行も聞いているのは tag だから、上か下かを目で拾いやすい) *)
 and switch g fc env ~tail s arms : string =
-  let updown = (match s with Proj (0, _) -> false | _ -> true) in
   let cond, tag_expr, payload_expr, scrut =
     match s with
     | Prim (((Eq | Lt) as p), [ a; b ]) ->
@@ -206,7 +202,7 @@ and switch g fc env ~tail s arms : string =
         let tb = expr g fc env b in
         let c = fresh g "c" in
         emit fc "bool %s = %s_b(%s, %s);" c (prim_fn p) ta tb;
-        (Printf.sprintf "%s" c, Printf.sprintf "(%s ? 上 : 下)" c, "pn_unit", None)
+        (c, Printf.sprintf "(%s ? 上 : 下)" c, "pn_unit", None)
     | _ ->
         let ts = expr g fc env s in
         let tg = Printf.sprintf "pn_tag(%s)" ts in
@@ -230,23 +226,55 @@ and switch g fc env ~tail s arms : string =
   in
   let indented f = fc.ind <- fc.ind + 1; f (); fc.ind <- fc.ind - 1 in
   let find t = List.find_opt (fun a -> a.tag = t) arms in
-  (match (updown, arms, find up, find down) with
-   | true, [ _; _ ], Some u, Some d ->
+  (match (arms, find up, find down) with
+   | [ _; _ ], Some u, Some d ->
        emit fc "if (%s) {" cond;
        indented (fun () -> arm_body ~brk:false u);
        emit fc "} else {";
        indented (fun () -> arm_body ~brk:false d);
        emit fc "}"
    | _ ->
-       emit fc "switch (%s) {" (if updown then tag_expr else "pn_tag(" ^ Option.get scrut ^ ")");
+       emit fc "switch (%s) {" tag_expr;
        List.iter
          (fun arm ->
-           emit fc "case %s: {" (tag_label ~updown arm.tag);
+           let label =
+             if arm.tag = up then "上" else if arm.tag = down then "下"
+             else string_of_int arm.tag
+           in
+           emit fc "case %s: {" label;
            indented (fun () -> arm_body ~brk:true arm);
            emit fc "}")
          arms;
        emit fc "default: pn_fail(\"合う枝がありません\");";
        emit fc "}");
+  if tail then begin
+    emit fc "unreachable();";
+    ""
+  end
+  else r
+
+(* rec の組で、番号(整数)で仲間を選ぶ。タグの分岐(switch)とは別 *)
+and dispatch g fc env ~tail s arms : string =
+  let ts = expr g fc env s in
+  let r = fresh g "r" in
+  if not tail then emit fc "pn_val %s = nullptr;" r;
+  emit fc "switch (pn_index(%s)) {" ts;
+  List.iter
+    (fun (i, body) ->
+      emit fc "case %d: {" i;
+      fc.ind <- fc.ind + 1;
+      emit fc "pn_drop(%s);" ts;
+      if tail then tail_expr g fc env body
+      else begin
+        let v = expr g fc env body in
+        emit fc "%s = %s;" r v;
+        emit fc "break;"
+      end;
+      fc.ind <- fc.ind - 1;
+      emit fc "}")
+    arms;
+  emit fc "default: pn_fail(\"合う仲間がありません\");";
+  emit fc "}";
   if tail then begin
     emit fc "unreachable();";
     ""

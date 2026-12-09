@@ -5,7 +5,9 @@
    - Up はタグ 0、Down はタグ 1
    - リストは Up (先頭, 残り) または Down ()   なので (:)? は何もしないで済む
    - 射影の番号は 0 始まり(PN の ① は proj 0)
-   - 比較の演算は Up () か Down () を返す *)
+   - 比較の演算は Up () か Down () を返す
+   - Switch は Up / Down などのタグで分ける。Dispatch は、rec の組(相互再帰)で
+     「どの仲間か」を整数の番号で選ぶ。タグと番号は別のもの *)
 
 type const =
   | Int of int64
@@ -23,6 +25,7 @@ type core =
   | Tuple of core list
   | Inject of int * core                   (* タグ, 中身 *)
   | Switch of core * arm list
+  | Dispatch of core * (int * core) list   (* 番号の式, (仲間の番号, 本体) *)
   | Proj of int * core
   | Lam of string * core                   (* 引数, 本体 *)
   | Rec of string * string * core          (* 自分の名前, 引数, 本体 *)
@@ -69,6 +72,9 @@ let rec to_sexp = function
   | Tuple xs -> node "tuple" (List.map to_sexp xs)
   | Inject (t, p) -> node "inject" [ num t; to_sexp p ]
   | Switch (s, arms) -> node "switch" (to_sexp s :: List.map arm_to_sexp arms)
+  | Dispatch (s, arms) ->
+      node "dispatch"
+        (to_sexp s :: List.map (fun (i, b) -> List [ num i; to_sexp b ]) arms)
   | Proj (i, t) -> node "proj" [ num i; to_sexp t ]
   | Lam (x, b) -> node "lam" [ Atom x; to_sexp b ]
   | Rec (self, x, b) -> node "rec" [ Atom self; Atom x; to_sexp b ]
@@ -179,6 +185,13 @@ let rec eval env = function
             | Some a -> eval (Env.add a.bind payload env) a.body
             | None -> fail "合う枝がありません")
        | _ -> fail "タグのない値は分岐できません")
+  | Dispatch (s, arms) ->
+      (match eval env s with
+       | VInt n ->
+           (match List.find_opt (fun (i, _) -> Int64.of_int i = n) arms with
+            | Some (_, body) -> eval env body
+            | None -> fail "合う仲間がありません")
+       | _ -> fail "番号のない値では選べません")
   | Proj (i, t) ->
       (match eval env t with
        | VTuple xs when i >= 0 && i < Array.length xs -> xs.(i)

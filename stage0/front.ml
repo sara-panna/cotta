@@ -501,7 +501,7 @@ let lower_group scope (ds : definition list) : Core.def list =
     let names = List.map (fun _ -> fresh "a") args in
     lambdas names
       (App (Var group,
-            Tuple [ Inject (i, Unit);
+            Tuple [ Const (Int (Int64.of_int i));
                     Tuple (List.map (fun a -> Var a) names) ]))
   in
   let inner =
@@ -523,10 +523,10 @@ let lower_group scope (ds : definition list) : Core.def list =
           Let (m.dname, wrapper j mm, k))
         (List.mapi (fun j m -> (j, m)) members) body
     in
-    { tag = i; bind = fresh "u"; body }
+    (i, body)
   in
   let merged =
-    Rec (group, param, Switch (Proj (0, Var param), List.mapi arm members))
+    Rec (group, param, Dispatch (Proj (0, Var param), List.mapi arm members))
   in
   { Core.name = group; value = merged }
   :: List.mapi
