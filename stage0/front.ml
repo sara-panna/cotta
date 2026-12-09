@@ -206,19 +206,26 @@ and application st =
   let rec go f = if starts_atom () then go (Apply (f, atom st)) else f in
   go (atom st)
 
-(* 後ろに .1 .2 と続けて、組の何番目かを取れる: _.1、(_.1).2、_.1.2 *)
+(* 後ろに .1 と付けて、組の何番目かを取れる: _.1、(a | b).2。
+   つなげて書くのは許さない。_.1.2 や ①.1 ではなく、(_.1).2、(①).1 のように括弧で囲む
+   (user.data.address より (user.data).address のほうが、どこで取っているか見えるから) *)
 and atom st =
-  let rec go e =
-    if peek st = SYM "." then begin
-      let l = line st in
-      advance st;
-      match peek st with
-      | NUM n when n >= 1L && n <= 1_000_000L -> advance st; go (Dot (e, Int64.to_int n))
-      | NUM _ -> error l "番号は 1 から始まります(.1 が 1 番目)"
-      | _ -> error l ". の後には番号を書きます"
-    end else e
-  in
-  go (atom_head st)
+  let l = line st in
+  let already = (match peek st with HOLE_AT _ -> true | _ -> false) in
+  let e = atom_head st in
+  if peek st <> SYM "." then e
+  else begin
+    let chain () = error l "つなげて書けません。(_.1).2 のように括弧で囲みます" in
+    if already then chain ();
+    advance st;
+    match peek st with
+    | NUM n when n >= 1L && n <= 1_000_000L ->
+        advance st;
+        if peek st = SYM "." then chain ();
+        Dot (e, Int64.to_int n)
+    | NUM _ -> error l "番号は 1 から始まります(.1 が 1 番目)"
+    | _ -> error l ". の後には番号を書きます"
+  end
 
 and atom_head st =
   let l = line st in
