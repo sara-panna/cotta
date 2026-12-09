@@ -141,7 +141,7 @@ type definition = {
 }
 
 type item =
-  | Signature of string
+  | Signature of string * string option  (* 名前, 結果の型(=> の右が型の名前ひとつのときだけ) *)
   | Group of bool * definition list  (* rec か, 定義の組 *)
   | Type of string * string list     (* type 宣言(登録は読んだ時点で済んでいる) *)
   | Alias of string                  (* 別名の定義(同上) *)
@@ -378,8 +378,16 @@ let program (toks : (token * int) array) : item list =
       let item =
         match peek st, peek2 st with
         | NAME n, SYM ":" ->
-            while peek st <> SYM ";" && peek st <> EOF do advance st done;
-            Signature n
+            (* 署名は読み飛ばすが、最後の => の右が名前ひとつなら、結果の型として覚える *)
+            let last = ref [] in
+            while peek st <> SYM ";" && peek st <> EOF do
+              (match peek st with
+               | SYM "=>" -> last := []
+               | NAME t -> last := !last @ [ t ]
+               | _ -> last := !last @ [ "" ]);
+              advance st
+            done;
+            Signature (n, (match !last with [ t ] when t <> "" -> Some t | _ -> None))
         | NAME s, SYM "->" when (not is_rec) && peek3 st = NAME "usetype" ->
             let l = line st in
             advance st; advance st; advance st;
@@ -445,12 +453,40 @@ let nil = Inject (sum1, tag2, Unit)
 module Names = Set.Make (String)
 
 (* input: 穴が指す Core の名前。scope: 使える名前 *)
-let rec lower scope input line = function
+(* 署名の結果の型(和の名前)。定義の「結果の位置」にある構成子は、この型の構成子とみなす。
+   結果の位置: 枝の本体、パイプの最後の段、ガードの本体と fallback。引数や組の中などは含めない *)
+let expected : string option ref = ref None
+let result_sums : (string * string) list ref = ref []
+
+let with_exp e f =
+  let old = !expected in
+  expected := e;
+  match f () with
+  | v -> expected := old; v
+  | exception ex -> expected := old; raise ex
+
+(* 名前から構成子を決める。結果の型が分かっていれば、その型の構成子 *)
+let ctor_for n l : Prelude.ctor =
+  let cs = Prelude.candidates n in
+  match !expected with
+  | Some s when cs <> [] ->
+      (match List.find_opt (fun (c : Prelude.ctor) -> c.csum = s) cs with
+       | Some c -> c
+       | None ->
+           error l (n ^ " は " ^ s ^ " の構成子ではありません(署名の結果の型は " ^ s ^ ")"))
+  | _ -> (try Option.get (Prelude.resolve n) with Prelude.Error m -> error l m)
+
+let rec lower scope input line e =
+  match e with
+  | Name _ | Pipe _ | Guard _ | Apply _ -> lower_t scope input line e
+  | _ -> with_exp None (fun () -> lower_t scope input line e)
+
+and lower_t scope input line = function
   | Hole -> Var (need input line)
   | Dot (e, i) -> Proj (i, lower scope input line e)
   | Name (n, l) when Prelude.candidates n <> [] ->
       (* 構成子は、値を包む関数としても使える。複数の型にある名前は、usetype で決める *)
-      let c = (try Option.get (Prelude.find_expr n) with Prelude.Error m -> error l m) in
+      let c = ctor_for n l in
       let x = fresh "x" in
       Lam (x, Inject (c.Prelude.csumid, c.Prelude.ctag, Var x))
   | Name (x, l) ->
@@ -477,21 +513,31 @@ let rec lower scope input line = function
       (* 条件は単独の段としてだけ書ける(下の stage で扱う) *)
       let x = fresh "x" in
       Lam (x, condition scope x l test)
-  | Apply (f, a) -> App (lower scope input line f, lower scope input line a)
+  | Apply (f, a) ->
+      (* 構成子を直接適用する(Circle 3)ときだけ、結果の型が効く *)
+      let fe = match f with Name _ -> !expected | _ -> None in
+      let lf = with_exp fe (fun () -> lower scope input line f) in
+      App (lf, with_exp None (fun () -> lower scope input line a))
   | Op (p, a, b) ->
       Prim (p, [ lower scope input line a; lower scope input line b ])
   | Pipe (head, stages) ->
-      List.fold_left
-        (fun value (s, l) ->
-          let x = fresh "x" in
-          Let (x, value, stage scope x l s))
-        (lower scope input line head)
-        stages
+      let exp = !expected in
+      let n = List.length stages in
+      let _, v =
+        List.fold_left
+          (fun (i, value) (s, l) ->
+            let x = fresh "x" in
+            (* 最後の段だけが結果の位置 *)
+            (i + 1, Let (x, value, with_exp (if i = n then exp else None) (fun () -> stage scope x l s))))
+          (1, with_exp None (fun () -> lower scope input line head))
+          stages
+      in
+      v
   | Branch _ -> error line "分岐は -> の後に書きます"
   | Guard (clauses, fallback) ->
       List.fold_right
         (fun (test, body, l) rest ->
-          Switch (lower scope input l test,
+          Switch (with_exp None (fun () -> lower scope input l test),
             [ { tag = tag1; name = Prelude.name_of_tag tag1; bind = fresh "u"; body = lower scope input l body };
               { tag = tag2; name = Prelude.name_of_tag tag2; bind = fresh "u"; body = rest } ]))
         clauses
@@ -503,7 +549,7 @@ and need input line =
   | None -> error line "ここには流れてくる値がないので _ は使えません"
 
 and condition scope x line test =
-  Switch (lower scope (Some x) line test,
+  Switch (with_exp None (fun () -> lower scope (Some x) line test),
     [ { tag = tag1; name = Prelude.name_of_tag tag1; bind = fresh "u"; body = Inject (sum1, tag1, Var x) };
       { tag = tag2; name = Prelude.name_of_tag tag2; bind = fresh "u"; body = Inject (sum1, tag2, Var x) } ])
 
@@ -600,7 +646,7 @@ let lambdas args body = List.fold_right (fun a b -> Lam (a, b)) args body
 
 let body_of scope d args input =
   let scope = List.fold_left (fun s a -> Names.add a s) scope args in
-  lower scope input d.line d.rhs
+  with_exp (List.assoc_opt d.dname !result_sums) (fun () -> lower scope input d.line d.rhs)
 
 let lower_single scope is_rec d : Core.def =
   let args, input = arguments d in
@@ -668,8 +714,15 @@ let compile (src : string) : Core.def list =
   Prelude.loading_std := false;
   let items = program (lex src) in
   let signed =
-    List.filter_map (function Signature n -> Some n | _ -> None) items
+    List.filter_map (function Signature (n, _) -> Some n | _ -> None) items
   in
+  (* 署名の結果の型が、宣言した和の名前なら、その定義の結果の位置の構成子はその型 *)
+  result_sums :=
+    List.filter_map
+      (function
+        | Signature (n, Some t) when List.mem t (Prelude.sums ()) -> Some (n, t)
+        | _ -> None)
+      items;
   Prelude.prefer := None;
   let _, defs =
     List.fold_left
