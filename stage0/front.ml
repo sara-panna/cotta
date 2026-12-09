@@ -69,11 +69,7 @@ let lex (src : string) : (token * int) array =
       done;
       (* maximumBy? のように、名前の末尾の ? は名前の一部 *)
       if !j < n && src.[!j] = '?' then incr j;
-      let name = String.sub src !i (!j - !i) in
-      (* 上と下は、Up と Down の書き方として取ってある。名前には使えない *)
-      if name = "上" || name = "下" then
-        error !line ("「" ^ name ^ "」は予約されています(名前には使えません)");
-      push (NAME name);
+      push (NAME (String.sub src !i (!j - !i)));
       i := !j
     end
     else if c >= '0' && c <= '9' then begin
@@ -132,7 +128,7 @@ type expr =
   | Apply of expr * expr             (* f a *)
   | Op of prim * expr * expr
   | Pipe of expr * (expr * int) list (* 先頭, 段(式, 行) *)
-  | Branch of branch_arm * branch_arm
+  | Branch of (string * int * branch_arm) list   (* 構成子の名前, 行, 枝。名前は lower で表を引く *)
   | Guard of (expr * expr * int) list * expr   (* (条件, 式, 行) の列と else *)
 
 and branch_arm = { names : string list; body : expr }
@@ -156,6 +152,7 @@ type state = {
 
 let peek st = fst st.toks.(st.pos)
 let peek2 st = fst st.toks.(min (st.pos + 1) (Array.length st.toks - 1))
+let peek3 st = fst st.toks.(min (st.pos + 2) (Array.length st.toks - 1))
 let line st = snd st.toks.(st.pos)
 let advance st = st.pos <- st.pos + 1
 
@@ -175,9 +172,15 @@ let rec pipeline st =
   let rec stages acc =
     if accept st "->" then begin
       let l = line st in
+      (* { の次が「構成子の名前 |->」(か # のメモ)なら、構成子ごとの分岐。
+         名前のあとに ( が来る形(Up(h | t) |-> …)は、ガードの (条件)? と見分けがつかないので、
+         標準の表にある名前のときだけ分岐とみなす *)
       let two_way =
         peek st = SYM "{"
-        && (match peek2 st with NAME ("Up" | "Down") -> true | _ -> false)
+        && (match peek2 st, peek3 st with
+            | NAME n, (SYM "|->" | SYM "#") -> n <> "else"
+            | NAME n, SYM "(" -> Prelude.find_pattern n <> None
+            | _ -> false)
       in
       let s = if two_way then branch st else comparison st in
       stages ((s, l) :: acc)
@@ -322,11 +325,7 @@ and branch st =
   expect st "{";
   let arm () =
     let al = line st in
-    let tag =
-      match name st with
-      | ("Up" | "Down") as t -> t
-      | _ -> error al "枝は Up か Down で始めます"
-    in
+    let tag = name st in
     if accept st "#" then ignore (name st);    (* 人向けのメモ *)
     let names =
       if accept st "(" then begin
@@ -338,17 +337,21 @@ and branch st =
         go []
       end else []
     in
+    List.iter
+      (fun n ->
+        if Prelude.reserved n then
+          error al ("「" ^ n ^ "」は標準の構成子の名前です(名前には使えません)"))
+      names;
     expect st "|->";
-    (tag, { names; body = pipeline st })
+    (tag, al, { names; body = pipeline st })
   in
-  let first = arm () in
-  expect st ";";
-  let second = arm () in
-  ignore (accept st ";");
-  expect st "}";
-  match first, second with
-  | ("Up", u), ("Down", d) | ("Down", d), ("Up", u) -> Branch (u, d)
-  | _ -> error l "Up と Down を1つずつ書きます"
+  let rec arms acc =
+    let a = arm () in
+    if accept st ";" && peek st <> SYM "}" then arms (a :: acc)
+    else (expect st "}"; List.rev (a :: acc))
+  in
+  ignore l;
+  Branch (arms [])
 
 let definition st =
   let l = line st in
@@ -416,9 +419,11 @@ module Names = Set.Make (String)
 let rec lower scope input line = function
   | Hole -> Var (need input line)
   | Dot (e, i) -> Proj (i, lower scope input line e)
-  | Name (("inU" | "inD") as t, _) ->
+  | Name (n, _) when Prelude.find_expr n <> None ->
+      (* 構成子は、値を包む関数としても使える *)
+      let c = Option.get (Prelude.find_expr n) in
       let x = fresh "x" in
-      Lam (x, Inject ((if t = "inU" then tag1 else tag2), Var x))
+      Lam (x, Inject (c.Prelude.ctag, Var x))
   | Name (x, l) ->
       if not (Names.mem x scope) then
         error l (x ^ " はまだ定義されていません");
@@ -475,7 +480,7 @@ and condition scope x line test =
 
 (* パイプの1段。x が手前から流れてきた値 *)
 and stage scope x line = function
-  | Branch (u, d) ->
+  | Branch arms ->
       let arm tag name { names; body } =
         let payload = fresh "b" in
         let scope', wrap =
@@ -493,7 +498,31 @@ and stage scope x line = function
         { tag; name; bind = payload;
           body = wrap (lower scope' (Some payload) line body) }
       in
-      Switch (Var x, [ arm tag1 "Up" u; arm tag2 "Down" d ])
+      (* 枝の名前を表で引く。同じ和の構成子が、1つずつ全部そろっていること *)
+      let resolved =
+        List.map
+          (fun (n, l, a) ->
+            match Prelude.find_pattern n with
+            | Some c -> (c, l, a)
+            | None -> error l (n ^ " は構成子ではありません"))
+          arms
+      in
+      let sum = (match resolved with (c, _, _) :: _ -> c.Prelude.csum | [] -> "") in
+      List.iteri
+        (fun i ((c : Prelude.ctor), l, _) ->
+          if c.csum <> sum then error l (c.cname ^ " は、ほかの枝と別の和の構成子です");
+          List.iteri
+            (fun j ((c2 : Prelude.ctor), _, _) ->
+              if j < i && c2.ctag = c.ctag then
+                error l (c.cname ^ " の枝が2つあります"))
+            resolved)
+        resolved;
+      List.iter
+        (fun (m : Prelude.ctor) ->
+          if not (List.exists (fun ((c : Prelude.ctor), _, _) -> c.ctag = m.ctag) resolved) then
+            error line (m.cname ^ " の枝がありません"))
+        (Prelude.members sum);
+      Switch (Var x, List.map (fun ((c : Prelude.ctor), _, a) -> arm c.ctag c.cname a) resolved)
   | Cond (test, l) ->
       if not (uses_input test) then error l ("条件の中で _ を使っていません。x -> (_ = 0)? のように調べる値を流すか、"
                  ^ "{ (x = 0)? -> ... ; else -> ... } のガードを使ってください");
@@ -583,6 +612,11 @@ let compile (src : string) : Core.def list =
         | Group (is_rec, ds) ->
             List.iter
               (fun d ->
+                List.iter
+                  (fun n ->
+                    if Prelude.reserved n then
+                      error d.line ("「" ^ n ^ "」は標準の構成子の名前です(名前には使えません)"))
+                  (d.dname :: d.params);
                 if Names.mem d.dname scope then
                   error d.line (d.dname ^ " は定義済みです"))
               ds;
