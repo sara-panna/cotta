@@ -20,7 +20,7 @@ type token =
   | NAME of string
   | NUM of int64
   | STR of string
-  | CIRCLED of int
+  | HOLE_AT of int
   | SYM of string
   | EOF
 
@@ -54,16 +54,28 @@ let lex (src : string) : (token * int) array =
       if !i >= n then error !line "コメントが閉じていません";
       i := !i + 2
     end
-    else if starts "①" then (push (CIRCLED 1); i := !i + 3)
-    else if starts "②" then (push (CIRCLED 2); i := !i + 3)
-    else if starts "③" then (push (CIRCLED 3); i := !i + 3)
+    else if starts "①" then (push (HOLE_AT 1); i := !i + 3)
+    else if starts "②" then (push (HOLE_AT 2); i := !i + 3)
+    else if starts "③" then (push (HOLE_AT 3); i := !i + 3)
     else if is_start c then begin
       let j = ref !i in
       while !j < n && is_rest src.[!j] do incr j done;
       (* maximumBy? のように、名前の末尾の ? は名前の一部 *)
       if !j < n && src.[!j] = '?' then incr j;
-      push (NAME (String.sub src !i (!j - !i)));
-      i := !j
+      let name = String.sub src !i (!j - !i) in
+      if name = "_" && !j + 1 < n && src.[!j] = '.'
+         && src.[!j + 1] >= '0' && src.[!j + 1] <= '9' then begin
+        (* _.1 は穴の 1 番目。① と同じ。① は 50 までしかないが、_.12 のように何番でも書ける *)
+        let k = ref (!j + 1) in
+        while !k < n && src.[!k] >= '0' && src.[!k] <= '9' do incr k done;
+        (match int_of_string_opt (String.sub src (!j + 1) (!k - !j - 1)) with
+         | Some v when v >= 1 -> push (HOLE_AT v)
+         | _ -> error !line "穴の番号は 1 から始まります(_.1 が 1 番目)");
+        i := !k
+      end else begin
+        push (NAME name);
+        i := !j
+      end
     end
     else if c >= '0' && c <= '9' then begin
       let j = ref !i in
@@ -106,8 +118,7 @@ let lex (src : string) : (token * int) array =
 (* ---- 構文 ---- *)
 
 type expr =
-  | Hole
-  | Nth of int                       (* ①②③。番号は 1 始まり *)
+  | Hole of int option               (* _ は None。_.1 や ① は Some 1(穴の 1 番目)。番号は 1 始まり *)
   | Name of string * int             (* 名前, 行 *)
   | Lit of const
   | Pair of expr list                (* ( a | b ) と () *)
@@ -199,7 +210,7 @@ and application st =
   let starts_atom () =
     match peek st with
     | NAME ("mod" | "and" | "rec") -> false
-    | NAME _ | NUM _ | STR _ | CIRCLED _ | SYM "(" -> true
+    | NAME _ | NUM _ | STR _ | HOLE_AT _ | SYM "(" -> true
     | SYM "<list" -> true
     | _ -> false
   in
@@ -211,8 +222,8 @@ and atom st =
   match peek st with
   | NUM n -> advance st; Lit (Int n)
   | STR s -> advance st; Lit (Str s)
-  | CIRCLED i -> advance st; Nth i
-  | NAME "_" -> advance st; Hole
+  | HOLE_AT i -> advance st; Hole (Some i)
+  | NAME "_" -> advance st; Hole None
   | NAME x -> advance st; Name (x, l)
   | SYM ("<" | "<list") ->
       advance st;
@@ -361,7 +372,7 @@ let fresh base = incr counter; Printf.sprintf "%%%s%d" base !counter
 (* この式の「手前から流れてくる値」を使うかどうか。
    パイプの2段目より後と、分岐の枝の中は、別の値が流れる。 *)
 let rec uses_input = function
-  | Hole | Nth _ -> true
+  | Hole _ -> true
   | Name _ | Lit _ | ConsFn | ConsTest | Branch _ -> false
   | Pair es | ListLit es -> List.exists uses_input es
   | Cond (e, _) -> uses_input e
@@ -378,8 +389,8 @@ module Names = Set.Make (String)
 
 (* input: 穴が指す Core の名前。scope: 使える名前 *)
 let rec lower scope input line = function
-  | Hole -> Var (need input line)
-  | Nth i -> Proj (i, Var (need input line))
+  | Hole None -> Var (need input line)
+  | Hole (Some i) -> Proj (i, Var (need input line))
   | Name (("inU" | "inD") as t, _) ->
       let x = fresh "x" in
       Lam (x, Inject ((if t = "inU" then up else down), Var x))
