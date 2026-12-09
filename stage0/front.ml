@@ -98,7 +98,17 @@ let lex (src : string) : (token * int) array =
     else
       match List.find_opt starts symbols with
       | Some s -> push (SYM s); i := !i + String.length s
-      | None -> error !line ("読めない文字があります: " ^ String.make 1 c)
+      | None ->
+          (* 漢字などは 1 字が複数バイト。先頭のバイトから字の長さを求めて、字ごと出す *)
+          let len =
+            if c < '\x80' then 1
+            else if c >= '\xF0' then 4
+            else if c >= '\xE0' then 3
+            else if c >= '\xC0' then 2
+            else 1
+          in
+          let len = min len (n - !i) in
+          error !line ("読めない文字があります: " ^ String.sub src !i len)
   done;
   push EOF;
   Array.of_list (List.rev !out)

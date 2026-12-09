@@ -63,18 +63,46 @@ let emit fc fmt =
       Buffer.add_char fc.buf '\n')
     fmt
 
-(* バイト列を C の文字列リテラルにする。ASCII の印字文字以外は8進で書く *)
+(* バイト列を C の文字列リテラルにする。
+   正しい UTF-8 の字は、そのまま書く(日本語の文字列が、生成した C でも読める)。
+   次のものだけ、8進(か \ つきの書き方)で書く: 二重引用符と \、制御文字、不正な UTF-8 のバイト、
+   見えない書式文字(右から左への切り替え U+202E など。読み手を惑わせるので)。
+   ? はそのまま書くが、2つ続くときは2つめを \? にする。三字語(??= など)は C23 で規格から
+   消えたけれど、gcc と clang は ??= を見ると警告する(-Wall -Werror で落ちる) *)
 let c_string s =
   let b = Buffer.create (String.length s + 2) in
+  let n = String.length s in
+  let oct i len =
+    for k = 0 to len - 1 do
+      Buffer.add_string b (Printf.sprintf "\\%03o" (Char.code s.[i + k]))
+    done
+  in
+  let invisible u =
+    (u >= 0x80 && u <= 0x9F)
+    || (u >= 0x200B && u <= 0x200F)
+    || (u >= 0x2028 && u <= 0x202E)
+    || (u >= 0x2066 && u <= 0x2069)
+    || u = 0xFEFF
+  in
   Buffer.add_char b '"';
-  String.iter
-    (fun c ->
-      match c with
-      | '"' -> Buffer.add_string b "\\\""
-      | '\\' -> Buffer.add_string b "\\\\"
-      | ' ' .. '~' when c <> '?' -> Buffer.add_char b c
-      | c -> Buffer.add_string b (Printf.sprintf "\\%03o" (Char.code c)))
-    s;
+  let i = ref 0 in
+  let prev_q = ref false in
+  while !i < n do
+    let d = String.get_utf_8_uchar s !i in
+    let len = Uchar.utf_decode_length d in
+    (if Uchar.utf_decode_is_valid d then begin
+       let u = Uchar.to_int (Uchar.utf_decode_uchar d) in
+       if u = 0x22 then Buffer.add_string b "\\\""
+       else if u = 0x5C then Buffer.add_string b "\\\\"
+       else if u = 0x3F then Buffer.add_string b (if !prev_q then "\\?" else "?")
+       else if u >= 0x20 && u < 0x7F then Buffer.add_char b (Char.chr u)
+       else if u < 0x80 || invisible u then oct !i len
+       else Buffer.add_substring b s !i len
+     end
+     else oct !i len);
+    prev_q := (len = 1 && s.[!i] = '?');
+    i := !i + len
+  done;
   Buffer.add_char b '"';
   Buffer.contents b
 
@@ -364,7 +392,8 @@ let generate ~(source : string) (defs : def list) : string =
     (fun i d ->
       let tv = expr g init empty d.value in
       let gname = Printf.sprintf "g%d" i in
-      let label = String.map (fun c -> match c with 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> c | _ -> '_') d.name in
+      (* コメントの中なので、名前はそのまま書ける(UTF-8 も)。コメントを閉じる字だけ避ける *)
+      let label = String.map (function '*' | '/' -> '_' | c -> c) d.name in
       Buffer.add_string global_decls (Printf.sprintf "static pn_val %s; /* %s */\n" gname label);
       emit init "%s = %s;" gname tv;
       g.globals <- (d.name, gname) :: g.globals)
