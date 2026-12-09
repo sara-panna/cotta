@@ -119,7 +119,10 @@ let rec plain_text = function
 let rec ex ?(pat = false) (e : expr) : string =
   match e with
   | Hole -> "hole"
-  | Nth i -> q [| "①"; "②"; "③" |].(i - 1)
+  | Nth i ->
+      let b = Buffer.create 4 in
+      Buffer.add_utf_8_uchar b (Uchar.of_int (0x2460 + i - 1));
+      q (Buffer.contents b)
   | Circled c ->
       let cp = if c >= 'a' then 0x24D0 + Char.code c - Char.code 'a' else 0x24B6 + Char.code c - Char.code 'A' in
       let b = Buffer.create 4 in

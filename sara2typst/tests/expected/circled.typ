@@ -86,3 +86,4 @@
 
 #sara-def($ "pick" colon.eq & hole arr ( ( "ⓐ" arr k ) < ( "ⓑ" arr k ) ) class("closing", "?") arr rail(bb(T), bb(F), "ⓑ", "ⓐ") $)
 #sara-def($ "mix" colon.eq & bundle("ⓐ"; "①"; hole_"c";) $)
+#sara-def($ "pick" colon.eq & hole arr bundle("④"; "⑩"; "⑳"; "①";) $)

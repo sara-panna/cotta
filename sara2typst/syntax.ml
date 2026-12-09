@@ -38,8 +38,8 @@ let symbols =
     ("[", "["); ("]", "]"); ("「", "["); ("」", "]"); ("⟨", "⟨"); ("⟩", "⟩");
     ("<", "<"); (">", ">"); ("|", "|"); (";", ";"); (":", ":"); ("?", "?");
     ("#", "#"); ("+", "+"); ("-", "-"); ("*", "*"); ("/", "/"); ("\\", "\\");
-    ("=", "="); (".", "."); (",", ","); ("◦", "_"); ("①", "①"); ("②", "②");
-    ("③", "③"); ("⊤", "⊤"); ("∈", "∈"); ("∅", "∅"); ("↕", "↕"); ("↗", "↗");
+    ("=", "="); (".", "."); (",", ","); ("◦", "_");
+    ("⊤", "⊤"); ("∈", "∈"); ("∅", "∅"); ("↕", "↕"); ("↗", "↗");
     ("↖", "↖"); ("↙", "↙"); ("↘", "↘"); ("≤", "<="); ("≥", ">="); ("≠", "!=") ]
 
 (* ⓐ〜ⓩ と Ⓐ〜Ⓩ。穴の成分の取り出し(①②③ の英字版)。正規化後は "circ:a" *)
@@ -52,7 +52,15 @@ let circled_letters =
   List.init 26 (fun i -> (enc (0x24D0 + i), "circ:" ^ String.make 1 (Char.chr (Char.code 'a' + i))))
   @ List.init 26 (fun i -> (enc (0x24B6 + i), "circ:" ^ String.make 1 (Char.chr (Char.code 'A' + i))))
 
+(* ①〜⑳。束の第n成分(位置の取り出し)。正規化後は "num:n" *)
+let circled_numbers =
+  List.init 20 (fun i ->
+      let b = Buffer.create 4 in
+      Buffer.add_utf_8_uchar b (Uchar.of_int (0x2460 + i));
+      (Buffer.contents b, "num:" ^ string_of_int (i + 1)))
+
 let is_circ s = String.length s = 6 && String.sub s 0 5 = "circ:"
+let num_of s = if String.length s > 4 && String.sub s 0 4 = "num:" then int_of_string_opt (String.sub s 4 (String.length s - 4)) else None
 
 let lex (src : string) : tk array * comment list =
   let n = String.length src in
@@ -66,7 +74,7 @@ let lex (src : string) : tk array * comment list =
     j >= n || (match src.[j] with ' ' | '\t' | '\r' | '\n' -> true | _ -> false)
     || (j + 2 < n && String.sub src j 3 = "\xe3\x80\x80")
   in
-  let sym_at () = List.find_opt (fun (s, _) -> starts s) (symbols @ circled_letters) in
+  let sym_at () = List.find_opt (fun (s, _) -> starts s) (symbols @ circled_letters @ circled_numbers) in
   let push t ~adj ~len =
     out := { t; line = !line; adj; sp_after = is_space_at (!i + len); idx = !count } :: !out;
     incr count
@@ -410,7 +418,8 @@ and starts_atom st =
   match t.t with
   | ID x -> not (List.mem x keywords)
   | NUM _ | STR _ | FSTR _ | CHR _ -> true
-  | SYM ("(" | "[" | "⟨" | "_" | "①" | "②" | "③" | "⊤" | "∅" | "↕") -> true
+  | SYM ("(" | "[" | "⟨" | "_" | "⊤" | "∅" | "↕") -> true
+  | SYM c when num_of c <> None -> true
   | SYM c when is_circ c -> true
   | SYM "<" -> not t.sp_after
   | SYM "." -> not t.adj && not t.sp_after
@@ -496,9 +505,7 @@ and atom st =
   | CHR s -> advance st; Chr s
   | SYM "_" -> advance st; Hole
   | SYM c when is_circ c -> advance st; Circled c.[5]
-  | SYM "①" -> advance st; Nth 1
-  | SYM "②" -> advance st; Nth 2
-  | SYM "③" -> advance st; Nth 3
+  | SYM c when num_of c <> None -> advance st; Nth (Option.get (num_of c))
   | SYM "⊤" -> advance st; Transpose
   | SYM "↕" -> advance st; Swap
   | SYM "∅" -> advance st; Empty
