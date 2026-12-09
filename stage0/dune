@@ -1,0 +1,10 @@
+; stage0: さらさら記法の最小処理系(字句・構文 → Core → インタプリタ)
+(library
+ (name sara_core)
+ (wrapped false)
+ (modules core front))
+
+(executable
+ (name pn)
+ (modules pn)
+ (libraries sara_core))

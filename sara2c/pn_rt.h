@@ -1,0 +1,396 @@
+/* pn_rt.h -- sara2c のランタイム (ISO C23)
+ *
+ * 値はすべてヒープ上の pn_obj で、参照カウントで解放する。
+ *   - 変数を使うときは pn_dup、使い終わったら pn_drop。
+ *   - 関数に渡した引数と、関数が返す値は「所有」している(受け取った側が drop する)。
+ *   - 末尾呼び出しはトランポリンで行うので、末尾再帰はスタックを積まない。
+ *   - 定数と unit / Up () / Down () は不滅(rc = PN_IMMORTAL)で、dup / drop は何もしない。
+ * 値の約束は stage0 のインタプリタ(core.ml)と同じ:
+ *   Up はタグ 0、Down はタグ 1、リストは Up (先頭, 残り) か Down ()。
+ */
+#ifndef PN_RT_H
+#define PN_RT_H
+
+#define _XOPEN_SOURCE 700  /* sigaltstack など */
+
+#include <inttypes.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if __has_include(<stdckdint.h>)
+#  include <stdckdint.h>
+#else
+#  define ckd_add(r, a, b) __builtin_add_overflow((a), (b), (r))
+#  define ckd_sub(r, a, b) __builtin_sub_overflow((a), (b), (r))
+#  define ckd_mul(r, a, b) __builtin_mul_overflow((a), (b), (r))
+#endif
+
+#if defined(__unix__) || defined(__APPLE__)
+#  include <signal.h>
+#  include <sys/resource.h>
+#  include <unistd.h>
+#  define PN_HAVE_SIGALTSTACK 1
+#endif
+
+/* C23: 基底型を指定した enum。clang 18 でも通る */
+enum : uint32_t { PN_IMMORTAL = UINT32_MAX };
+
+/* 使わない関数があっても警告しない */
+#define PN_API [[maybe_unused]] static
+
+typedef struct pn_obj pn_obj;
+typedef pn_obj *pn_val;
+/* clo は呼ばれた関数自身(借用)、arg は引数(所有) */
+typedef pn_val (*pn_fn)(pn_obj *clo, pn_val arg);
+
+enum pn_kind : uint8_t { PN_INT, PN_STR, PN_UNIT, PN_TUPLE, PN_INJECT, PN_FUN };
+
+struct pn_obj {
+  uint32_t rc;
+  enum pn_kind kind;
+  uint8_t tag;   /* PN_INJECT: タグ */
+  uint32_t n;    /* PN_TUPLE / PN_INJECT / PN_FUN: f の個数。PN_STR: バイト数 */
+  union {
+    int64_t i;   /* PN_INT */
+    pn_fn fn;    /* PN_FUN */
+  } u;
+  pn_val f[];    /* PN_STR では UTF-8 のバイト列(NUL 終端)として使う */
+};
+
+static_assert(sizeof(void *) >= 4, "pointer size");
+
+static uint64_t pn_allocs;
+static uint64_t pn_frees;
+static pn_val pn_unit;
+static pn_val pn_up0;   /* Up ()   */
+static pn_val pn_down0; /* Down () */
+
+[[noreturn]] static void pn_fail(const char *msg) {
+  fflush(stdout);
+  fprintf(stderr, "実行時エラー: %s\n", msg);
+  exit(1);
+}
+
+PN_API pn_val pn_alloc(enum pn_kind kind, size_t extra) {
+  pn_val o = malloc(sizeof(pn_obj) + extra);
+  if (o == nullptr) pn_fail("メモリが足りません");
+  o->rc = 1;
+  o->kind = kind;
+  o->tag = 0;
+  o->n = 0;
+  o->u.i = 0;
+  pn_allocs++;
+  return o;
+}
+
+PN_API pn_val pn_immortal(pn_val v) {
+  v->rc = PN_IMMORTAL;
+  pn_allocs--; /* 解放されないので live には数えない */
+  return v;
+}
+
+PN_API inline pn_val pn_dup(pn_val v) {
+  if (v->rc != PN_IMMORTAL) v->rc++;
+  return v;
+}
+
+/* 子を持つ値は、明示的なスタックで解放する(長いリストでも再帰しない) */
+PN_API void pn_free(pn_val v) {
+  pn_val small[32];
+  pn_val *stack = small;
+  size_t cap = 32, top = 0;
+  stack[top++] = v;
+  while (top > 0) {
+    pn_val o = stack[--top];
+    if (o->kind == PN_TUPLE || o->kind == PN_INJECT || o->kind == PN_FUN) {
+      for (uint32_t i = 0; i < o->n; i++) {
+        pn_val c = o->f[i];
+        if (c->rc == PN_IMMORTAL) continue;
+        if (--c->rc == 0) {
+          if (top == cap) {
+            cap *= 2;
+            if (stack == small) {
+              stack = malloc(cap * sizeof *stack);
+              if (stack == nullptr) pn_fail("メモリが足りません");
+              memcpy(stack, small, top * sizeof *stack);
+            } else {
+              stack = realloc(stack, cap * sizeof *stack);
+              if (stack == nullptr) pn_fail("メモリが足りません");
+            }
+          }
+          stack[top++] = c;
+        }
+      }
+    }
+    free(o);
+    pn_frees++;
+  }
+  if (stack != small) free(stack);
+}
+
+PN_API inline void pn_drop(pn_val v) {
+  if (v->rc == PN_IMMORTAL) return;
+  if (--v->rc == 0) pn_free(v);
+}
+
+/* ---- 構築 ---- */
+
+PN_API pn_val pn_int(int64_t i) {
+  pn_val o = pn_alloc(PN_INT, 0);
+  o->u.i = i;
+  return o;
+}
+
+/* xs の所有権はタプルへ移る */
+PN_API pn_val pn_tuple(uint32_t n, pn_val *xs) {
+  pn_val o = pn_alloc(PN_TUPLE, n * sizeof(pn_val));
+  o->n = n;
+  for (uint32_t i = 0; i < n; i++) o->f[i] = xs[i];
+  return o;
+}
+
+PN_API pn_val pn_inject(uint8_t tag, pn_val payload) {
+  pn_val o = pn_alloc(PN_INJECT, sizeof(pn_val));
+  o->tag = tag;
+  o->n = 1;
+  o->f[0] = payload;
+  return o;
+}
+
+/* caps の所有権はクロージャへ移る */
+PN_API pn_val pn_closure(pn_fn fn, uint32_t n, pn_val *caps) {
+  pn_val o = pn_alloc(PN_FUN, n * sizeof(pn_val));
+  o->u.fn = fn;
+  o->n = n;
+  for (uint32_t i = 0; i < n; i++) o->f[i] = caps[i];
+  return o;
+}
+
+/* ---- 定数(不滅) ---- */
+
+PN_API pn_val pn_const_int(int64_t i) { return pn_immortal(pn_int(i)); }
+
+PN_API pn_val pn_const_str(const char *s, size_t len) {
+  if (len > UINT32_MAX) pn_fail("文字列が長すぎます");
+  pn_val o = pn_alloc(PN_STR, len + 1);
+  o->n = (uint32_t)len;
+  memcpy((char *)o->f, s, len);
+  ((char *)o->f)[len] = '\0';
+  return pn_immortal(o);
+}
+
+PN_API inline const char *pn_str_data(pn_val v) { return (const char *)v->f; }
+
+/* ---- 分岐と射影 ---- */
+
+PN_API inline uint8_t pn_tag(pn_val v) {
+  if (v->kind != PN_INJECT) pn_fail("タグのない値は分岐できません");
+  return v->tag;
+}
+
+/* 借用。タグを持つ値 v が drop される前に dup すること */
+PN_API inline pn_val pn_payload(pn_val v) { return v->f[0]; }
+
+PN_API pn_val pn_proj(pn_val t, uint32_t i) {
+  if (t->kind != PN_TUPLE || i >= t->n) pn_fail("射影できません");
+  pn_val r = pn_dup(t->f[i]);
+  pn_drop(t);
+  return r;
+}
+
+/* ---- 呼び出し ---- */
+
+#define PN_TAILCALL ((pn_val)1)
+
+static pn_val pn_tail_f;
+static pn_val pn_tail_a;
+
+/* 関数の末尾で return する。呼び出しは pn_apply のループが行う */
+PN_API inline pn_val pn_tailcall(pn_val f, pn_val a) {
+  pn_tail_f = f;
+  pn_tail_a = a;
+  return PN_TAILCALL;
+}
+
+/* f と a の所有権を受け取る */
+PN_API pn_val pn_apply(pn_val f, pn_val a) {
+  for (;;) {
+    if (f->kind != PN_FUN) pn_fail("関数でない値を呼びました");
+    pn_val r = f->u.fn(f, a);
+    pn_drop(f);
+    if (r != PN_TAILCALL) return r;
+    f = pn_tail_f;
+    a = pn_tail_a;
+  }
+}
+
+/* ---- 算術 ---- */
+
+[[noreturn]] static void pn_arg_error(const char *op) {
+  fflush(stdout);
+  fprintf(stderr, "実行時エラー: 演算の引数が合いません: %s\n", op);
+  exit(1);
+}
+
+#define PN_ARITH(NAME, OPNAME, BODY)                                  \
+  PN_API pn_val NAME(pn_val a, pn_val b) {                            \
+    if (a->kind != PN_INT || b->kind != PN_INT) pn_arg_error(OPNAME); \
+    int64_t x = a->u.i, y = b->u.i, r = 0;                            \
+    BODY                                                              \
+    pn_drop(a);                                                       \
+    pn_drop(b);                                                       \
+    return pn_int(r);                                                 \
+  }
+
+PN_ARITH(pn_add, "add", if (ckd_add(&r, x, y)) pn_fail("整数があふれました");)
+PN_ARITH(pn_sub, "sub", if (ckd_sub(&r, x, y)) pn_fail("整数があふれました");)
+PN_ARITH(pn_mul, "mul", if (ckd_mul(&r, x, y)) pn_fail("整数があふれました");)
+PN_ARITH(pn_div, "div",
+         if (y == 0) pn_fail("0 で割りました");
+         if (x == INT64_MIN && y == -1) pn_fail("整数があふれました");
+         r = x / y;)
+PN_ARITH(pn_mod, "mod",
+         if (y == 0) pn_fail("0 で割りました");
+         r = (y == -1) ? 0 : x % y;)
+
+PN_API int pn_str_cmp(pn_val a, pn_val b) {
+  uint32_t m = a->n < b->n ? a->n : b->n;
+  int c = memcmp(pn_str_data(a), pn_str_data(b), m);
+  if (c != 0) return c < 0 ? -1 : 1;
+  return a->n == b->n ? 0 : (a->n < b->n ? -1 : 1);
+}
+
+/* a と b の所有権を受け取り、比較の結果を bool で返す */
+PN_API bool pn_eq_b(pn_val a, pn_val b) {
+  bool r;
+  if (a->kind == PN_INT && b->kind == PN_INT) r = a->u.i == b->u.i;
+  else if (a->kind == PN_STR && b->kind == PN_STR) r = pn_str_cmp(a, b) == 0;
+  else pn_arg_error("eq");
+  pn_drop(a);
+  pn_drop(b);
+  return r;
+}
+
+PN_API bool pn_lt_b(pn_val a, pn_val b) {
+  bool r;
+  if (a->kind == PN_INT && b->kind == PN_INT) r = a->u.i < b->u.i;
+  else if (a->kind == PN_STR && b->kind == PN_STR) r = pn_str_cmp(a, b) < 0;
+  else pn_arg_error("lt");
+  pn_drop(a);
+  pn_drop(b);
+  return r;
+}
+
+PN_API pn_val pn_eq(pn_val a, pn_val b) { return pn_eq_b(a, b) ? pn_up0 : pn_down0; }
+PN_API pn_val pn_lt(pn_val a, pn_val b) { return pn_lt_b(a, b) ? pn_up0 : pn_down0; }
+
+/* ---- 表示(stage0 の Core.show と同じ書式) ---- */
+
+PN_API void pn_show_str(FILE *o, pn_val v) {
+  fputc('"', o);
+  const char *s = pn_str_data(v);
+  for (uint32_t i = 0; i < v->n; i++) {
+    switch (s[i]) {
+      case '"': fputs("\\\"", o); break;
+      case '\\': fputs("\\\\", o); break;
+      case '\n': fputs("\\n", o); break;
+      case '\r': fputs("\\r", o); break;
+      case '\t': fputs("\\t", o); break;
+      default: fputc(s[i], o);
+    }
+  }
+  fputc('"', o);
+}
+
+/* Up (先頭, 残り) が Down () まで続くか */
+PN_API bool pn_is_list(pn_val v) {
+  for (;;) {
+    if (v->kind != PN_INJECT) return false;
+    if (v->tag == 1) return v->f[0]->kind == PN_UNIT;
+    if (v->tag != 0) return false;
+    pn_val p = v->f[0];
+    if (p->kind != PN_TUPLE || p->n != 2) return false;
+    v = p->f[1];
+  }
+}
+
+PN_API void pn_show(FILE *o, pn_val v) {
+  switch (v->kind) {
+    case PN_INT: fprintf(o, "%" PRId64, v->u.i); break;
+    case PN_STR: pn_show_str(o, v); break;
+    case PN_UNIT: fputs("()", o); break;
+    case PN_FUN: fputs("<関数>", o); break;
+    case PN_TUPLE:
+      fputc('(', o);
+      for (uint32_t i = 0; i < v->n; i++) {
+        if (i > 0) fputs(" | ", o);
+        pn_show(o, v->f[i]);
+      }
+      fputc(')', o);
+      break;
+    case PN_INJECT:
+      if (pn_is_list(v)) {
+        fputc('<', o);
+        bool first = true;
+        while (v->tag == 0) {
+          if (!first) fputs(", ", o);
+          first = false;
+          pn_show(o, v->f[0]->f[0]);
+          v = v->f[0]->f[1];
+        }
+        fputc('>', o);
+      } else {
+        fputs(v->tag == 0 ? "Up " : "Down ", o);
+        pn_show(o, v->f[0]);
+      }
+      break;
+  }
+}
+
+/* ---- 起動と終了 ---- */
+
+#ifdef PN_HAVE_SIGALTSTACK
+PN_API void pn_on_segv([[maybe_unused]] int sig) {
+  static const char msg[] = "実行時エラー: スタックがあふれました\n";
+  [[maybe_unused]] ssize_t w = write(2, msg, sizeof msg - 1);
+  _exit(1);
+}
+#endif
+
+PN_API void pn_init(void) {
+#ifdef PN_HAVE_SIGALTSTACK
+  /* 末尾でない再帰に備えて、スタックの上限を 256MiB まで上げる(足りなければ下のハンドラが報告する) */
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+    rlim_t want = (rlim_t)256 * 1024 * 1024;
+    if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < want) want = rl.rlim_max;
+    if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want) {
+      rl.rlim_cur = want;
+      setrlimit(RLIMIT_STACK, &rl);
+    }
+  }
+  static char altstack[64 * 1024];
+  stack_t ss = {.ss_sp = altstack, .ss_size = sizeof altstack, .ss_flags = 0};
+  sigaltstack(&ss, nullptr);
+  struct sigaction sa = {.sa_handler = pn_on_segv, .sa_flags = SA_ONSTACK};
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGSEGV, &sa, nullptr);
+#endif
+  pn_unit = pn_immortal(pn_alloc(PN_UNIT, 0));
+  pn_up0 = pn_immortal(pn_inject(0, pn_unit));
+  pn_down0 = pn_immortal(pn_inject(1, pn_unit));
+}
+
+/* PN_STATS=1 で確保・解放・live を表示する(そのとき live が 0 でなければ終了コード 2) */
+PN_API int pn_finish(void) {
+  int64_t live = (int64_t)pn_allocs - (int64_t)pn_frees;
+  if (getenv("PN_STATS") != nullptr)
+    fprintf(stderr, "allocs=%" PRIu64 " frees=%" PRIu64 " live=%" PRId64 "\n",
+            pn_allocs, pn_frees, live);
+  return (getenv("PN_STATS") != nullptr && live != 0) ? 2 : 0;
+}
+
+#endif /* PN_RT_H */

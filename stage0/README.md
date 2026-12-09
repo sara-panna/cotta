@@ -7,12 +7,14 @@ OCaml 製のさらさら記法の最小処理系(字句・構文 → Core 展開
 - `pn.ml`: コマンドラインの入口
 - `example.pn`: 例(`rev`、相互再帰の `even` / `odd`)
 
-## ビルドと実行(未検証: 取り込み時の環境に OCaml がなかった)
+## ビルドと実行
 
-OCaml 4.14 以上(`In_channel` を使用)。依存順は core → front → pn。
+OCaml 4.14 以上と dune が必要です(OCaml 4.14.1 / dune 3.14 で確認)。リポジトリのルートで:
 
 ```bash
-ocamlfind ocamlopt -package str core.ml front.ml pn.ml -o pn   # str が不要なら -package は省く
-./pn example.pn          # main の値を表示
-./pn --core example.pn   # 展開した Core を S式で表示
+dune build
+./_build/default/stage0/pn.exe stage0/example.pn          # main の値を表示
+./_build/default/stage0/pn.exe --core stage0/example.pn   # 展開した Core を S式で表示
 ```
+
+Core を ISO C23 に変換するコンパイラは [`../sara2c`](../sara2c/README.md) にあります。

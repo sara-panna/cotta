@@ -1,0 +1,6 @@
+(* 相互再帰: 100 万段でもスタックを積まない *)
+rec even : Int => Str;
+rec odd  : Int => Str;
+rec even := _ -> (_ = 0)? -> { Up |-> "偶数" ; Down |-> (_ - 1) -> odd }
+and odd := _ -> (_ = 0)? -> { Up |-> "奇数" ; Down |-> (_ - 1) -> even };
+main := ( 1_000_000 -> even | 1_000_001 -> even );

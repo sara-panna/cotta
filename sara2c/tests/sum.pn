@@ -1,0 +1,10 @@
+(* リストの和(末尾再帰)と反転 *)
+rec sum acc := _ -> (:)? -> {
+  Up(h | t) |-> t -> sum (h + acc) ;
+  Down |-> acc
+};
+rec rev acc := _ -> (:)? -> {
+  Up(h | t) |-> t -> rev ((h | acc) -> (:)) ;
+  Down |-> acc
+};
+main := ( <1, 2, 3, 4, 5> -> sum 0 | <1, 2, 3, 4, 5> -> rev <> | <> -> rev <> );

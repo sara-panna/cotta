@@ -1,0 +1,16 @@
+; sara2c: Core → ISO C23 のコンパイラ。ランタイム pn_rt.h は実行ファイルに埋め込む。
+(rule
+ (targets runtime.ml)
+ (deps pn_rt.h)
+ (action
+  (with-stdout-to
+   runtime.ml
+   (progn
+    (echo "let header = {pnrt|")
+    (cat pn_rt.h)
+    (echo "|pnrt}\n")))))
+
+(executable
+ (name sara2c)
+ (modules sara2c cgen runtime)
+ (libraries sara_core))

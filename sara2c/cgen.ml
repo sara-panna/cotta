@@ -1,0 +1,329 @@
+(* cgen.ml -- Core から ISO C23 を生成する。
+   値の所有権の約束(pn_rt.h と同じ):
+   - expr が返す C の変数(や定数)は「所有している」値。使い終わったら drop する。
+   - 変数を使うときは pn_dup して新しい参照を作る。
+   - 関数の末尾の位置(tail_expr)では、持っている名前を全部 drop してから
+     pn_tailcall で return する。呼び出しは pn_apply のループが行うので、
+     末尾再帰は C のスタックを積まない。 *)
+
+open Core
+module S = Set.Make (String)
+module M = Map.Make (String)
+
+exception Cgen_error of string
+
+let error msg = raise (Cgen_error msg)
+
+(* ---- 自由変数 ---- *)
+
+let rec fv = function
+  | Var x -> S.singleton x
+  | Const _ | Unit -> S.empty
+  | Let (x, v, k) -> S.union (fv v) (S.remove x (fv k))
+  | App (a, b) -> S.union (fv a) (fv b)
+  | Tuple xs | Prim (_, xs) -> List.fold_left (fun s e -> S.union s (fv e)) S.empty xs
+  | Inject (_, p) -> fv p
+  | Proj (_, t) -> fv t
+  | Switch (s, arms) ->
+      List.fold_left
+        (fun acc a -> S.union acc (S.remove a.bind (fv a.body)))
+        (fv s) arms
+  | Lam (x, b) -> S.remove x (fv b)
+  | Rec (self, x, b) -> S.remove self (S.remove x (fv b))
+
+(* ---- 生成の状態 ---- *)
+
+type g = {
+  mutable uid : int;
+  consts : (string, string) Hashtbl.t; (* 定数の値 → C の名前 *)
+  const_decls : Buffer.t;
+  const_inits : Buffer.t;
+  protos : Buffer.t;
+  fns : Buffer.t;
+  mutable globals : (string * string) list; (* 定義の名前 → C の名前 *)
+}
+
+type fc = { buf : Buffer.t; mutable ind : int }
+
+(* vars: Core の名前 → その値を指す C の式(借用)。owned: この関数が drop する変数 *)
+type env = { vars : string M.t; owned : string list }
+
+let fresh g base =
+  g.uid <- g.uid + 1;
+  Printf.sprintf "%s%d" base g.uid
+
+let emit fc fmt =
+  Printf.ksprintf
+    (fun s ->
+      Buffer.add_string fc.buf (String.make (fc.ind * 2) ' ');
+      Buffer.add_string fc.buf s;
+      Buffer.add_char fc.buf '\n')
+    fmt
+
+(* バイト列を C の文字列リテラルにする。ASCII の印字文字以外は8進で書く *)
+let c_string s =
+  let b = Buffer.create (String.length s + 2) in
+  Buffer.add_char b '"';
+  String.iter
+    (fun c ->
+      match c with
+      | '"' -> Buffer.add_string b "\\\""
+      | '\\' -> Buffer.add_string b "\\\\"
+      | ' ' .. '~' when c <> '?' -> Buffer.add_char b c
+      | c -> Buffer.add_string b (Printf.sprintf "\\%03o" (Char.code c)))
+    s;
+  Buffer.add_char b '"';
+  Buffer.contents b
+
+let c_int n =
+  if n = Int64.min_int then "(-INT64_C(9223372036854775807) - 1)"
+  else Printf.sprintf "INT64_C(%Ld)" n
+
+(* 定数は起動時に一度だけ作る不滅の値 *)
+let const g c =
+  let key, init =
+    match c with
+    | Int n ->
+        ( "i" ^ Int64.to_string n,
+          fun name -> Printf.sprintf "%s = pn_const_int(%s);" name (c_int n) )
+    | Str s ->
+        ( "s" ^ s,
+          fun name ->
+            Printf.sprintf "%s = pn_const_str(%s, %d);" name (c_string s)
+              (String.length s) )
+  in
+  match Hashtbl.find_opt g.consts key with
+  | Some name -> name
+  | None ->
+      let name = fresh g "k" in
+      Hashtbl.add g.consts key name;
+      Buffer.add_string g.const_decls (Printf.sprintf "static pn_val %s;\n" name);
+      Buffer.add_string g.const_inits ("  " ^ init name ^ "\n");
+      name
+
+let lookup g env x =
+  match M.find_opt x env.vars with
+  | Some c -> c
+  | None -> (
+      match List.assoc_opt x g.globals with
+      | Some c -> c
+      | None -> error ("未定義の名前: " ^ x))
+
+let drop_owned fc env = List.iter (fun v -> emit fc "pn_drop(%s);" v) env.owned
+
+let prim_fn p = "pn_" ^ prim_name p
+
+(* ---- 式 ---- *)
+
+(* 値を計算して、その値を所有する C の変数(か不滅の定数)の名前を返す *)
+let rec expr g fc env (e : core) : string =
+  match e with
+  | Var x ->
+      let t = fresh g "t" in
+      emit fc "pn_val %s = pn_dup(%s);" t (lookup g env x);
+      t
+  | Const c -> const g c
+  | Unit -> "pn_unit"
+  | Let (x, v, k) ->
+      let tv = expr g fc env v in
+      let env' = { vars = M.add x tv env.vars; owned = tv :: env.owned } in
+      let r = expr g fc env' k in
+      emit fc "pn_drop(%s);" tv;
+      r
+  | App (f, a) ->
+      let tf = expr g fc env f in
+      let ta = expr g fc env a in
+      let t = fresh g "t" in
+      emit fc "pn_val %s = pn_apply(%s, %s);" t tf ta;
+      t
+  | Tuple [] ->
+      let t = fresh g "t" in
+      emit fc "pn_val %s = pn_tuple(0, nullptr);" t;
+      t
+  | Tuple xs ->
+      let ts = List.map (expr g fc env) xs in
+      let t = fresh g "t" in
+      emit fc "pn_val %s = pn_tuple(%d, (pn_val[]){ %s });" t (List.length ts)
+        (String.concat ", " ts);
+      t
+  | Inject (tag, Unit) when tag = up -> "pn_up0"
+  | Inject (tag, Unit) when tag = down -> "pn_down0"
+  | Inject (tag, p) ->
+      let tp = expr g fc env p in
+      let t = fresh g "t" in
+      emit fc "pn_val %s = pn_inject(%d, %s);" t tag tp;
+      t
+  | Proj (i, tup) ->
+      let tt = expr g fc env tup in
+      let t = fresh g "t" in
+      emit fc "pn_val %s = pn_proj(%s, %d);" t tt i;
+      t
+  | Prim (p, [ a; b ]) ->
+      let ta = expr g fc env a in
+      let tb = expr g fc env b in
+      let t = fresh g "t" in
+      emit fc "pn_val %s = %s(%s, %s);" t (prim_fn p) ta tb;
+      t
+  | Prim (p, _) -> error ("演算の引数の数が合いません: " ^ prim_name p)
+  | Lam (x, b) -> closure g fc env ~self:None ~param:x ~body:b
+  | Rec (self, x, b) -> closure g fc env ~self:(Some self) ~param:x ~body:b
+  | Switch (s, arms) -> switch g fc env ~tail:false s arms
+
+(* 関数の末尾の位置。どの道も return で終わる *)
+and tail_expr g fc env (e : core) : unit =
+  match e with
+  | App (f, a) ->
+      let tf = expr g fc env f in
+      let ta = expr g fc env a in
+      drop_owned fc env;
+      emit fc "return pn_tailcall(%s, %s);" tf ta
+  | Let (x, v, k) ->
+      let tv = expr g fc env v in
+      tail_expr g fc { vars = M.add x tv env.vars; owned = tv :: env.owned } k
+  | Switch (s, arms) -> ignore (switch g fc env ~tail:true s arms)
+  | _ ->
+      let r = expr g fc env e in
+      drop_owned fc env;
+      emit fc "return %s;" r
+
+(* eq / lt を直接分岐するときは、Up () / Down () を作らずに C の比較で分ける *)
+and switch g fc env ~tail s arms : string =
+  let tag_expr, payload_expr, scrut =
+    match s with
+    | Prim (((Eq | Lt) as p), [ a; b ]) ->
+        let ta = expr g fc env a in
+        let tb = expr g fc env b in
+        let c = fresh g "c" in
+        emit fc "bool %s = %s_b(%s, %s);" c (prim_fn p) ta tb;
+        (Printf.sprintf "(%s ? 0 : 1)" c, "pn_unit", None)
+    | _ ->
+        let ts = expr g fc env s in
+        (Printf.sprintf "pn_tag(%s)" ts, Printf.sprintf "pn_payload(%s)" ts, Some ts)
+  in
+  let r = fresh g "r" in
+  if not tail then emit fc "pn_val %s = nullptr;" r;
+  emit fc "switch (%s) {" tag_expr;
+  List.iter
+    (fun arm ->
+      emit fc "case %d: {" arm.tag;
+      fc.ind <- fc.ind + 1;
+      let b = fresh g "b" in
+      emit fc "pn_val %s = pn_dup(%s);" b payload_expr;
+      Option.iter (fun ts -> emit fc "pn_drop(%s);" ts) scrut;
+      let env' = { vars = M.add arm.bind b env.vars; owned = b :: env.owned } in
+      if tail then tail_expr g fc env' arm.body
+      else begin
+        let v = expr g fc env' arm.body in
+        emit fc "pn_drop(%s);" b;
+        emit fc "%s = %s;" r v;
+        emit fc "break;"
+      end;
+      fc.ind <- fc.ind - 1;
+      emit fc "}")
+    arms;
+  emit fc "default: pn_fail(\"合う枝がありません\");";
+  emit fc "}";
+  if tail then begin
+    emit fc "unreachable();";
+    ""
+  end
+  else r
+
+(* lam / rec を C の関数に切り出して、使う名前を捕まえたクロージャを作る *)
+and closure g fc env ~self ~param ~body : string =
+  let free = S.remove param (fv body) in
+  let free = match self with Some s -> S.remove s free | None -> free in
+  S.iter
+    (fun x ->
+      if not (M.mem x env.vars) && not (List.mem_assoc x g.globals) then
+        error ("未定義の名前: " ^ x))
+    free;
+  let caps = List.filter (fun x -> M.mem x env.vars) (S.elements free) in
+  let fname = fresh g "fn" in
+  let a = fresh g "a" in
+  (* 捕まえた名前は clo->f[i]、rec の自分自身は clo。引数が最後に勝つ *)
+  let vars =
+    List.fold_left
+      (fun (i, m) x -> (i + 1, M.add x (Printf.sprintf "clo->f[%d]" i) m))
+      (0, M.empty) caps
+    |> snd
+  in
+  let vars = match self with Some s -> M.add s "clo" vars | None -> vars in
+  let vars = M.add param a vars in
+  let fc2 = { buf = Buffer.create 256; ind = 1 } in
+  tail_expr g fc2 { vars; owned = [ a ] } body;
+  let header =
+    Printf.sprintf "static pn_val %s([[maybe_unused]] pn_obj *clo, pn_val %s)" fname a
+  in
+  Buffer.add_string g.protos (header ^ ";\n");
+  Buffer.add_string g.fns (header ^ " {\n");
+  Buffer.add_buffer g.fns fc2.buf;
+  Buffer.add_string g.fns "}\n\n";
+  let t = fresh g "t" in
+  (match caps with
+   | [] -> emit fc "pn_val %s = pn_closure(%s, 0, nullptr);" t fname
+   | _ ->
+       emit fc "pn_val %s = pn_closure(%s, %d, (pn_val[]){ %s });" t fname
+         (List.length caps)
+         (String.concat ", "
+            (List.map (fun x -> "pn_dup(" ^ M.find x env.vars ^ ")") caps)));
+  t
+
+(* ---- プログラム全体 ---- *)
+
+let generate ~(source : string) (defs : def list) : string =
+  let g =
+    {
+      uid = 0;
+      consts = Hashtbl.create 16;
+      const_decls = Buffer.create 256;
+      const_inits = Buffer.create 256;
+      protos = Buffer.create 256;
+      fns = Buffer.create 4096;
+      globals = [];
+    }
+  in
+  let init = { buf = Buffer.create 1024; ind = 1 } in
+  let global_decls = Buffer.create 256 in
+  let empty = { vars = M.empty; owned = [] } in
+  List.iteri
+    (fun i d ->
+      let tv = expr g init empty d.value in
+      let gname = Printf.sprintf "g%d" i in
+      let label = String.map (fun c -> match c with 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> c | _ -> '_') d.name in
+      Buffer.add_string global_decls (Printf.sprintf "static pn_val %s; /* %s */\n" gname label);
+      emit init "%s = %s;" gname tv;
+      g.globals <- (d.name, gname) :: g.globals)
+    defs;
+  let main_global =
+    match List.assoc_opt "main" g.globals with
+    | Some c -> c
+    | None -> error "main がありません"
+  in
+  let b = Buffer.create 8192 in
+  let add = Buffer.add_string b in
+  add (Printf.sprintf "/* sara2c が %s から生成した ISO C23 のコード */\n" source);
+  add "/* ビルド: cc -std=c2x -O2 prog.c -o prog */\n\n";
+  add Runtime.header;
+  add "\n/* ---- 定数と大域変数 ---- */\n";
+  Buffer.add_buffer b g.const_decls;
+  Buffer.add_buffer b global_decls;
+  add "\n/* ---- 関数 ---- */\n";
+  Buffer.add_buffer b g.protos;
+  add "\n";
+  Buffer.add_buffer b g.fns;
+  add "static void sara_consts(void) {\n";
+  Buffer.add_buffer b g.const_inits;
+  add "}\n\n";
+  add "static void sara_init(void) {\n";
+  Buffer.add_buffer b init.buf;
+  add "}\n\n";
+  add "static void sara_cleanup(void) {\n";
+  List.iteri (fun i _ -> add (Printf.sprintf "  pn_drop(g%d);\n" i)) defs;
+  add "}\n\n";
+  add "int main(void) {\n";
+  add "  pn_init();\n  sara_consts();\n  sara_init();\n";
+  add (Printf.sprintf "  fputs(\"main = \", stdout);\n  pn_show(stdout, %s);\n  fputc('\\n', stdout);\n"
+         main_global);
+  add "  sara_cleanup();\n  return pn_finish();\n}\n";
+  Buffer.contents b
