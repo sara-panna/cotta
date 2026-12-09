@@ -2,7 +2,7 @@
 (library
  (name sara_core)
  (wrapped false)
- (modules core front))
+ (modules core front unicode_ident))
 
 (executable
  (name pn)

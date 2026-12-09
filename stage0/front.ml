@@ -37,10 +37,11 @@ let lex (src : string) : (token * int) array =
     !i + k <= n && String.sub src !i k = s
   in
   let push t = out := (t, !line) :: !out in
-  let is_start c =
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_'
+  (* i バイト目の字(UTF-8)を読む: (コードポイント, バイト数, 正しい UTF-8 か) *)
+  let decode i =
+    let d = String.get_utf_8_uchar src i in
+    (Uchar.to_int (Uchar.utf_decode_uchar d), Uchar.utf_decode_length d, Uchar.utf_decode_is_valid d)
   in
-  let is_rest c = is_start c || (c >= '0' && c <= '9') || c = '\'' in
   while !i < n do
     let c = src.[!i] in
     if c = '\n' then (incr line; incr i)
@@ -57,12 +58,22 @@ let lex (src : string) : (token * int) array =
     else if starts "①" then (push (HOLE_AT 1); i := !i + 3)
     else if starts "②" then (push (HOLE_AT 2); i := !i + 3)
     else if starts "③" then (push (HOLE_AT 3); i := !i + 3)
-    else if is_start c then begin
+    else if (let cp, _, ok = decode !i in ok && Unicode_ident.is_start cp) then begin
+      (* 名前は、どの言語の字でも書ける(Unicode の XID_Start / XID_Continue)。' も使える *)
       let j = ref !i in
-      while !j < n && is_rest src.[!j] do incr j done;
+      let go = ref true in
+      while !go && !j < n do
+        let cp, len, ok = decode !j in
+        if (ok && Unicode_ident.is_continue cp) || cp = 0x27 then j := !j + len
+        else go := false
+      done;
       (* maximumBy? のように、名前の末尾の ? は名前の一部 *)
       if !j < n && src.[!j] = '?' then incr j;
-      push (NAME (String.sub src !i (!j - !i)));
+      let name = String.sub src !i (!j - !i) in
+      (* 上と下は、Up と Down の書き方として取ってある。名前には使えない *)
+      if name = "上" || name = "下" then
+        error !line ("「" ^ name ^ "」は予約されています(名前には使えません)");
+      push (NAME name);
       i := !j
     end
     else if c >= '0' && c <= '9' then begin
@@ -99,16 +110,9 @@ let lex (src : string) : (token * int) array =
       match List.find_opt starts symbols with
       | Some s -> push (SYM s); i := !i + String.length s
       | None ->
-          (* 漢字などは 1 字が複数バイト。先頭のバイトから字の長さを求めて、字ごと出す *)
-          let len =
-            if c < '\x80' then 1
-            else if c >= '\xF0' then 4
-            else if c >= '\xE0' then 3
-            else if c >= '\xC0' then 2
-            else 1
-          in
-          let len = min len (n - !i) in
-          error !line ("読めない文字があります: " ^ String.sub src !i len)
+          let _, len, ok = decode !i in
+          if not ok then error !line "不正な UTF-8 のバイト列があります"
+          else error !line ("読めない文字があります: " ^ String.sub src !i len)
   done;
   push EOF;
   Array.of_list (List.rev !out)

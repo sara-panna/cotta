@@ -289,13 +289,22 @@ and dispatch g fc env ~tail s arms : string =
   if not tail then emit fc "pn_val %s = nullptr;" r;
   emit fc "switch (pn_index(%s)) {" ts;
   (* 仲間の名前を、番号の名前にする: even → PN_EVEN。
-     C の名前にならない字(日本語など)を含むときや、同じ名前になってしまうとき
+     C の名前にならない字(' や末尾の ? など)を含むときや、同じ名前になってしまうとき
      (even と Even など)、PN_UP / PN_DOWN とぶつかるときは、PN_MEMBER_2 のように番号だけにする。
      stdio.h の EOF のようなマクロとぶつからないよう、PN_ を前につける *)
   let ident_ok n =
-    n <> ""
-    && (match n.[0] with '0' .. '9' -> false | _ -> true)
-    && String.for_all (function 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true | _ -> false) n
+    (* C23 の識別子は、名前と同じ XID_Start / XID_Continue(UAX #31)。' や末尾の ? は sara だけの字 *)
+    let ok = ref (n <> "") and first = ref true and i = ref 0 in
+    while !ok && !i < String.length n do
+      let d = String.get_utf_8_uchar n !i in
+      let cp = Uchar.to_int (Uchar.utf_decode_uchar d) in
+      if not (Uchar.utf_decode_is_valid d)
+         || not (if !first then Unicode_ident.is_start cp else Unicode_ident.is_continue cp)
+      then ok := false;
+      first := false;
+      i := !i + Uchar.utf_decode_length d
+    done;
+    !ok
   in
   let upper = List.map (fun (_, n, _) -> String.uppercase_ascii n) arms in
   let taken x = List.length (List.filter (( = ) x) upper) > 1 || x = "UP" || x = "DOWN" in
