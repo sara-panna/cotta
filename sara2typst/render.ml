@@ -127,6 +127,8 @@ let rec ex ?(pat = false) (e : expr) : string =
   | Name n -> ident n
   | Memo (n, m) -> q (n ^ "#" ^ m)
   | Tag t -> q ("." ^ t)
+  | Field (Hole, f) -> "hole_" ^ q f           (* 穴の成分は下添字(立体のラベル) *)
+  | Proj (Hole, i) -> "hole_" ^ string_of_int i
   | Field (e, f) -> (
       match plain_text e with
       | Some t -> q (t ^ "." ^ f)

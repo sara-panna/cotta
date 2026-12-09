@@ -85,4 +85,4 @@
 #show regex("\p{Han}+"): set text(baseline: 1.47pt)
 
 #sara-sig($ "rec" "sortBy" colon (A arrow.r.double "Int") arrow.r.double A^* arrow.r.double A^* $)
-#sara-def($ "rec" "sortBy" k colon.eq & hole \ & arr "(:)?" \ & arr rail(bb(T) ( p bar.v "rest" ), bb(F), "rest" arr "partition" thin ( ( hole arr k ) < ( p arr k ) ) class("closing", "?") arr bundle("◦.kept" arr "sortBy" thin k; lr(chevron.l p chevron.r); "◦.dropped" arr "sortBy" thin k;) arr ( "①" class("binary", "++") "②" class("binary", "++") "③" ), chevron.l chevron.r) $)
+#sara-def($ "rec" "sortBy" k colon.eq & hole \ & arr "(:)?" \ & arr rail(bb(T) ( p bar.v "rest" ), bb(F), "rest" arr "partition" thin ( ( hole arr k ) < ( p arr k ) ) class("closing", "?") arr bundle(hole_"kept" arr "sortBy" thin k; lr(chevron.l p chevron.r); hole_"dropped" arr "sortBy" thin k;) arr ( "①" class("binary", "++") "②" class("binary", "++") "③" ), chevron.l chevron.r) $)

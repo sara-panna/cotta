@@ -88,8 +88,8 @@
 #sara-def(
   $ "solve" colon.eq & hole \ & arr gcases(( D class("relation", "<.") 0.0 ) class("closing", "?"), arr, chevron.l chevron.r; ( D class("relation", "=.") 0.0 ) class("closing", "?"), arr, lr(chevron.l frac("negB", "twoA") chevron.r); "else", arr, D arr "sqrt" arr lr(chevron.l ( "negB" class("binary", "-.") hole ) comma ( "negB" class("binary", "+.") hole ) chevron.r) arr roof("*", frac(hole, "twoA"), "");) $,
   where: (
-    $ D colon.eq & ( "◦.b" class("binary", "*.") "◦.b" ) class("binary", "-.") ( 4.0 class("binary", "*.") "◦.a" class("binary", "*.") "◦.c" ) $,
-    $ "negB" colon.eq & 0.0 class("binary", "-.") "◦.b" $,
-    $ "twoA" colon.eq & 2.0 class("binary", "*.") "◦.a" $,
+    $ D colon.eq & ( hole_"b" class("binary", "*.") hole_"b" ) class("binary", "-.") ( 4.0 class("binary", "*.") hole_"a" class("binary", "*.") hole_"c" ) $,
+    $ "negB" colon.eq & 0.0 class("binary", "-.") hole_"b" $,
+    $ "twoA" colon.eq & 2.0 class("binary", "*.") hole_"a" $,
   ),
 )
