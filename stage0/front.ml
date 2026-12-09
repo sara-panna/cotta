@@ -454,7 +454,9 @@ let rec uses_input = function
       uses_input fallback
       || List.exists (fun (t, b, _) -> uses_input t || uses_input b) clauses
 
-let nil = Inject (sum1, tag2, Unit)
+(* 糖衣の展開は、標準(prelude.pn)の定義の呼び出しにする。展開は opt.ml *)
+let std_nil = Var "std'nil"
+let std_call name args = List.fold_left (fun f a -> App (f, a)) (Var ("std'" ^ name)) args
 
 module Names = Set.Make (String)
 
@@ -509,16 +511,12 @@ and lower_t scope input line = function
   | Pair [] -> Unit
   | Pair es -> Tuple (List.map (lower scope input line) es)
   | ListLit es ->
+      (* 先頭から順に評価する(std'cons 先頭 (残り) の入れ子) *)
       List.fold_right
-        (fun e t -> Inject (sum1, tag1, Tuple [ lower scope input line e; t ]))
-        es nil
-  | ConsFn ->
-      let p = fresh "p" in
-      Lam (p, Inject (sum1, tag1, Var p))
-  | ConsTest ->
-      (* リストはもともと Up (先頭, 残り) か Down () *)
-      let x = fresh "x" in
-      Lam (x, Var x)
+        (fun e t -> std_call "cons" [ lower scope input line e; t ])
+        es std_nil
+  | ConsFn -> Var "std'consfn"
+  | ConsTest -> Var "std'cons_test"
   | Cond (test, l) ->
       if not (uses_input test) then error l ("条件の中で _ を使っていません。x -> (_ = 0)? のように調べる値を流すか、"
                  ^ "{ (x = 0)? -> ... ; else -> ... } のガードを使ってください");
@@ -561,11 +559,14 @@ and lower_t scope input line = function
       v
   | Branch _ -> error line "分岐は -> の後に書きます"
   | Guard (clauses, fallback) ->
+      (* 枝は () を受ける関数に包んで渡す(遅延)。展開すると、元の枝に戻る *)
+      let thunk body = Lam (Opt.fresh "u", body) in
       List.fold_right
         (fun (test, body, l) rest ->
-          Switch (with_exp None (fun () -> lower scope input l test),
-            [ { tag = tag1; name = Prelude.name_of_tag tag1; bind = fresh "u"; body = lower scope input l body };
-              { tag = tag2; name = Prelude.name_of_tag tag2; bind = fresh "u"; body = rest } ]))
+          std_call "guard"
+            [ with_exp None (fun () -> lower scope input l test);
+              thunk (lower scope input l body);
+              thunk rest ])
         clauses
         (lower scope input line fallback)
 
@@ -575,9 +576,7 @@ and need input line =
   | None -> error line "ここには流れてくる値がないので _ は使えません"
 
 and condition scope x line test =
-  Switch (with_exp None (fun () -> lower scope (Some x) line test),
-    [ { tag = tag1; name = Prelude.name_of_tag tag1; bind = fresh "u"; body = Inject (sum1, tag1, Var x) };
-      { tag = tag2; name = Prelude.name_of_tag tag2; bind = fresh "u"; body = Inject (sum1, tag2, Var x) } ])
+  std_call "cond" [ with_exp None (fun () -> lower scope (Some x) line test); Var x ]
 
 (* パイプの1段。x が手前から流れてきた値 *)
 and stage scope x line = function
@@ -752,17 +751,8 @@ let lower_group scope (ds : definition list) : Core.def list =
        (fun i ((d, _) as m) -> { Core.name = d.dname; value = wrapper i m })
        members
 
-let compile (src : string) : Core.def list =
-  (* 標準を先に読んで構成子を登録し、そのあとで利用者のソースを読む *)
-  Prelude.reset ();
-  Prelude.loading_std := true;
-  List.iter
-    (function
-      | Type _ | Alias _ -> ()
-      | _ -> error 1 "標準(prelude.pn)には type と別名だけを書けます")
-    (program (lex Stdsrc.source));
-  Prelude.loading_std := false;
-  let items = program (lex src) in
+(* 項目の列を展開する。署名と usetype は、項目の列の中だけで効く *)
+let run_items ~is_std scope items =
   let signed =
     List.filter_map (function Signature (n, _) -> Some n | _ -> None) items
   in
@@ -785,40 +775,60 @@ let compile (src : string) : Core.def list =
         | _ -> None)
       items;
   Prelude.prefer := None;
-  let _, defs =
-    List.fold_left
-      (fun (scope, acc) item ->
-        match item with
-        | Signature _ | Type _ | Alias _ -> (scope, acc)
-        | Use s -> Prelude.use_type s; (scope, acc)
-        | Group (is_rec, ds) ->
-            List.iter
-              (fun d ->
+  List.fold_left
+    (fun (scope, acc) item ->
+      match item with
+      | Signature _ | Type _ | Alias _ -> (scope, acc)
+      | Use s -> Prelude.use_type s; (scope, acc)
+      | Group (is_rec, ds) ->
+          List.iter
+            (fun d ->
+              List.iter
+                (fun n ->
+                  if Prelude.reserved n then
+                    error d.line ("「" ^ n ^ "」は標準の構成子の名前です(名前には使えません)");
+                  if (not is_std) && String.starts_with ~prefix:"std'" n then
+                    error d.line ("「" ^ n ^ "」は標準が使う名前です(std' で始まる名前は使えません)"))
+                (d.dname :: d.params);
+              if Names.mem d.dname scope then
+                error d.line (d.dname ^ " は定義済みです"))
+            ds;
+          let out =
+            match ds with
+            | [ d ] -> [ lower_single scope is_rec d ]
+            | _ ->
+                if not is_rec then
+                  error (List.hd ds).line "and の組には rec が必要です";
                 List.iter
-                  (fun n ->
-                    if Prelude.reserved n then
-                      error d.line ("「" ^ n ^ "」は標準の構成子の名前です(名前には使えません)"))
-                  (d.dname :: d.params);
-                if Names.mem d.dname scope then
-                  error d.line (d.dname ^ " は定義済みです"))
-              ds;
-            let out =
-              match ds with
-              | [ d ] -> [ lower_single scope is_rec d ]
-              | _ ->
-                  if not is_rec then
-                    error (List.hd ds).line "and の組には rec が必要です";
-                  List.iter
-                    (fun d ->
-                      if not (List.mem d.dname signed) then
-                        error d.line (d.dname ^ " に型の署名がありません"))
-                    ds;
-                  lower_group scope ds
-            in
-            let scope =
-              List.fold_left (fun s d -> Names.add d.dname s) scope ds
-            in
-            (scope, acc @ out))
-      (Names.empty, []) items
-  in
-  defs
+                  (fun d ->
+                    if not (List.mem d.dname signed) then
+                      error d.line (d.dname ^ " に型の署名がありません"))
+                  ds;
+                lower_group scope ds
+          in
+          let scope =
+            List.fold_left (fun s d -> Names.add d.dname s) scope ds
+          in
+          (scope, acc @ out))
+    (scope, []) items
+
+let compile (src : string) : Core.def list =
+  (* 標準を先に読んで、構成子と定義を登録する。そのあとで利用者のソースを読む
+     (標準の中の Up / Down は、利用者の type より先に決まる) *)
+  Prelude.reset ();
+  Prelude.loading_std := true;
+  let std_items = program (lex Stdsrc.source) in
+  Prelude.loading_std := false;
+  let std_scope, std_defs = run_items ~is_std:true Names.empty std_items in
+  Opt.std_defs := List.map (fun (d : Core.def) -> (d.name, d.value)) std_defs;
+  let items = program (lex src) in
+  let _, defs = run_items ~is_std:false std_scope items in
+  (* 糖衣は標準の定義の呼び出しになっているので、展開して片付ける。標準の定義そのものは出力しない *)
+  List.map
+    (fun (d : Core.def) ->
+      let value = Opt.simplify d.value in
+      (match Opt.mentions_std value with
+       | Some g -> error 1 ("標準の定義 " ^ g ^ " を展開できませんでした")
+       | None -> ());
+      { d with value })
+    defs
