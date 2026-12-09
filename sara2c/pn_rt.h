@@ -194,12 +194,6 @@ PN_API inline uint8_t pn_tag(pn_val v) {
   return v->tag;
 }
 
-/* rec の組で「どの仲間か」を選ぶ番号(タグとは別もの) */
-PN_API inline int64_t pn_index(pn_val v) {
-  if (v->kind != PN_INT) pn_fail("番号のない値では選べません");
-  return v->u.i;
-}
-
 /* 借用。タグを持つ値 v が drop される前に dup すること */
 PN_API inline pn_val pn_payload(pn_val v) { return v->f[0]; }
 

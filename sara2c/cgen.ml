@@ -28,8 +28,6 @@ let rec fv = function
       List.fold_left
         (fun acc a -> S.union acc (S.remove a.bind (fv a.body)))
         (fv s) arms
-  | Dispatch (s, arms) ->
-      List.fold_left (fun acc (_, _, b) -> S.union acc (fv b)) (fv s) arms
   | Lam (x, b) -> S.remove x (fv b)
   | Rec (self, x, b) -> S.remove self (S.remove x (fv b))
 
@@ -199,7 +197,6 @@ let rec expr g fc env (e : core) : string =
   | Lam (x, b) -> closure g fc env ~self:None ~param:x ~body:b
   | Rec (self, x, b) -> closure g fc env ~self:(Some self) ~param:x ~body:b
   | Switch (s, arms) -> switch g fc env ~tail:false s arms
-  | Dispatch (s, arms) -> dispatch g fc env ~tail:false s arms
 
 (* 関数の末尾の位置。どの道も return で終わる *)
 and tail_expr g fc env (e : core) : unit =
@@ -213,15 +210,48 @@ and tail_expr g fc env (e : core) : unit =
       let tv = expr g fc env v in
       tail_expr g fc { vars = M.add x tv env.vars; owned = tv :: env.owned } k
   | Switch (s, arms) -> ignore (switch g fc env ~tail:true s arms)
-  | Dispatch (s, arms) -> ignore (dispatch g fc env ~tail:true s arms)
   | _ ->
       let r = expr g fc env e in
       drop_owned fc env;
       emit fc "return %s;" r
 
-(* eq / lt を直接分岐するときは、Up () / Down () を作らずに C の比較で分ける。
-   枝が上と下の2つなら if / else、それ以外は switch。Up / Down の枝は、C では
-   上 / 下 と書く(生成するコードの先頭で PN_UP / PN_DOWN の別名にする)。
+(* 構成子の名前を、C の enum の名前にする: even → PN_EVEN。組ごとに enum を1つ出す。
+   C の名前にならない字(' や末尾の ? など)を含むときや、同じ名前になってしまうとき
+   (even と Even など)、PN_UP / PN_DOWN とぶつかるときは、PN_MEMBER_2 のように番号だけにする。
+   stdio.h の EOF のようなマクロとぶつからないよう、PN_ を前につける *)
+and member_labels g (arms : arm list) : arm -> string =
+  let ident_ok n =
+    (* C23 の識別子は、名前と同じ XID_Start / XID_Continue(UAX #31)。' や末尾の ? は sara だけの字 *)
+    let ok = ref (n <> "") and first = ref true and i = ref 0 in
+    while !ok && !i < String.length n do
+      let d = String.get_utf_8_uchar n !i in
+      let cp = Uchar.to_int (Uchar.utf_decode_uchar d) in
+      if not (Uchar.utf_decode_is_valid d)
+         || not (if !first then Unicode_ident.is_start cp else Unicode_ident.is_continue cp)
+      then ok := false;
+      first := false;
+      i := !i + Uchar.utf_decode_length d
+    done;
+    !ok
+  in
+  let upper = List.map (fun (a : arm) -> String.uppercase_ascii a.name) arms in
+  let taken x = List.length (List.filter (( = ) x) upper) > 1 || x = "UP" || x = "DOWN" in
+  let base (a : arm) =
+    let u = String.uppercase_ascii a.name in
+    if ident_ok a.name && not (taken u) then u else Printf.sprintf "MEMBER_%d" a.tag
+  in
+  let label (a : arm) = "PN_" ^ base a in
+  Buffer.add_string g.members
+    (Printf.sprintf "enum PN_AUTOGEN_%s : uint32_t { %s };\n"
+       (String.concat "_" (List.map base arms))
+       (String.concat ", " (List.map (fun (a : arm) -> Printf.sprintf "%s = %d" (label a) a.tag) arms)));
+  label
+
+(* 和を受けて、構成子ごとに枝を分ける。
+   Up と Down の2枝なら if / else、それ以外は switch。
+   Up / Down の枝は、C では 上 / 下 と書く(生成するコードの先頭で PN_UP / PN_DOWN の別名にする)。
+   組の仲間などの枝は、名前から作った enum(PN_EVEN など)で書く。
+   eq / lt を直接分岐するときは、Up () / Down () を作らずに C の比較で分ける。
    定数を左に置く(どの行も聞いているのは tag だから、上か下かを目で拾いやすい) *)
 and switch g fc env ~tail s arms : string =
   let cond, tag_expr, payload_expr, scrut =
@@ -255,84 +285,32 @@ and switch g fc env ~tail s arms : string =
   in
   let indented f = fc.ind <- fc.ind + 1; f (); fc.ind <- fc.ind - 1 in
   let find t = List.find_opt (fun a -> a.tag = t) arms in
-  (match (arms, find up, find down) with
-   | [ _; _ ], Some u, Some d ->
+  let builtin =
+    List.for_all
+      (fun (a : arm) -> (a.tag = up && a.name = "Up") || (a.tag = down && a.name = "Down"))
+      arms
+  in
+  (match (builtin, arms, find up, find down) with
+   | true, [ _; _ ], Some u, Some d ->
        emit fc "if (%s) {" cond;
        indented (fun () -> arm_body ~brk:false u);
        emit fc "} else {";
        indented (fun () -> arm_body ~brk:false d);
        emit fc "}"
    | _ ->
+       let label =
+         if builtin then (fun a -> if a.tag = up then "上" else "下")
+         else member_labels g arms
+       in
        emit fc "switch (%s) {" tag_expr;
        List.iter
          (fun arm ->
-           let label =
-             if arm.tag = up then "上" else if arm.tag = down then "下"
-             else string_of_int arm.tag
-           in
-           emit fc "case %s: {" label;
+           emit fc "case %s: {" (label arm);
            indented (fun () -> arm_body ~brk:true arm);
            emit fc "}")
          arms;
        emit fc "default: pn_fail(\"合う枝がありません\");";
        emit fc "}");
-  if tail then begin
-    emit fc "unreachable();";
-    ""
-  end
-  else r
-
-(* rec の組で、番号(整数)で仲間を選ぶ。タグの分岐(switch)とは別 *)
-and dispatch g fc env ~tail s arms : string =
-  let ts = expr g fc env s in
-  let r = fresh g "r" in
-  if not tail then emit fc "pn_val %s = nullptr;" r;
-  emit fc "switch (pn_index(%s)) {" ts;
-  (* 仲間の名前を、番号の名前にする: even → PN_EVEN。
-     C の名前にならない字(' や末尾の ? など)を含むときや、同じ名前になってしまうとき
-     (even と Even など)、PN_UP / PN_DOWN とぶつかるときは、PN_MEMBER_2 のように番号だけにする。
-     stdio.h の EOF のようなマクロとぶつからないよう、PN_ を前につける *)
-  let ident_ok n =
-    (* C23 の識別子は、名前と同じ XID_Start / XID_Continue(UAX #31)。' や末尾の ? は sara だけの字 *)
-    let ok = ref (n <> "") and first = ref true and i = ref 0 in
-    while !ok && !i < String.length n do
-      let d = String.get_utf_8_uchar n !i in
-      let cp = Uchar.to_int (Uchar.utf_decode_uchar d) in
-      if not (Uchar.utf_decode_is_valid d)
-         || not (if !first then Unicode_ident.is_start cp else Unicode_ident.is_continue cp)
-      then ok := false;
-      first := false;
-      i := !i + Uchar.utf_decode_length d
-    done;
-    !ok
-  in
-  let upper = List.map (fun (_, n, _) -> String.uppercase_ascii n) arms in
-  let taken x = List.length (List.filter (( = ) x) upper) > 1 || x = "UP" || x = "DOWN" in
-  let base ((i, n, _) : int * string * core) =
-    let u = String.uppercase_ascii n in
-    if ident_ok n && not (taken u) then u else Printf.sprintf "MEMBER_%d" i
-  in
-  let label a = "PN_" ^ base a in
-  let enum_tag = "PN_AUTOGEN_" ^ String.concat "_" (List.map base arms) in
-  Buffer.add_string g.members
-    (Printf.sprintf "enum %s : uint32_t { %s };\n" enum_tag
-       (String.concat ", " (List.map (fun ((i, _, _) as a) -> Printf.sprintf "%s = %d" (label a) i) arms)));
-  List.iter
-    (fun ((_, _, body) as a) ->
-      emit fc "case %s: {" (label a);
-      fc.ind <- fc.ind + 1;
-      emit fc "pn_drop(%s);" ts;
-      if tail then tail_expr g fc env body
-      else begin
-        let v = expr g fc env body in
-        emit fc "%s = %s;" r v;
-        emit fc "break;"
-      end;
-      fc.ind <- fc.ind - 1;
-      emit fc "}")
-    arms;
-  emit fc "default: pn_fail(\"合う仲間がありません\");";
-  emit fc "}";
   if tail then begin
     emit fc "unreachable();";
     ""

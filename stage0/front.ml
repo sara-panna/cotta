@@ -458,8 +458,8 @@ let rec lower scope input line = function
       List.fold_right
         (fun (test, body, l) rest ->
           Switch (lower scope input l test,
-            [ { tag = up; bind = fresh "u"; body = lower scope input l body };
-              { tag = down; bind = fresh "u"; body = rest } ]))
+            [ { tag = up; name = "Up"; bind = fresh "u"; body = lower scope input l body };
+              { tag = down; name = "Down"; bind = fresh "u"; body = rest } ]))
         clauses
         (lower scope input line fallback)
 
@@ -470,13 +470,13 @@ and need input line =
 
 and condition scope x line test =
   Switch (lower scope (Some x) line test,
-    [ { tag = up; bind = fresh "u"; body = Inject (up, Var x) };
-      { tag = down; bind = fresh "u"; body = Inject (down, Var x) } ])
+    [ { tag = up; name = "Up"; bind = fresh "u"; body = Inject (up, Var x) };
+      { tag = down; name = "Down"; bind = fresh "u"; body = Inject (down, Var x) } ])
 
 (* パイプの1段。x が手前から流れてきた値 *)
 and stage scope x line = function
   | Branch (u, d) ->
-      let arm tag { names; body } =
+      let arm tag name { names; body } =
         let payload = fresh "b" in
         let scope', wrap =
           match names with
@@ -490,10 +490,10 @@ and stage scope x line = function
                   (fun (i, n) k -> Let (n, Proj (i, Var payload), k))
                   (List.mapi (fun i n -> (i + 1, n)) ns) k)
         in
-        { tag; bind = payload;
+        { tag; name; bind = payload;
           body = wrap (lower scope' (Some payload) line body) }
       in
-      Switch (Var x, [ arm up u; arm down d ])
+      Switch (Var x, [ arm up "Up" u; arm down "Down" d ])
   | Cond (test, l) ->
       if not (uses_input test) then error l ("条件の中で _ を使っていません。x -> (_ = 0)? のように調べる値を流すか、"
                  ^ "{ (x = 0)? -> ... ; else -> ... } のガードを使ってください");
@@ -537,8 +537,8 @@ let lower_group scope (ds : definition list) : Core.def list =
     let names = List.map (fun _ -> fresh "a") args in
     lambdas names
       (App (Var group,
-            Tuple [ Const (Int (Int64.of_int (i + 1)));    (* 仲間の番号は 1 始まり *)
-                    Tuple (List.map (fun a -> Var a) names) ]))
+            (* 仲間 i への呼び出しは、仲間の和の i + 1 番目(1 始まり)に引数の束を入れて渡す *)
+            Inject (i + 1, Tuple (List.map (fun a -> Var a) names))))
   in
   let inner =
     List.fold_left (fun s d -> Names.add d.dname s) scope ds
@@ -546,10 +546,11 @@ let lower_group scope (ds : definition list) : Core.def list =
   let param = fresh "p" in
   let arm i (d, (args, input)) =
     if args = [] then error d.line "and の組にできるのは関数だけです";
+    let payload = fresh "u" in
     let body = body_of inner d args input in
     let body =
       List.fold_right
-        (fun (j, a) k -> Let (a, Proj (j, Proj (2, Var param)), k))
+        (fun (j, a) k -> Let (a, Proj (j, Var payload), k))
         (List.mapi (fun j a -> (j + 1, a)) args) body
     in
     (* 組の仲間の名前を使えるようにする *)
@@ -559,10 +560,10 @@ let lower_group scope (ds : definition list) : Core.def list =
           Let (m.dname, wrapper j mm, k))
         (List.mapi (fun j m -> (j, m)) members) body
     in
-    (i + 1, d.dname, body)
+    { tag = i + 1; name = d.dname; bind = payload; body }
   in
   let merged =
-    Rec (group, param, Dispatch (Proj (1, Var param), List.mapi arm members))
+    Rec (group, param, Switch (Var param, List.mapi arm members))
   in
   { Core.name = group; value = merged }
   :: List.mapi

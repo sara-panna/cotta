@@ -6,9 +6,10 @@
    - リストは Up (先頭, 残り) または Down ()   なので (:)? は何もしないで済む
    - 射影の番号は 1 始まり(PN の ① は proj 1)
    - 比較の演算は Up () か Down () を返す
-   - Switch は Up / Down などのタグで分ける。Dispatch は、rec の組(相互再帰)で
-     「どの仲間か」を整数の番号で選ぶ。タグと番号は別のもの
-   - 番号は 1 始まり(Up = 1, Down = 2 も同じ)。左上を原点にして、右へ、下へ増える *)
+   - 和を受けて、構成子ごとに枝を分けるのは Switch だけ(s -> { A |-> a ; B |-> b })。
+     タグは、和の中の構成子の位置で、1 始まり(Up = 1, Down = 2)。
+     左上を原点にして、右へ、下へ増える。0 はどのタグでもない。
+     rec の組(相互再帰)の「どの仲間か」も、仲間の和に対する Switch で選ぶ *)
 
 type const =
   | Int of int64
@@ -26,15 +27,14 @@ type core =
   | Tuple of core list
   | Inject of int * core                   (* タグ, 中身 *)
   | Switch of core * arm list
-  | Dispatch of core * (int * string * core) list
-      (* 番号の式, (仲間の番号(1 始まり), 仲間の名前, 本体)。名前は読み手向けの札で、評価には使わない *)
   | Proj of int * core
   | Lam of string * core                   (* 引数, 本体 *)
   | Rec of string * string * core          (* 自分の名前, 引数, 本体 *)
   | Const of const
   | Prim of prim * core list
 
-and arm = { tag : int; bind : string; body : core }
+(* name は構成子の名前(Up、Down、組の仲間の名前など)。読み手向けの札で、評価には使わない *)
+and arm = { tag : int; name : string; bind : string; body : core }
 
 type def = { name : string; value : core }
 
@@ -74,10 +74,6 @@ let rec to_sexp = function
   | Tuple xs -> node "tuple" (List.map to_sexp xs)
   | Inject (t, p) -> node "inject" [ num t; to_sexp p ]
   | Switch (s, arms) -> node "switch" (to_sexp s :: List.map arm_to_sexp arms)
-  | Dispatch (s, arms) ->
-      node "dispatch"
-        (to_sexp s
-         :: List.map (fun (i, n, b) -> List [ num i; Atom n; to_sexp b ]) arms)
   | Proj (i, t) -> node "proj" [ num i; to_sexp t ]
   | Lam (x, b) -> node "lam" [ Atom x; to_sexp b ]
   | Rec (self, x, b) -> node "rec" [ Atom self; Atom x; to_sexp b ]
@@ -86,8 +82,8 @@ let rec to_sexp = function
   | Prim (p, args) ->
       node "prim" (Atom (prim_name p) :: List.map to_sexp args)
 
-and arm_to_sexp { tag; bind; body } =
-  List [ num tag; Atom bind; to_sexp body ]
+and arm_to_sexp { tag; name; bind; body } =
+  List [ num tag; Atom name; Atom bind; to_sexp body ]
 
 (* 短い式は1行、長い式は折り返して字下げする *)
 let rec flat = function
@@ -188,13 +184,6 @@ let rec eval env = function
             | Some a -> eval (Env.add a.bind payload env) a.body
             | None -> fail "合う枝がありません")
        | _ -> fail "タグのない値は分岐できません")
-  | Dispatch (s, arms) ->
-      (match eval env s with
-       | VInt n ->
-           (match List.find_opt (fun (i, _, _) -> Int64.of_int i = n) arms with
-            | Some (_, _, body) -> eval env body
-            | None -> fail "合う仲間がありません")
-       | _ -> fail "番号のない値では選べません")
   | Proj (i, t) ->
       (match eval env t with
        | VTuple xs when i >= 1 && i <= Array.length xs -> xs.(i - 1)
