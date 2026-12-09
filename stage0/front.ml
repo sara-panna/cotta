@@ -145,6 +145,7 @@ type item =
   | Group of bool * definition list  (* rec か, 定義の組 *)
   | Type of string * string list     (* type 宣言(登録は読んだ時点で済んでいる) *)
   | Alias of string                  (* 別名の定義(同上) *)
+  | Use of string                    (* 「型 -> usetype;」: 以降、同じ名前の構成子はこの型を優先する *)
 
 type state = {
   toks : (token * int) array;
@@ -379,6 +380,11 @@ let program (toks : (token * int) array) : item list =
         | NAME n, SYM ":" ->
             while peek st <> SYM ";" && peek st <> EOF do advance st done;
             Signature n
+        | NAME s, SYM "->" when (not is_rec) && peek3 st = NAME "usetype" ->
+            let l = line st in
+            advance st; advance st; advance st;
+            (try Prelude.use_type s with Prelude.Error m -> error l m);
+            Use s
         | NAME "type", NAME sum when not is_rec ->
             let l = line st in
             advance st; advance st;
@@ -442,9 +448,9 @@ module Names = Set.Make (String)
 let rec lower scope input line = function
   | Hole -> Var (need input line)
   | Dot (e, i) -> Proj (i, lower scope input line e)
-  | Name (n, _) when Prelude.find_expr n <> None ->
-      (* 構成子は、値を包む関数としても使える *)
-      let c = Option.get (Prelude.find_expr n) in
+  | Name (n, l) when Prelude.candidates n <> [] ->
+      (* 構成子は、値を包む関数としても使える。複数の型にある名前は、usetype で決める *)
+      let c = (try Option.get (Prelude.find_expr n) with Prelude.Error m -> error l m) in
       let x = fresh "x" in
       Lam (x, Inject (c.Prelude.csumid, c.Prelude.ctag, Var x))
   | Name (x, l) ->
@@ -522,18 +528,46 @@ and stage scope x line = function
           body = wrap (lower scope' (Some payload) line body) }
       in
       (* 枝の名前を表で引く。同じ和の構成子が、1つずつ全部そろっていること *)
-      let resolved =
+      let cands =
         List.map
           (fun (n, l, a) ->
-            match Prelude.find_pattern n with
-            | Some c -> (c, l, a)
-            | None -> error l (n ^ " は構成子ではありません"))
+            match Prelude.candidates n with
+            | [] -> error l (n ^ " は構成子ではありません")
+            | cs -> (n, l, a, cs))
           arms
       in
-      let sum = (match resolved with (c, _, _) :: _ -> c.Prelude.csum | [] -> "") in
+      (* 全部の枝の名前を持つ型を探す。1つに決まらなければ、usetype の型。それもなければエラー
+         (Red だけの分岐のように、枝の名前から型が決まらないとき、黙って選ばない) *)
+      let common =
+        List.fold_left
+          (fun acc (n, l, _, cs) ->
+            let ss = Prelude.sum_list cs in
+            let acc' = match acc with None -> ss | Some a -> List.filter (fun s -> List.mem s ss) a in
+            if acc' = [] then error l (n ^ " は、ほかの枝と別の型の構成子です");
+            Some acc')
+          None cands
+        |> Option.value ~default:[]
+      in
+      let sum =
+        match common with
+        | [ s ] -> s
+        | ss ->
+            (match !Prelude.prefer with
+             | Some p when List.mem p ss -> p
+             | _ ->
+                 let n = (match cands with (n, _, _, _) :: _ -> n | [] -> "") in
+                 error line
+                   (n ^ " などの枝が、複数の型(" ^ String.concat " / " ss ^ ")に当てはまります。「"
+                    ^ List.hd ss ^ " -> usetype;」で、優先する型を選びます"))
+      in
+      let resolved =
+        List.map
+          (fun (_, l, a, cs) ->
+            (List.find (fun (c : Prelude.ctor) -> c.csum = sum) cs, l, a))
+          cands
+      in
       List.iteri
         (fun i ((c : Prelude.ctor), l, _) ->
-          if c.csum <> sum then error l (c.cname ^ " は、ほかの枝と別の和の構成子です");
           List.iteri
             (fun j ((c2 : Prelude.ctor), _, _) ->
               if j < i && c2.ctag = c.ctag then
@@ -636,11 +670,13 @@ let compile (src : string) : Core.def list =
   let signed =
     List.filter_map (function Signature n -> Some n | _ -> None) items
   in
+  Prelude.prefer := None;
   let _, defs =
     List.fold_left
       (fun (scope, acc) item ->
         match item with
         | Signature _ | Type _ | Alias _ -> (scope, acc)
+        | Use s -> Prelude.use_type s; (scope, acc)
         | Group (is_rec, ds) ->
             List.iter
               (fun d ->

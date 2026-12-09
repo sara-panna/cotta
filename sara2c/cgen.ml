@@ -251,8 +251,25 @@ and member_labels g (arms : arm list) : arm -> string =
   let upper = List.map (fun (a : arm) -> String.uppercase_ascii a.name) arms in
   let taken x = List.length (List.filter (( = ) x) upper) > 1 || x = String.uppercase_ascii (Prelude.name_of_tag tag1)
                                                                   || x = String.uppercase_ascii (Prelude.name_of_tag tag2) in
+  (* この枝の組が、どの型の構成子か(rec の組なら None) *)
+  let owner =
+    List.find_opt
+      (fun s ->
+        List.for_all
+          (fun (a : arm) ->
+            List.exists (fun (c : Prelude.ctor) -> c.cname = a.name && c.ctag = a.tag) (Prelude.members s))
+          arms)
+      (Prelude.sums ())
+  in
+  (* 別の型にも同じ名前の構成子があるときは、PN_色_RED のように型の名前を前につけて、enum の名前がぶつからないようにする *)
+  let shared (a : arm) = List.length (Prelude.candidates a.name) > 1 in
   let base (a : arm) =
     let u = String.uppercase_ascii a.name in
+    let u =
+      match owner with
+      | Some s when shared a && ident_ok s -> String.uppercase_ascii s ^ "_" ^ u
+      | _ -> u
+    in
     if ident_ok a.name && not (taken u) then u else Printf.sprintf "MEMBER_%d" a.tag
   in
   let label (a : arm) = "PN_" ^ base a in
