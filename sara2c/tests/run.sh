@@ -1,5 +1,6 @@
 #!/bin/sh
 # sara2c の差分テスト。リポジトリのルートで: dune build && sh sara2c/tests/run.sh
+#   使うコンパイラは CCS で変えられる(既定は gcc clang)。例: CCS="gcc-14 clang-19 clang-20" sh sara2c/tests/run.sh
 #   - 各 tests/*.pn を stage0 のインタプリタで実行した結果と、
 #     sara2c で C23 に変換して gcc / clang でビルドした結果を比べる(標準出力・エラー出力・終了コード)。
 #   - 正常終了するものは PN_STATS=1 で live=0(メモリを残さない)も確かめる。
@@ -11,7 +12,7 @@ S2C=_build/default/sara2c/sara2c.exe
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 ok=0; bad=0
-for cc in gcc clang; do
+for cc in ${CCS:-gcc clang}; do
   command -v "$cc" >/dev/null 2>&1 || { echo "skip: $cc がありません"; continue; }
   for f in sara2c/tests/*.pn; do
     name=$(basename "$f" .pn)
