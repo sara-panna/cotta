@@ -3,7 +3,7 @@
    使える形:
      定義   [rec] 名前 引数... := 式 [and 名前 引数... := 式 ...] ;
      署名   名前 : 型 ;            (中身は読み飛ばす)
-     式     ->、穴 _、①②③、( a | b )、<a, b>、(:)、(:)?、(条件)?、
+     式     ->、穴 _、①〜⑳、( a | b )、<a, b>、(:)、(:)?、(条件)?、
             { Up(h | t) |-> 式 ; Down |-> 式 }、inU、inD、
             + - * / mod = < >、条件ガード { (条件)? -> 式 ; else -> 式 }、整数、文字列、(* コメント *) *)
 
@@ -55,9 +55,12 @@ let lex (src : string) : (token * int) array =
       if !i >= n then error !line "コメントが閉じていません";
       i := !i + 2
     end
-    else if starts "①" then (push (HOLE_AT 1); i := !i + 3)
-    else if starts "②" then (push (HOLE_AT 2); i := !i + 3)
-    else if starts "③" then (push (HOLE_AT 3); i := !i + 3)
+    else if (let cp, _, ok = decode !i in ok && cp >= 0x2460 && cp <= 0x2473) then begin
+      (* ①〜⑳(U+2460〜2473)は、_.1 〜 _.20 の短縮形 *)
+      let cp, len, _ = decode !i in
+      push (HOLE_AT (cp - 0x245F));
+      i := !i + len
+    end
     else if (let cp, _, ok = decode !i in ok && Unicode_ident.is_start cp) then begin
       (* 名前は、どの言語の字でも書ける(Unicode の XID_Start / XID_Continue)。' も使える *)
       let j = ref !i in
