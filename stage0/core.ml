@@ -25,7 +25,7 @@ type core =
   | App of core * core
   | Unit
   | Tuple of core list
-  | Inject of int * core                   (* タグ, 中身 *)
+  | Inject of int * int * core             (* 和の番号(表示用の札), タグ(その和の中の位置), 中身 *)
   | Switch of core * arm list
   | Proj of int * core
   | Lam of string * core                   (* 引数, 本体 *)
@@ -40,6 +40,8 @@ type def = { name : string; value : core }
 
 (* 和の構成子のタグは、構成子の位置(1 始まり)。コンパイラが自分で作る2択(比較、条件、->? など)は、
    1 番目(成り立つ。Up)と 2 番目(成り立たない。Down)を使う。名前ではなく位置の約束 *)
+(* 最初の和(標準の二択)の番号。コンパイラが作る2択は、この和の 1 番目と 2 番目 *)
+let sum1 = 1
 let tag1 = 1
 let tag2 = 2
 
@@ -74,7 +76,7 @@ let rec to_sexp = function
   | App (f, a) -> node "app" [ to_sexp f; to_sexp a ]
   | Unit -> node "unit" []
   | Tuple xs -> node "tuple" (List.map to_sexp xs)
-  | Inject (t, p) -> node "inject" [ num t; to_sexp p ]
+  | Inject (_, t, p) -> node "inject" [ num t; to_sexp p ]
   | Switch (s, arms) -> node "switch" (to_sexp s :: List.map arm_to_sexp arms)
   | Proj (i, t) -> node "proj" [ num i; to_sexp t ]
   | Lam (x, b) -> node "lam" [ Atom x; to_sexp b ]
@@ -122,7 +124,7 @@ type value =
   | VStr of string
   | VUnit
   | VTuple of value array
-  | VInject of int * value
+  | VInject of int * int * value           (* 和の番号, タグ, 中身 *)
   | VFun of string option * string * core * value Env.t
       (* 自分の名前(rec のとき), 引数, 本体, 定義時の環境 *)
 
@@ -130,7 +132,7 @@ exception Runtime_error of string
 
 let fail msg = raise (Runtime_error msg)
 
-let truth b = VInject ((if b then tag1 else tag2), VUnit)
+let truth b = VInject (sum1, (if b then tag1 else tag2), VUnit)
 
 let overflow () = fail "整数があふれました"
 
@@ -178,10 +180,10 @@ let rec eval env = function
       apply f a
   | Unit -> VUnit
   | Tuple xs -> VTuple (Array.of_list (List.map (eval env) xs))
-  | Inject (t, p) -> VInject (t, eval env p)
+  | Inject (s, t, p) -> VInject (s, t, eval env p)
   | Switch (s, arms) ->
       (match eval env s with
-       | VInject (t, payload) ->
+       | VInject (_, t, payload) ->
            (match List.find_opt (fun a -> a.tag = t) arms with
             | Some a -> eval (Env.add a.bind payload env) a.body
             | None -> fail "合う枝がありません")
@@ -212,8 +214,8 @@ let run (defs : def list) =
 (* Up (先頭, 残り) が Down () まで続くものは <...> と表示する *)
 let rec show v =
   let rec items acc = function
-    | VInject (tag, VTuple [| h; t |]) when tag = tag1 -> items (h :: acc) t
-    | VInject (tag, VUnit) when tag = tag2 -> Some (List.rev acc)
+    | VInject (s, tag, VTuple [| h; t |]) when s = sum1 && tag = tag1 -> items (h :: acc) t
+    | VInject (s, tag, VUnit) when s = sum1 && tag = tag2 -> Some (List.rev acc)
     | _ -> None
   in
   match v with
@@ -223,8 +225,8 @@ let rec show v =
   | VTuple xs ->
       "(" ^ String.concat " | " (Array.to_list (Array.map show xs)) ^ ")"
   | VFun _ -> "<関数>"
-  | VInject (t, p) ->
+  | VInject (s, t, p) ->
       (match items [] v with
        | Some xs -> "<" ^ String.concat ", " (List.map show xs) ^ ">"
-       | None -> Prelude.name_of_tag t ^ " " ^ show p)
+       | None -> Prelude.name_of s t ^ " " ^ show p)
 

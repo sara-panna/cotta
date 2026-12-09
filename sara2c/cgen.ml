@@ -22,7 +22,7 @@ let rec fv = function
   | Let (x, v, k) -> S.union (fv v) (S.remove x (fv k))
   | App (a, b) -> S.union (fv a) (fv b)
   | Tuple xs | Prim (_, xs) -> List.fold_left (fun s e -> S.union s (fv e)) S.empty xs
-  | Inject (_, p) -> fv p
+  | Inject (_, _, p) -> fv p
   | Proj (_, t) -> fv t
   | Switch (s, arms) ->
       List.fold_left
@@ -88,7 +88,7 @@ let upper_label t =
   if ident_ok n then "PN_" ^ n else Printf.sprintf "PN_TAG_%d" t
 
 let tag_label t =
-  match List.find_opt (fun (c : Prelude.ctor) -> c.ctag = t) !Prelude.ctors with
+  match List.find_opt (fun (c : Prelude.ctor) -> c.csumid = sum1 && c.ctag = t) !Prelude.ctors with
   | Some c ->
       (match List.filter ident_ok c.std_aliases with a :: _ -> a | [] -> upper_label t)
   | None -> upper_label t
@@ -203,12 +203,12 @@ let rec expr g fc env (e : core) : string =
       emit fc "pn_val %s = pn_tuple(%d, (pn_val[]){ %s });" t (List.length ts)
         (String.concat ", " ts);
       t
-  | Inject (tag, Unit) when tag = tag1 -> "pn_tag1_unit"
-  | Inject (tag, Unit) when tag = tag2 -> "pn_tag2_unit"
-  | Inject (tag, p) ->
+  | Inject (s, tag, Unit) when s = sum1 && tag = tag1 -> "pn_tag1_unit"
+  | Inject (s, tag, Unit) when s = sum1 && tag = tag2 -> "pn_tag2_unit"
+  | Inject (s, tag, p) ->
       let tp = expr g fc env p in
       let t = fresh g "t" in
-      emit fc "pn_val %s = pn_inject(%d, %s);" t tag tp;
+      emit fc "pn_val %s = pn_inject(%d, %d, %s);" t s tag tp;
       t
   | Proj (i, tup) ->
       let tt = expr g fc env tup in
@@ -446,12 +446,17 @@ let generate ~(source : string) (defs : def list) : string =
   add "static void sara_cleanup(void) {\n";
   List.iteri (fun i _ -> add (Printf.sprintf "  pn_drop(g%d);\n" i)) defs;
   add "}\n\n";
-  add "int main(void) {\n";
-  (* 構成子の名前の表(pn_show が使う) *)
-  List.iter
-    (fun (c : Prelude.ctor) ->
-      add (Printf.sprintf "  pn_tag_name[%d] = %s;\n" c.ctag (c_string c.cname)))
-    !Prelude.ctors;
+  add "/* ---- 構成子の名前の表(和ごと。0 番目は使わない) ---- */\n";
+  List.iteri
+    (fun i sum ->
+      add (Printf.sprintf "static const char *const pn_names_%d[] = { nullptr%s };\n" (i + 1)
+             (String.concat ""
+                (List.map (fun (c : Prelude.ctor) -> ", " ^ c_string c.cname) (Prelude.members sum)))))
+    (Prelude.sums ());
+  add "\nint main(void) {\n";
+  (* 構成子の名前の表(pn_show が使う): 和ごとに、タグ(1 始まり)で引く *)
+  List.iteri (fun i _ -> add (Printf.sprintf "  pn_sum_names[%d] = pn_names_%d;\n" (i + 1) (i + 1)))
+    (Prelude.sums ());
   add "  pn_init();\n  sara_consts();\n  sara_init();\n";
   add (Printf.sprintf "  fputs(\"main = \", stdout);\n  pn_show(stdout, %s);\n  fputc('\\n', stdout);\n"
          main_global);

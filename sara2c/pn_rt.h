@@ -48,8 +48,9 @@ typedef pn_obj *pn_val;
 /* clo は呼ばれた関数自身(借用)、arg は引数(所有) */
 typedef pn_val (*pn_fn)(pn_obj *clo, pn_val arg);
 
-/* タグ(1 始まり)から構成子の名前。生成するコードの main が埋める */
-static const char *pn_tag_name[256];
+/* 和の番号(1 始まり)とタグから構成子の名前。生成するコードの main が埋める。0 は和のない値 */
+static const char *const *pn_sum_names[256];
+enum : uint8_t { PN_SUM_1 = 1 };  /* 最初の和(標準の二択)。リストと比較の結果はこの和 */
 
 /* 和の構成子のタグは、位置(1 始まり)。値は core.ml の tag1 / tag2 と同じ。名前(Up など)は、生成するコードが付ける */
 enum : uint8_t { PN_TAG_INVALID = 0, PN_TAG_1 = 1, PN_TAG_2 = 2 };
@@ -59,7 +60,8 @@ enum pn_kind : uint8_t { PN_INT, PN_STR, PN_UNIT, PN_TUPLE, PN_INJECT, PN_FUN };
 struct pn_obj {
   uint32_t rc;
   enum pn_kind kind;
-  uint8_t tag;   /* PN_INJECT: タグ */
+  uint8_t tag;   /* PN_INJECT: タグ(その和の中の位置) */
+  uint8_t sum;   /* PN_INJECT: 和の番号(表示用の札。分岐には使わない) */
   uint32_t n;    /* PN_TUPLE / PN_INJECT / PN_FUN: f の個数。PN_STR: バイト数 */
   union {
     int64_t i;   /* PN_INT */
@@ -88,6 +90,7 @@ PN_API pn_val pn_alloc(enum pn_kind kind, size_t extra) {
   o->rc = 1;
   o->kind = kind;
   o->tag = 0;
+  o->sum = 0;
   o->n = 0;
   o->u.i = 0;
   pn_allocs++;
@@ -160,8 +163,9 @@ PN_API pn_val pn_tuple(uint32_t n, pn_val *xs) {
   return o;
 }
 
-PN_API pn_val pn_inject(uint8_t tag, pn_val payload) {
+PN_API pn_val pn_inject(uint8_t sum, uint8_t tag, pn_val payload) {
   pn_val o = pn_alloc(PN_INJECT, sizeof(pn_val));
+  o->sum = sum;
   o->tag = tag;
   o->n = 1;
   o->f[0] = payload;
@@ -317,7 +321,7 @@ PN_API void pn_show_str(FILE *o, pn_val v) {
 /* 1 番目の (先頭, 残り) が 2 番目の () まで続くか */
 PN_API bool pn_is_list(pn_val v) {
   for (;;) {
-    if (v->kind != PN_INJECT) return false;
+    if (v->kind != PN_INJECT || v->sum != PN_SUM_1) return false;
     if (v->tag == PN_TAG_2) return v->f[0]->kind == PN_UNIT;
     if (v->tag != PN_TAG_1) return false;
     pn_val p = v->f[0];
@@ -352,8 +356,9 @@ PN_API void pn_show(FILE *o, pn_val v) {
         }
         fputc('>', o);
       } else {
-        /* 構成子の名前は、生成するコードが pn_tag_name に入れる。なければ「タグ3」のように番号 */
-        if (pn_tag_name[v->tag]) fprintf(o, "%s ", pn_tag_name[v->tag]);
+        /* 構成子の名前は、生成するコードが pn_sum_names に入れる。なければ「タグ3」のように番号 */
+        const char *nm = pn_sum_names[v->sum] ? pn_sum_names[v->sum][v->tag] : nullptr;
+        if (nm) fprintf(o, "%s ", nm);
         else fprintf(o, "タグ%u ", (unsigned)v->tag);
         pn_show(o, v->f[0]);
       }
@@ -391,8 +396,8 @@ PN_API void pn_init(void) {
   sigaction(SIGSEGV, &sa, nullptr);
 #endif
   pn_unit = pn_immortal(pn_alloc(PN_UNIT, 0));
-  pn_tag1_unit = pn_immortal(pn_inject(PN_TAG_1, pn_unit));
-  pn_tag2_unit = pn_immortal(pn_inject(PN_TAG_2, pn_unit));
+  pn_tag1_unit = pn_immortal(pn_inject(PN_SUM_1, PN_TAG_1, pn_unit));
+  pn_tag2_unit = pn_immortal(pn_inject(PN_SUM_1, PN_TAG_2, pn_unit));
 }
 
 /* PN_STATS=1 で確保・解放・live を表示する(そのとき live が 0 でなければ終了コード 2) */

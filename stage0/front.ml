@@ -434,7 +434,7 @@ let rec uses_input = function
       uses_input fallback
       || List.exists (fun (t, b, _) -> uses_input t || uses_input b) clauses
 
-let nil = Inject (tag2, Unit)
+let nil = Inject (sum1, tag2, Unit)
 
 module Names = Set.Make (String)
 
@@ -446,7 +446,7 @@ let rec lower scope input line = function
       (* 構成子は、値を包む関数としても使える *)
       let c = Option.get (Prelude.find_expr n) in
       let x = fresh "x" in
-      Lam (x, Inject (c.Prelude.ctag, Var x))
+      Lam (x, Inject (c.Prelude.csumid, c.Prelude.ctag, Var x))
   | Name (x, l) ->
       if not (Names.mem x scope) then
         error l (x ^ " はまだ定義されていません");
@@ -456,11 +456,11 @@ let rec lower scope input line = function
   | Pair es -> Tuple (List.map (lower scope input line) es)
   | ListLit es ->
       List.fold_right
-        (fun e t -> Inject (tag1, Tuple [ lower scope input line e; t ]))
+        (fun e t -> Inject (sum1, tag1, Tuple [ lower scope input line e; t ]))
         es nil
   | ConsFn ->
       let p = fresh "p" in
-      Lam (p, Inject (tag1, Var p))
+      Lam (p, Inject (sum1, tag1, Var p))
   | ConsTest ->
       (* リストはもともと Up (先頭, 残り) か Down () *)
       let x = fresh "x" in
@@ -498,8 +498,8 @@ and need input line =
 
 and condition scope x line test =
   Switch (lower scope (Some x) line test,
-    [ { tag = tag1; name = Prelude.name_of_tag tag1; bind = fresh "u"; body = Inject (tag1, Var x) };
-      { tag = tag2; name = Prelude.name_of_tag tag2; bind = fresh "u"; body = Inject (tag2, Var x) } ])
+    [ { tag = tag1; name = Prelude.name_of_tag tag1; bind = fresh "u"; body = Inject (sum1, tag1, Var x) };
+      { tag = tag2; name = Prelude.name_of_tag tag2; bind = fresh "u"; body = Inject (sum1, tag2, Var x) } ])
 
 (* パイプの1段。x が手前から流れてきた値 *)
 and stage scope x line = function
@@ -590,7 +590,7 @@ let lower_group scope (ds : definition list) : Core.def list =
     lambdas names
       (App (Var group,
             (* 仲間 i への呼び出しは、仲間の和の i + 1 番目(1 始まり)に引数の束を入れて渡す *)
-            Inject (i + 1, Tuple (List.map (fun a -> Var a) names))))
+            Inject (0, i + 1, Tuple (List.map (fun a -> Var a) names))))
   in
   let inner =
     List.fold_left (fun s d -> Names.add d.dname s) scope ds
