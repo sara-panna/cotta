@@ -203,9 +203,10 @@ PN_API inline int64_t pn_index(pn_val v) {
 /* 借用。タグを持つ値 v が drop される前に dup すること */
 PN_API inline pn_val pn_payload(pn_val v) { return v->f[0]; }
 
+/* 番号 i は 1 始まり(① が 1) */
 PN_API pn_val pn_proj(pn_val t, uint32_t i) {
-  if (t->kind != PN_TUPLE || i >= t->n) pn_fail("射影できません");
-  pn_val r = pn_dup(t->f[i]);
+  if (t->kind != PN_TUPLE || i < 1 || i > t->n) pn_fail("射影できません");
+  pn_val r = pn_dup(t->f[i - 1]);
   pn_drop(t);
   return r;
 }

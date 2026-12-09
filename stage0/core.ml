@@ -4,7 +4,7 @@
    値の約束
    - Up はタグ 1、Down はタグ 2。0 はどのタグでもない(使わない)
    - リストは Up (先頭, 残り) または Down ()   なので (:)? は何もしないで済む
-   - 射影の番号は 0 始まり(PN の ① は proj 0)
+   - 射影の番号は 1 始まり(PN の ① は proj 1)
    - 比較の演算は Up () か Down () を返す
    - Switch は Up / Down などのタグで分ける。Dispatch は、rec の組(相互再帰)で
      「どの仲間か」を整数の番号で選ぶ。タグと番号は別のもの
@@ -197,7 +197,7 @@ let rec eval env = function
        | _ -> fail "番号のない値では選べません")
   | Proj (i, t) ->
       (match eval env t with
-       | VTuple xs when i >= 0 && i < Array.length xs -> xs.(i)
+       | VTuple xs when i >= 1 && i <= Array.length xs -> xs.(i - 1)
        | _ -> fail "射影できません")
   | Lam (x, b) -> VFun (None, x, b, env)
   | Rec (self, x, b) -> VFun (Some self, x, b, env)

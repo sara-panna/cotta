@@ -54,9 +54,9 @@ let lex (src : string) : (token * int) array =
       if !i >= n then error !line "コメントが閉じていません";
       i := !i + 2
     end
-    else if starts "①" then (push (CIRCLED 0); i := !i + 3)
-    else if starts "②" then (push (CIRCLED 1); i := !i + 3)
-    else if starts "③" then (push (CIRCLED 2); i := !i + 3)
+    else if starts "①" then (push (CIRCLED 1); i := !i + 3)
+    else if starts "②" then (push (CIRCLED 2); i := !i + 3)
+    else if starts "③" then (push (CIRCLED 3); i := !i + 3)
     else if is_start c then begin
       let j = ref !i in
       while !j < n && is_rest src.[!j] do incr j done;
@@ -107,7 +107,7 @@ let lex (src : string) : (token * int) array =
 
 type expr =
   | Hole
-  | Nth of int                       (* ①②③ *)
+  | Nth of int                       (* ①②③。番号は 1 始まり *)
   | Name of string * int             (* 名前, 行 *)
   | Lit of const
   | Pair of expr list                (* ( a | b ) と () *)
@@ -452,7 +452,7 @@ and stage scope x line = function
               (fun k ->
                 List.fold_right
                   (fun (i, n) k -> Let (n, Proj (i, Var payload), k))
-                  (List.mapi (fun i n -> (i, n)) ns) k)
+                  (List.mapi (fun i n -> (i + 1, n)) ns) k)
         in
         { tag; bind = payload;
           body = wrap (lower scope' (Some payload) line body) }
@@ -513,8 +513,8 @@ let lower_group scope (ds : definition list) : Core.def list =
     let body = body_of inner d args input in
     let body =
       List.fold_right
-        (fun (j, a) k -> Let (a, Proj (j, Proj (1, Var param)), k))
-        (List.mapi (fun j a -> (j, a)) args) body
+        (fun (j, a) k -> Let (a, Proj (j, Proj (2, Var param)), k))
+        (List.mapi (fun j a -> (j + 1, a)) args) body
     in
     (* 組の仲間の名前を使えるようにする *)
     let body =
@@ -526,7 +526,7 @@ let lower_group scope (ds : definition list) : Core.def list =
     (i + 1, d.dname, body)
   in
   let merged =
-    Rec (group, param, Dispatch (Proj (0, Var param), List.mapi arm members))
+    Rec (group, param, Dispatch (Proj (1, Var param), List.mapi arm members))
   in
   { Core.name = group; value = merged }
   :: List.mapi
