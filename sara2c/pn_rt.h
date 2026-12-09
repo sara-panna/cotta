@@ -6,7 +6,7 @@
  *   - 末尾呼び出しはトランポリンで行うので、末尾再帰はスタックを積まない。
  *   - 定数と unit / Up () / Down () は不滅(rc = PN_IMMORTAL)で、dup / drop は何もしない。
  * 値の約束は stage0 のインタプリタ(core.ml)と同じ:
- *   Up はタグ 0、Down はタグ 1、リストは Up (先頭, 残り) か Down ()。
+ *   Up はタグ 1、Down はタグ 2(0 はどのタグでもない)、リストは Up (先頭, 残り) か Down ()。
  */
 #ifndef PN_RT_H
 #define PN_RT_H
@@ -47,7 +47,7 @@ typedef pn_obj *pn_val;
 typedef pn_val (*pn_fn)(pn_obj *clo, pn_val arg);
 
 /* Up / Down のタグ。値は core.ml の up / down と同じ */
-enum : uint8_t { PN_UP = 0, PN_DOWN = 1 };
+enum : uint8_t { PN_UP = 1, PN_DOWN = 2 };
 
 enum pn_kind : uint8_t { PN_INT, PN_STR, PN_UNIT, PN_TUPLE, PN_INJECT, PN_FUN };
 
@@ -318,8 +318,8 @@ PN_API void pn_show_str(FILE *o, pn_val v) {
 PN_API bool pn_is_list(pn_val v) {
   for (;;) {
     if (v->kind != PN_INJECT) return false;
-    if (v->tag == 1) return v->f[0]->kind == PN_UNIT;
-    if (v->tag != 0) return false;
+    if (v->tag == PN_DOWN) return v->f[0]->kind == PN_UNIT;
+    if (v->tag != PN_UP) return false;
     pn_val p = v->f[0];
     if (p->kind != PN_TUPLE || p->n != 2) return false;
     v = p->f[1];
@@ -344,7 +344,7 @@ PN_API void pn_show(FILE *o, pn_val v) {
       if (pn_is_list(v)) {
         fputc('<', o);
         bool first = true;
-        while (v->tag == 0) {
+        while (v->tag == PN_UP) {
           if (!first) fputs(", ", o);
           first = false;
           pn_show(o, v->f[0]->f[0]);
@@ -352,7 +352,7 @@ PN_API void pn_show(FILE *o, pn_val v) {
         }
         fputc('>', o);
       } else {
-        fputs(v->tag == 0 ? "Up " : "Down ", o);
+        fputs(v->tag == PN_UP ? "Up " : "Down ", o);
         pn_show(o, v->f[0]);
       }
       break;

@@ -2,7 +2,7 @@
    型検査はしないので、型の注釈は持ちません。
 
    値の約束
-   - Up はタグ 0、Down はタグ 1
+   - Up はタグ 1、Down はタグ 2。0 はどのタグでもない(使わない)
    - リストは Up (先頭, 残り) または Down ()   なので (:)? は何もしないで済む
    - 射影の番号は 0 始まり(PN の ① は proj 0)
    - 比較の演算は Up () か Down () を返す
@@ -36,8 +36,8 @@ and arm = { tag : int; bind : string; body : core }
 
 type def = { name : string; value : core }
 
-let up = 0
-let down = 1
+let up = 1
+let down = 2
 
 let prim_name = function
   | Add -> "add" | Sub -> "sub" | Mul -> "mul" | Div -> "div" | Mod -> "mod"
@@ -218,8 +218,8 @@ let run (defs : def list) =
 (* Up (先頭, 残り) が Down () まで続くものは <...> と表示する *)
 let rec show v =
   let rec items acc = function
-    | VInject (0, VTuple [| h; t |]) -> items (h :: acc) t
-    | VInject (1, VUnit) -> Some (List.rev acc)
+    | VInject (tag, VTuple [| h; t |]) when tag = up -> items (h :: acc) t
+    | VInject (tag, VUnit) when tag = down -> Some (List.rev acc)
     | _ -> None
   in
   match v with
