@@ -18,7 +18,6 @@ let is_alpha c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 
 (* 1文字の名前は数式の文字(斜体)、それ以外は立体の文字列 *)
 let ident n =
-  let n = match n with "上" -> "inU" | "下" -> "inD" | n -> n in
   if String.length n = 1 && is_alpha n.[0] then n else q n
 
 let number n =
@@ -112,7 +111,7 @@ let rec head_tag = function
 (* 名前と穴とフィールドの連なりは、1つの文字列にして字間をそろえる *)
 let rec plain_text = function
   | Hole -> Some "◦"
-  | Name n -> Some (match n with "上" -> "inU" | "下" -> "inD" | n -> n)
+  | Name n -> Some n
   | Field (e, f) -> Option.map (fun t -> t ^ "." ^ f) (plain_text e)
   | _ -> None
 
