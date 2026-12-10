@@ -4,7 +4,8 @@ OCaml 製の sara の最小処理系(字句・構文 → Core 展開 → 評価)
 
 - `core.ml`: Core(最小コア)の型、S式表示、評価器
 - `front.ml`: 字句解析、構文解析、Core への展開
-- `isara.ml`: コマンドラインの入口(`isara` = 愛さら。いまはファイルを実行するだけで、REPL は [TODO](TODO.md))
+- `isara.ml`: コマンドラインの入口と、端末での対話環境(`isara` = 愛さら)
+- `repl.ml`: 対話環境の中身(式を段に区切る・各段までの値・整形)。端末には触らない
 - `example.sara`: 例(`rev`、相互再帰の `even` / `odd`)
 
 ## ビルドと実行
@@ -16,6 +17,28 @@ dune build
 ./_build/default/stage0/isara.exe stage0/example.sara          # main の値を表示
 ./_build/default/stage0/isara.exe --core stage0/example.sara   # 展開した Core を S式で表示
 ```
+
+## isara(対話環境)
+
+```bash
+./_build/default/stage0/isara.exe               # 対話環境に入る
+./_build/default/stage0/isara.exe -i file.sara  # 読み込んでから入る(main は走らせない)
+```
+
+入力は1行で、書いている間に、その下へ結果が変わっていく。パイプラインは段ごとに縦に流して、各段までの値を右に出す。
+
+```
+isara> <1, 2, 3> -> rev <> -> rev <>
+  <1, 2, 3>     = <1, 2, 3>
+    -> rev <>   = <3, 2, 1>
+    -> rev <>   = <1, 2, 3>
+```
+
+- `name := …;` や `rec …` は定義として読んで、Enter で足す。式は評価するだけ。
+- 途中の値は薄く、最後の値は太く、失敗は琥珀色で出る。
+- 0.5 秒で終わらない式は「時間がかかっています」で止める(`rec` が止まらないときのため)。
+- 端末でなければ(`echo '…' | isara`)、1行ずつ読んで、色なしで同じものを出す。
+- 終わりは Ctrl-D(空のとき)か `:q`。Ctrl-C は入力を消す。上下の矢印は履歴。
 
 Core を ISO C23 に変換するコンパイラは [`../sara2c`](../sara2c/README.md) にあります。
 

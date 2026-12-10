@@ -18,5 +18,5 @@
 
 (executable
  (name isara)
- (modules isara)
- (libraries sara_core))
+ (modules isara repl)
+ (libraries sara_core unix))
