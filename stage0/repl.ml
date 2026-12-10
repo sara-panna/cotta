@@ -130,7 +130,7 @@ let collapse (s : string) : string =
     s;
   Buffer.contents b
 
-(* 署名 `name : 型` の形か(名前のあとの最初の記号が : )。`(++) : …` や `(:)? : …` のような記号の名前も *)
+(* シグネチャ `name : 型` の形か(名前のあとの最初の記号が : )。`(++) : …` や `(:)? : …` のような記号の名前も *)
 let is_signature (src : string) : bool =
   let toks = Types.tokenize src in
   let n = Array.length toks in
@@ -312,7 +312,7 @@ let fn_infos (src : string) : (string * fn_info) list =
        | _ -> ())
     end
     else if tok k = ":" && k > 0 then begin
-      (* 署名: name : 型 ; 。:= がこの文にないときだけ *)
+      (* シグネチャ: name : 型 ; 。:= がこの文にないときだけ *)
       let e = ref k in
       while !e < nt && tok !e <> ";" do incr e done;
       let has_def = ref false in
@@ -418,7 +418,7 @@ let mk_row text out = { text; out; ghost = "" }
 let rows (s : session) (input : string) : row list =
   let sts = stages input in
   let infos = fn_infos s.defs in
-  (* 署名から決まる型(Types)。標準の署名と、いまの定義の署名を使う *)
+  (* シグネチャから決まる型(Types)。標準のシグネチャと、いまの定義のシグネチャを使う *)
   let tenv = Types.add_source (Lazy.force Types.std_env) s.defs in
   let statics = Array.of_list (Types.pipeline tenv sts) in
   let stop = ref false in
@@ -436,7 +436,7 @@ let rows (s : session) (input : string) : row list =
         | None, Some t -> ": " ^ t
         | None, None -> ""
       in
-      (* 署名がなければ、定義の頭の名前と、流れた値の型から作るヒントを使う *)
+      (* シグネチャがなければ、定義の頭の名前と、流れた値の型から作るヒントを使う *)
       let runtime_hint ~types =
         if st = "" then ""
         else fn_hint_with (if types then eval_ty else fun _ -> "") infos st ~flow_ty:(if types && i > 0 then !prev_ty else None)
@@ -462,7 +462,7 @@ let rows (s : session) (input : string) : row list =
           else match out with Value _ -> runtime_hint ~types:true | _ -> runtime_hint ~types:false
         in
         (match out with Value (_, ty) -> prev_ty := (if ty = "" then None else Some ty) | _ -> prev_ty := None);
-        (* 値の型は、署名から決まっていればそれ。なければ、流れた値の形 *)
+        (* 値の型は、シグネチャから決まっていればそれ。なければ、流れた値の形 *)
         let out =
           match out, static.Types.out_type with
           | Value (v, _), Some t when static.Types.closed -> Value (v, t)

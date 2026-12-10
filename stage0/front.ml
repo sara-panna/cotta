@@ -1,8 +1,8 @@
-(* PN stage0 の前半: PN の一部を読んで Core にする。型の検査は Types.check_source(署名を頼りにした検査)に任せる。
+(* PN stage0 の前半: PN の一部を読んで Core にする。型の検査は Types.check_source(シグネチャを頼りにした検査)に任せる。
 
    使える形:
      定義   [rec] 名前 引数... := 式 [and 名前 引数... := 式 ...] ;
-     署名   名前 : 型 ;            (中身は読み飛ばす)
+     シグネチャ   名前 : 型 ;            (中身は読み飛ばす)
      式     ->、穴 _、①〜⑳、( a | b )、<a, b>、(:)、(:)?、(条件)?、
             { Up(h | t) |-> 式 ; Down |-> 式 }、inU、inD、
             + - * / mod = < >、条件ガード { (条件)? -> 式 ; else -> 式 }、整数、文字列、(* コメント *) *)
@@ -133,7 +133,7 @@ type expr =
   | Pipe of expr * (expr * int) list (* 先頭, 段(式, 行) *)
   | Recv of string list * expr * int  (* (h | t) |-> 本体: 流れてきた値を名前に受ける(束縛)。パイプの段としてだけ書ける *)
   | Ctor of string option * string * int
-      (* 構成子。色.Red は Some 色(型を明示)、.Red は None(署名などの期待型で決める)。行 *)
+      (* 構成子。色.Red は Some 色(型を明示)、.Red は None(シグネチャなどの期待型で決める)。行 *)
   | Try of expr * int                (* ->? の段。成功側(Up)だけを進める。パイプの段としてだけ書ける *)
   | Branch of (string * int * branch_arm) list   (* 構成子の名前, 行, 枝。名前は lower で表を引く *)
   | Guard of (expr * expr * int) list * expr   (* (条件, 式, 行) の列と else *)
@@ -294,7 +294,7 @@ and atom_head st =
   | HOLE_AT i -> advance st; Dot (Hole, i)
   | NAME "_" -> advance st; Hole
   | SYM "." ->
-      (* .Red: 期待される型(署名の結果の型)で決める構成子 *)
+      (* .Red: 期待される型(シグネチャの結果の型)で決める構成子 *)
       advance st;
       (match peek st with
        | NAME c -> advance st; Ctor (None, c, l)
@@ -441,7 +441,7 @@ let program (toks : (token * int) array) : item list =
       let item =
         match peek st, peek2 st with
         | NAME n, SYM ":" ->
-            (* 署名は => で区切って、各部分が名前ひとつなら、その型として覚える(あとで型の検査に使う) *)
+            (* シグネチャは => で区切って、各部分が名前ひとつなら、その型として覚える(あとで型の検査に使う) *)
             advance st; advance st;
             let segs = ref [] and cur = ref [] in
             while peek st <> SYM ";" && peek st <> EOF do
@@ -516,12 +516,12 @@ let std_call name args = List.fold_left (fun f a -> App (f, a)) (Var ("std'" ^ n
 module Names = Set.Make (String)
 
 (* input: 穴が指す Core の名前。scope: 使える名前 *)
-(* 署名の結果の型(和の名前)。定義の「結果の位置」にある構成子は、この型の構成子とみなす。
+(* シグネチャの結果の型(和の名前)。定義の「結果の位置」にある構成子は、この型の構成子とみなす。
    結果の位置: 枝の本体、パイプの最後の段、ガードの本体と fallback。引数や組の中などは含めない *)
 let expected : string option ref = ref None
 let result_sums : (string * string) list ref = ref []
 
-(* 引数の型(署名の => の左)。引数の名前(Core の変数名)から和の名前。
+(* 引数の型(シグネチャの => の左)。引数の名前(Core の変数名)から和の名前。
    パイプの最初の段の分岐は、流れてくる値の型(flow)を、枝の名前を決める手がかりにする *)
 let arg_sums : (string * string list) list ref = ref []   (* 定義の名前 → 引数ごとの型(宣言した和だけ。他は "") *)
 let arg_types : (string * string) list ref = ref []        (* 変数名 → 和の名前 *)
@@ -537,8 +537,8 @@ let with_exp e f =
 (* 名前から構成子を決める。
    - 裸の名前(Red): 全体で 1 つだけなら、それ。複数の型にあるときは、エラー(黙って選ばない)
    - 型を明示(色.Red): その型の構成子
-   - 先頭ドット(.Red): 署名の結果の型で決める。結果の型が分からない場所では、エラー
-   署名の結果の型が分かっているとき、決まった構成子がその型でなければエラー *)
+   - 先頭ドット(.Red): シグネチャの結果の型で決める。結果の型が分からない場所では、エラー
+   シグネチャの結果の型が分かっているとき、決まった構成子がその型でなければエラー *)
 let ctor_for (q : string option option) n l : Prelude.ctor =
   let cs = Prelude.candidates n in
   let c : Prelude.ctor =
@@ -551,10 +551,10 @@ let ctor_for (q : string option option) n l : Prelude.ctor =
          | Some s, _ ->
              (match Prelude.ctor_in s n with
               | Some c -> c
-              | None -> error l (n ^ " は " ^ s ^ " の構成子ではありません(署名の結果の型は " ^ s ^ ")"))
+              | None -> error l (n ^ " は " ^ s ^ " の構成子ではありません(シグネチャの結果の型は " ^ s ^ ")"))
          | None, [ c ] when c.Prelude.cname <> n -> c
          | None, _ ->
-             error l (n ^ " は、位置から型が決まりません。署名の結果の型を書くか、"
+             error l (n ^ " は、位置から型が決まりません。シグネチャの結果の型を書くか、"
                       ^ "型を明示して 型." ^ n ^ " と書きます"))
     | Some (Some s) ->
         (match Prelude.ctor_in s n with
@@ -563,16 +563,16 @@ let ctor_for (q : string option option) n l : Prelude.ctor =
     | Some None ->
         (match !expected with
          | None ->
-             error l ("." ^ n ^ " は、期待される型が分からないので使えません。署名の結果の型を書くか、"
+             error l ("." ^ n ^ " は、期待される型が分からないので使えません。シグネチャの結果の型を書くか、"
                       ^ "型を明示して 型." ^ n ^ " と書きます")
          | Some s ->
              (match Prelude.ctor_in s n with
               | Some c -> c
-              | None -> error l (n ^ " は " ^ s ^ " の構成子ではありません(署名の結果の型は " ^ s ^ ")")))
+              | None -> error l (n ^ " は " ^ s ^ " の構成子ではありません(シグネチャの結果の型は " ^ s ^ ")")))
   in
   (match !expected with
    | Some s when c.csum <> s ->
-       error l (n ^ " は " ^ s ^ " の構成子ではありません(署名の結果の型は " ^ s ^ ")")
+       error l (n ^ " は " ^ s ^ " の構成子ではありません(シグネチャの結果の型は " ^ s ^ ")")
    | _ -> ());
   c
 
@@ -622,7 +622,7 @@ and lower_t scope input line = function
   | Pipe (head, stages) ->
       let exp = !expected in
       let n = List.length stages in
-      (* 最初の段に流れてくる値の型: 頭が引数(_ か引数の名前)で、その型が署名にあるとき *)
+      (* 最初の段に流れてくる値の型: 頭が引数(_ か引数の名前)で、その型がシグネチャにあるとき *)
       let head_type =
         match head with
         | Hole -> Option.bind input (fun x -> List.assoc_opt x !arg_types)
@@ -747,14 +747,14 @@ and stage scope x line = function
         | Some f, _ when not (List.mem f common) ->
             let n = (match cands with (n, _, _, _) :: _ -> n | [] -> "") in
             error line
-              (n ^ " などの枝は、流れてくる値の型 " ^ f ^ " の構成子ではありません(署名の引数の型は " ^ f ^ ")")
+              (n ^ " などの枝は、流れてくる値の型 " ^ f ^ " の構成子ではありません(シグネチャの引数の型は " ^ f ^ ")")
         | Some f, _ -> f
         | None, [ s ] -> s
         | None, ss ->
             let n = (match cands with (n, _, _, _) :: _ -> n | [] -> "") in
             error line
               (n ^ " などの枝が、複数の型(" ^ String.concat " / " ss ^ ")に当てはまります。"
-               ^ List.hd ss ^ "." ^ n ^ " のように型を明示するか、署名で引数の型を書きます")
+               ^ List.hd ss ^ "." ^ n ^ " のように型を明示するか、シグネチャで引数の型を書きます")
       in
       let resolved =
         List.map
@@ -796,7 +796,7 @@ let lambdas args body = List.fold_right (fun a b -> Lam (a, b)) args body
 
 let body_of scope d args input =
   let scope = List.fold_left (fun s a -> Names.add a s) scope args in
-  (* 署名の引数の型を、引数の名前に結びつける。引数は、(引数の名前 @ 流れてくる値)の順 *)
+  (* シグネチャの引数の型を、引数の名前に結びつける。引数は、(引数の名前 @ 流れてくる値)の順 *)
   let types =
     match List.assoc_opt d.dname !arg_sums with
     | Some ts ->
@@ -866,12 +866,12 @@ let lower_group scope (ds : definition list) : Core.def list =
        (fun i ((d, _) as m) -> { Core.name = d.dname; value = wrapper i m })
        members
 
-(* 項目の列を展開する。署名は、項目の列の中だけで効く *)
+(* 項目の列を展開する。シグネチャは、項目の列の中だけで効く *)
 let run_items ~is_std scope items =
   let signed =
     List.filter_map (function Signature (n, _) -> Some n | _ -> None) items
   in
-  (* 署名の結果の型が、宣言した和の名前なら、その定義の結果の位置の構成子はその型 *)
+  (* シグネチャの結果の型が、宣言した和の名前なら、その定義の結果の位置の構成子はその型 *)
   result_sums :=
     List.filter_map
       (function
@@ -916,7 +916,7 @@ let run_items ~is_std scope items =
                 List.iter
                   (fun d ->
                     if not (List.mem d.dname signed) then
-                      error d.line (d.dname ^ " に型の署名がありません"))
+                      error d.line (d.dname ^ " に型のシグネチャがありません"))
                   ds;
                 lower_group scope ds
           in
@@ -926,7 +926,7 @@ let run_items ~is_std scope items =
           (scope, acc @ out))
     (scope, []) items
 
-(* check: 署名を頼りに、定義の型を検査する(Types.check_source)。REPL で式を評価するときは false
+(* check: シグネチャを頼りに、定義の型を検査する(Types.check_source)。REPL で式を評価するときは false
    (REPL は値と型のヒントを並べて見せるので、型が合わなくても値を出す) *)
 let compile ?(check = true) (src : string) : Core.def list =
   (* 標準を先に読んで、構成子と定義を登録する。そのあとで利用者のソースを読む

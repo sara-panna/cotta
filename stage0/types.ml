@@ -1,19 +1,19 @@
 (* 型の解決。sara-lang の docs/types-and-stdlib.md と language-spec.md の型の言葉に従う。
 
    できること(第1段・第2段):
-   1. 型の言葉: 署名 `name : A* => A* => A*;` と `type` の宣言を読み、型変数を付け替えて単一化する。
-   2. パイプラインの各段の型: `x -> f a b -> g` で、f の署名に引数と流れる値を当てはめて、
+   1. 型の言葉: シグネチャ `name : A* => A* => A*;` と `type` の宣言を読み、型変数を付け替えて単一化する。
+   2. パイプラインの各段の型: `x -> f a b -> g` で、f のシグネチャに引数と流れる値を当てはめて、
       各段の関数の型と、出てくる値の型を決める。型が合わなければ、その段に出す。
 
    まだできないこと: 分岐・和・`?`・`.ident` の期待型による解決、`Down` の型を連ねる規則、
-   署名のない定義の推論、中置の演算子。そういう式は「わからない」(型変数)として通す。
-   つまり、ここで出す型エラーは、署名を頼りに言えるものだけ。 *)
+   シグネチャのない定義の推論、中置の演算子。そういう式は「わからない」(型変数)として通す。
+   つまり、ここで出す型エラーは、シグネチャを頼りに言えるものだけ。 *)
 
 (* ---- 型 ---- *)
 
 type ty =
   | TVar of tv ref
-  | TGen of string                       (* 署名の中の型変数(A, B, …)。使うたびに付け替える *)
+  | TGen of string                       (* シグネチャの中の型変数(A, B, …)。使うたびに付け替える *)
   | TCon of string * ty list             (* Int, Str, Range Int, Opt A *)
   | TList of ty                          (* A* *)
   | TFun of ty * ty                      (* A => B *)
@@ -62,7 +62,7 @@ let rec unify a b =
     | TTup xs, TTup ys when List.length xs = List.length ys -> List.iter2 (fun (_, x) (_, y) -> unify x y) xs ys
     | _ -> raise (Mismatch (a, b))
 
-(* 署名の型変数を、新しい型変数に付け替える *)
+(* シグネチャの型変数を、新しい型変数に付け替える *)
 let instantiate (t : ty) : ty =
   let tbl = Hashtbl.create 8 in
   let rec go t =
@@ -232,7 +232,7 @@ let peek st = if st.pos < Array.length st.toks then Some st.toks.(st.pos) else N
 let advance st = st.pos <- st.pos + 1
 let is_p st s = match peek st with Some { k = Punct; s = x; _ } -> x = s | _ -> false
 
-(* 型変数: 署名では、大文字1字(と数字)。type の宣言では、宣言の引数 *)
+(* 型変数: シグネチャでは、大文字1字(と数字)。type の宣言では、宣言の引数 *)
 let sig_var w =
   let n = String.length w in
   n >= 1 && n <= 2 && w.[0] >= 'A' && w.[0] <= 'Z' && (n = 1 || (w.[1] >= '0' && w.[1] <= '9'))
@@ -332,7 +332,7 @@ and ty_atom st =
     end
   | _ -> raise (Parse "型が読めません")
 
-(* ---- 環境: 署名と構成子 ---- *)
+(* ---- 環境: シグネチャと構成子 ---- *)
 
 type env = {
   sigs : (string * ty) list;
@@ -461,7 +461,7 @@ let read_sig env (toks : tok array) : env =
        { env with sigs = (n, t) :: List.remove_assoc n env.sigs })
   | _ -> env
 
-(* 署名の文が読めるか。読めなければ理由を返す(REPL で、入れたときに見せる) *)
+(* シグネチャの文が読めるか。読めなければ理由を返す(REPL で、入れたときに見せる) *)
 let sig_error (src : string) : string option =
   let toks = tokenize src in
   List.find_map
@@ -471,7 +471,7 @@ let sig_error (src : string) : string option =
       else try ignore (read_sig empty st); None with Parse m -> Some m)
     (statements toks)
 
-(* ソースの文字列から、署名と type の宣言を読み足す。読めない文は飛ばす *)
+(* ソースの文字列から、シグネチャと type の宣言を読み足す。読めない文は飛ばす *)
 let add_source (env : env) (src : string) : env =
   let toks = tokenize src in
   List.fold_left
@@ -486,7 +486,7 @@ let add_source (env : env) (src : string) : env =
         with Parse _ -> env)
     env (statements toks)
 
-(* 標準の署名。types-and-stdlib.md の表から写したもの。実装はまだ stage0 にないものもある *)
+(* 標準のシグネチャ。types-and-stdlib.md の表から写したもの。実装はまだ stage0 にないものもある *)
 let std_source =
   {|
 type 二択 A B := Up A +| Down B;
@@ -925,7 +925,7 @@ and expr env (text : string) : ty =
 (* ---- 外から使う ---- *)
 
 type stage_info = {
-  fn_type : string option;   (* この段の関数の型(署名から) *)
+  fn_type : string option;   (* この段の関数の型(シグネチャから) *)
   out_type : string option;  (* 段が出す値の型 *)
   closed : bool;             (* out_type に型変数が残っていない *)
   error : string option;     (* 型が合わないとき、その理由 *)
@@ -952,12 +952,12 @@ let pipeline (env : env) (stages : string list) : stage_info list =
 
 (* ---- ファイルの定義を検査する ----
    REPL が段ごとに出す型のヒントと、同じ検査器を使う。だから「REPL で ! が出るものは、ファイルではコンパイルエラー」。
-   署名を頼りに言えることだけを言う。わからないところは型変数(わからない)として通す。
+   シグネチャを頼りに言えることだけを言う。わからないところは型変数(わからない)として通す。
 
-   - 定義の引数は、署名があればその型、なければ型変数に結ぶ。_ は、署名の次の引数の型(流れてくる値)
+   - 定義の引数は、シグネチャがあればその型、なければ型変数に結ぶ。_ は、シグネチャの次の引数の型(流れてくる値)
    - 段を上から順に当てはめ、型が合わない段があればエラー
-   - 署名があれば、最後の段の型を、署名の結果の型と合わせる
-   - 署名のない利用者の定義は、標準の署名(まだ実装のないものも含む)を隠す *)
+   - シグネチャがあれば、最後の段の型を、シグネチャの結果の型と合わせる
+   - シグネチャのない利用者の定義は、標準のシグネチャ(まだ実装のないものも含む)を隠す *)
 
 let line_of (src : string) (off : int) : int =
   let c = ref 1 in
@@ -1092,7 +1092,7 @@ let check_source (src : string) : (int * string) option =
                let ctx = new_names () in
                let sw = show ctx want and sg = show ctx got in
                Some (line_of src (snd (List.hd (List.rev stages))),
-                     Printf.sprintf "%s の結果の型が署名と合いません: 署名は %s、式は %s" name sw sg))
+                     Printf.sprintf "%s の結果の型がシグネチャと合いません: シグネチャは %s、式は %s" name sw sg))
           | None, _, _ -> None
         end)
       defs

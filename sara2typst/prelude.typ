@@ -71,7 +71,7 @@
   }
 })
 
-// 型の署名と型の宣言は、本文より控えめに出す
+// 型のシグネチャと型の宣言は、本文より控えめに出す
 #let sara-sig(eq) = block(above: 1em, below: 0.3em, text(fill: luma(90), size: 0.9em, eq))
 
 // コメント
