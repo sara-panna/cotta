@@ -1,0 +1,5 @@
+(* 期待: コンパイルエラー: 5行目: 型が合いません: Int と Str *)
+(* 署名のある関数に、違う型の値を流す *)
+rec double : Int => Int;
+double := _ * 2;
+main := "a" -> double;

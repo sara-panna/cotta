@@ -1,0 +1,6 @@
+(* 期待: コンパイルエラー: 5行目: VInt の枝: 型が合いません: Str と Int *)
+(* 枝の中の型エラー。枝が受け取る中身の型(Int)と、構成子が受け取る型(Str)が合わない *)
+type Value := VInt Int +| VStr Str;
+rec bump : Value => Value;
+bump := _ -> { VInt(n) |-> n -> Value.VStr ; VStr(s) |-> s -> Value.VStr };
+main := 1 -> Value.VInt -> bump;

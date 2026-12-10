@@ -1,4 +1,4 @@
-(* PN stage0 の前半: PN の一部を読んで Core にする。型検査はしない。
+(* PN stage0 の前半: PN の一部を読んで Core にする。型の検査は Types.check_source(署名を頼りにした検査)に任せる。
 
    使える形:
      定義   [rec] 名前 引数... := 式 [and 名前 引数... := 式 ...] ;
@@ -926,7 +926,9 @@ let run_items ~is_std scope items =
           (scope, acc @ out))
     (scope, []) items
 
-let compile (src : string) : Core.def list =
+(* check: 署名を頼りに、定義の型を検査する(Types.check_source)。REPL で式を評価するときは false
+   (REPL は値と型のヒントを並べて見せるので、型が合わなくても値を出す) *)
+let compile ?(check = true) (src : string) : Core.def list =
   (* 標準を先に読んで、構成子と定義を登録する。そのあとで利用者のソースを読む
      (標準の中の Up / Down は、利用者の type より先に決まる) *)
   Prelude.reset ();
@@ -939,6 +941,10 @@ let compile (src : string) : Core.def list =
   let items = program (lex src) in
   let _, defs = run_items ~is_std:false std_scope items in
   Prelude.limit := max_int;
+  (if check then
+     match Types.check_source src with
+     | Some (l, m) -> error l m
+     | None -> ());
   (* 糖衣は標準の定義の呼び出しになっているので、展開して片付ける。標準の定義そのものは出力しない *)
   List.map
     (fun (d : Core.def) ->
