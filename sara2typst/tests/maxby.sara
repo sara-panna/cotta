@@ -1,0 +1,5 @@
+maxBy (k : A => Int) : (A | A) => A;
+maxBy k := _ -> ( (① -> k) < (② -> k) )? -> { Up |-> ② ; Down |-> ① };
+
+maximumBy? (k : A => Int) : A* => A +| ();
+maximumBy? k := _ -> (:)? -> { Up |-> _ -> /[ maxBy k ] -> inU ; Down |-> _ -> inD };

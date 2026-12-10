@@ -1,0 +1,11 @@
+solve : (a: Float | b: Float | c: Float) => Float*;
+solve := _ ->
+  { (D <. 0.0)? -> <> ;
+    (D =. 0.0)? -> <negB /. twoA> ;
+    else ->
+      D -> sqrt
+      -> <(negB -. _), (negB +. _)>
+      -> *[ _ /. twoA ] }
+  where ( D    := (_.b *. _.b) -. (4.0 *. _.a *. _.c)
+        | negB := 0.0 -. _.b
+        | twoA := 2.0 *. _.a );

@@ -1,11 +1,11 @@
 #!/bin/sh
 # sara2c の差分テスト。リポジトリのルートで: dune build && sh sara2c/tests/run.sh
 #   使うコンパイラは CCS で変えられる(既定は gcc clang)。例: CCS="gcc-14 clang-19 clang-20" sh sara2c/tests/run.sh
-#   - 各 tests/*.pn を stage0 のインタプリタで実行した結果と、
+#   - 各 tests/*.sara を stage0 のインタプリタで実行した結果と、
 #     sara2c で C23 に変換して gcc / clang でビルドした結果を比べる(標準出力・エラー出力・終了コード)。
 #   - 正常終了するものは PN_STATS=1 で live=0(メモリを残さない)も確かめる。
-#   - errors/*.pn はコンパイルエラーのテスト(下を参照)。コンパイラに依らないので 1 回だけ実行する。
-#   - err_stack.pn だけは、インタプリタ側が OCaml のスタックあふれでセグフォルトするので、
+#   - errors/*.sara はコンパイルエラーのテスト(下を参照)。コンパイラに依らないので 1 回だけ実行する。
+#   - err_stack.sara だけは、インタプリタ側が OCaml のスタックあふれでセグフォルトするので、
 #     期待する出力を直接書いてある。
 cd "$(dirname "$0")/../.." || exit 2
 PN=_build/default/stage0/pn.exe
@@ -15,8 +15,8 @@ trap 'rm -rf "$TMP"' EXIT
 ok=0; bad=0
 for cc in ${CCS:-gcc clang}; do
   command -v "$cc" >/dev/null 2>&1 || { echo "skip: $cc がありません"; continue; }
-  for f in sara2c/tests/*.pn; do
-    name=$(basename "$f" .pn)
+  for f in sara2c/tests/*.sara; do
+    name=$(basename "$f" .sara)
     if [ "$name" = err_stack ]; then
       want_out=""; want_err="実行時エラー: スタックがあふれました"; want_code=1
     else
@@ -46,11 +46,11 @@ for cc in ${CCS:-gcc clang}; do
     fi
   done
 done
-# コンパイルエラーのテスト。errors/*.pn の 1 行目の (* 期待: メッセージ *) が、
+# コンパイルエラーのテスト。errors/*.sara の 1 行目の (* 期待: メッセージ *) が、
 # インタプリタ(pn)と変換器(sara2c)のどちらの標準エラー出力とも一致して、終了コードが 1 であること。
 # メッセージはそのまま仕様の一部なので、行番号と文面まで一致を見る。
-for f in sara2c/tests/errors/*.pn; do
-  name=errors/$(basename "$f" .pn)
+for f in sara2c/tests/errors/*.sara; do
+  name=errors/$(basename "$f" .sara)
   want=$(head -1 "$f" | sed -n 's/^(\* 期待: \(.*\) \*)$/\1/p')
   if [ -z "$want" ]; then echo "FAIL $name: 1 行目に (* 期待: … *) がありません"; bad=$((bad+1)); continue; fi
   good=1

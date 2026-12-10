@@ -1,0 +1,15 @@
+; sara2typst: さらさら記法 → Typst(紙面記法の清書)。プレリュード prelude.typ は実行ファイルに埋め込む。
+(rule
+ (targets prelude.ml)
+ (deps prelude.typ)
+ (action
+  (with-stdout-to
+   prelude.ml
+   (progn
+    (echo "let source = {pnprelude|")
+    (cat prelude.typ)
+    (echo "|pnprelude}\n")))))
+
+(executable
+ (name sara2typst)
+ (modules sara2typst syntax render prelude))
