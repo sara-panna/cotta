@@ -898,10 +898,11 @@ and branch_switch scope x line (arms : (bpat * expr) list) (els : core option) ~
               error line (m.cname ^ " の枝がありません"))
           (Prelude.members sm))
       (List.sort_uniq compare (List.map (fun ((c : Prelude.ctor), _, _) -> c.csum) resolved));
-  (* 和が 1 つで、その構成子が全部そろっていれば、else に来るものはない(下の段で余ったものは、下の段の else が受ける) *)
+  (* パイプの段に書いた分岐で、和が 1 つで、その構成子が全部そろっていれば、else に来るものはない。
+     入れ子の内側(下のレーンの中身)は、ほかの型の値も来うるので、else を残す *)
   let complete =
     match sums_here with
-    | [ _ ] ->
+    | [ _ ] when top ->
         let sm = (match resolved with ((c : Prelude.ctor), _, _) :: _ -> c.csum | [] -> "") in
         List.for_all
           (fun (m : Prelude.ctor) -> List.exists (fun (a : arm) -> a.sum = m.csumid && a.tag = m.ctag) core_arms)

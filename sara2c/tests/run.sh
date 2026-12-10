@@ -16,6 +16,14 @@ for cc in ${CCS:-gcc clang}; do
   for f in sara2c/tests/*.sara; do
     name=$(basename "$f" .sara)
     want_out=$("$ISARA" "$f" 2>"$TMP/ie"); want_code=$?; want_err=$(cat "$TMP/ie")
+    # 1 行目に (* 出力: … *) があれば、stage0 の出力そのものも確かめる(stage0 と C が同じようにまちがえるのを見逃さない)
+    pinned=$(head -1 "$f" | sed -n 's/^(\* 出力: \(.*\) \*)$/\1/p')
+    if [ -n "$pinned" ] && [ "$pinned" != "$want_out" ]; then
+      echo "FAIL [$cc] $name: stage0 の出力が 1 行目の (* 出力: … *) と違います"
+      echo "   期待: $pinned"
+      echo "   実際: $want_out"
+      bad=$((bad+1)); continue
+    fi
     if ! "$S2C" "$f" -o "$TMP/$name.c" 2>"$TMP/ce"; then
       echo "FAIL [$cc] $name: sara2c が失敗: $(cat "$TMP/ce")"; bad=$((bad+1)); continue
     fi
