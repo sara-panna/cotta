@@ -77,7 +77,7 @@ let rec to_sexp = function
   | Let (x, v, k) -> node "let" [ Atom x; to_sexp v; to_sexp k ]
   | App (f, a) -> node "app" [ to_sexp f; to_sexp a ]
   | Tuple xs -> node "tuple" (List.map to_sexp xs)
-  | Inject (_, t, p) -> node "inject" [ num t; to_sexp p ]
+  | Inject (s, t, p) -> node "inject" [ num s; num t; Atom (Prelude.name_of s t); to_sexp p ]   (* 枝と同じく 和 タグ 名前 *)
   | Switch (s, arms) -> node "switch" (to_sexp s :: List.map arm_to_sexp arms)
   | Proj (i, t) -> node "proj" [ num i; to_sexp t ]
   | Lam (x, b) -> node "lam" [ Atom x; to_sexp b ]

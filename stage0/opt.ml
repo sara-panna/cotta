@@ -4,7 +4,9 @@
    コンパイラはそれらを「標準の定義の呼び出し」に展開して、ここでインライン展開する。
    遅延したい枝は、() を受ける関数(Lam)に包んで渡して、展開したあとの β 簡約で元の枝に戻る。
 
-   片付けるのは、展開で作った束縛(名前が %o で始まるもの)だけ。利用者が書いたコードは変えない。
+   片付けるのは、コンパイラが作った束縛(名前が % で始まるもの)だけ。利用者が付けた名前の束縛は変えない。
+   % の名前は、標準の展開で作ったもの(%o)のほか、段のつなぎ(%x)、引数(%in)、枝の中身(%b)など。
+   段のつなぎの Let や、構成子を関数にした (lam x (inject … x)) も片付くので、Core が元の sara と見比べられる形になる。
    - App (Lam (x, b), a)  →  Let (x, a, b)
    - Let (x, v, b)  で、x が 0 回: 捨てる(v が副作用なしのとき)
    - Let (x, v, b)  で、v が Var か () (0 個の組): 使う場所へ入れる
@@ -17,7 +19,7 @@ module S = Set.Make (String)
 
 let counter = ref 0
 let fresh base = incr counter; Printf.sprintf "%%o%d%s" !counter base
-let is_o x = String.length x >= 2 && x.[0] = '%' && x.[1] = 'o'
+let is_made x = String.length x >= 2 && x.[0] = '%'
 
 (* 標準の定義(名前 → 値)。展開の対象 *)
 let std_defs : (string * core) list ref = ref []
@@ -152,9 +154,9 @@ let std_value g = List.assoc_opt g !std_defs
 let step e =
   match e with
   | Var g -> (match std_value g with Some v -> rename [] v | None -> e)
-  | App (Lam (x, b), a) when is_o x -> Let (x, a, b)
-  | App (Let (x, v, f), a) when is_o x && not (S.mem x (fv a)) -> Let (x, v, App (f, a))
-  | Let (x, v, b) when is_o x ->
+  | App (Lam (x, b), a) when is_made x -> Let (x, a, b)
+  | App (Let (x, v, f), a) when is_made x && not (S.mem x (fv a)) -> Let (x, v, App (f, a))
+  | Let (x, v, b) when is_made x ->
       let n, under = occ x b in
       let safe = S.is_empty (S.inter (fv v) (bound b)) && not (S.mem x (bound b)) in
       let atom = (match v with Var _ | Tuple [] -> true | _ -> false) in
