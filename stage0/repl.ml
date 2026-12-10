@@ -387,7 +387,16 @@ let eval (s : session) (expr : string) : outcome =
       let defs = Front.compile ~check:false (s.defs ^ "\nit := " ^ expr ^ " ;\n") in
       (* 読み込んだファイルの main は走らせない(式が main を使うときだけ走る) *)
       let uses_main = List.mem "main" (words expr) in
-      let defs = if uses_main then defs else List.filter (fun (d : Core.def) -> d.name <> "main") defs in
+      let defs =
+        if uses_main then defs
+        else
+          List.filter_map
+            (fun (g : Core.group) ->
+              match List.filter (fun (d : Core.def) -> d.name <> "main") g.defs with
+              | [] -> None
+              | ds -> Some { g with defs = ds })
+            defs
+      in
       match Core.Env.find_opt "it" (Core.run defs) with
       | Some v -> Value (Core.show v, type_of v)
       | None -> Err "値がありません")

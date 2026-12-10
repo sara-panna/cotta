@@ -11,7 +11,7 @@
      構成子の正体は(和の番号, タグ)の組。枝も和の番号を持ち、両方が合う枝を選ぶ
      (色.Red と 形.Circle はどちらもタグ 1 だが、取り違えない)。
      左上を原点にして、右へ、下へ増える。0 はどのタグでもない。
-     rec の組(相互再帰)の「どの仲間か」も、仲間の和に対する Switch で選ぶ *)
+   - 再帰は式の中に置かない。プログラム(定義の組の列)の性質で、定義どうしが名前で呼び合う(下の group) *)
 
 type const =
   | Int of int64
@@ -30,15 +30,18 @@ type core =
   | Switch of core * arm list
   | Proj of int * core
   | Lam of string * core                   (* 引数, 本体 *)
-  | Rec of string * string * core          (* 自分の名前, 引数, 本体 *)
   | Const of const
   | Prim of prim * core list
 
-(* name は構成子の名前(Up、Down、組の仲間の名前など)。読み手向けの札で、評価には使わない *)
+(* name は構成子の名前(Up、Down、Red など)。読み手向けの札で、評価には使わない *)
 and arm = { sum : int; tag : int; name : string; bind : string; body : core }
-(* sum: 和の番号(Inject と同じ)。rec の組の仲間の和は 0 *)
+(* sum: 和の番号(Inject と同じ) *)
 
+(* プログラムは、定義の組の列。再帰は式の中には置かず、定義どうしが名前で呼び合うことで表す(連立方程式)。
+   recursive の組の定義は、たがいに(自分も)名前で呼べる。その値は関数(Lam)。
+   recursive でない組は定義 1 つで、それより上の組だけを見る *)
 type def = { name : string; value : core }
+type group = { recursive : bool; defs : def list }
 
 (* 和の構成子のタグは、構成子の位置(1 始まり)。コンパイラが自分で作る2択(比較、条件、->? など)は、
    1 番目(成り立つ。Up)と 2 番目(成り立たない。Down)を使う。名前ではなく位置の約束 *)
@@ -81,7 +84,6 @@ let rec to_sexp = function
   | Switch (s, arms) -> node "switch" (to_sexp s :: List.map arm_to_sexp arms)
   | Proj (i, t) -> node "proj" [ num i; to_sexp t ]
   | Lam (x, b) -> node "lam" [ Atom x; to_sexp b ]
-  | Rec (self, x, b) -> node "rec" [ Atom self; Atom x; to_sexp b ]
   | Const (Int n) -> node "const" [ Atom (Int64.to_string n) ]
   | Const (Str s) -> node "const" [ Atom (quote s) ]
   | Prim (p, args) ->
@@ -111,8 +113,12 @@ let rec pretty indent s =
       ^ ")"
   | _ -> line
 
-let def_to_string { name; value } =
-  pretty 0 (node "def" [ Atom name; to_sexp value ])
+let def_sexp { name; value } = node "def" [ Atom name; to_sexp value ]
+
+(* rec の組は (rec (def …) (def …))、そうでなければ (def …) *)
+let group_to_string { recursive; defs } =
+  if recursive then pretty 0 (node "rec" (List.map def_sexp defs))
+  else String.concat "\n" (List.map (fun d -> pretty 0 (def_sexp d)) defs)
 
 (* ---- インタプリタ ----
    末尾の位置(Let の続き、Switch の枝、App の本体)では eval を
@@ -125,10 +131,13 @@ type value =
   | VStr of string
   | VTuple of value array                  (* () は 0 個の組 *)
   | VInject of int * int * value           (* 和の番号, タグ, 中身 *)
-  | VFun of string option * string * core * value Env.t
-      (* 自分の名前(rec のとき), 引数, 本体, 定義時の環境 *)
+  | VFun of string * core * value Env.t
+      (* 引数, 本体, 定義時の環境。定義(大域の名前)は環境に入れず、globals で引く *)
 
 exception Runtime_error of string
+
+(* 定義(大域の名前)の表。run が作る。関数の本体の中の名前は、局所の環境になければここで引く *)
+let globals : (string, value) Hashtbl.t = Hashtbl.create 64
 
 let fail msg = raise (Runtime_error msg)
 
@@ -224,7 +233,10 @@ let exec (start : start) : value =
     | Var x ->
         (match Env.find_opt x env with
          | Some v -> ret v
-         | None -> fail ("未定義の名前: " ^ x))
+         | None ->
+             match Hashtbl.find_opt globals x with
+             | Some v -> ret v
+             | None -> fail ("未定義の名前: " ^ x))
     | Let (x, v, k) -> push (KLet (x, k, env)); go env v
     | App (f, a) -> push (KArg (a, env)); go env f
     | Tuple [] -> ret (VTuple [||])
@@ -232,8 +244,7 @@ let exec (start : start) : value =
     | Inject (s, t, p) -> push (KInject (s, t)); go env p
     | Switch (s, arms) -> push (KSwitch (arms, env)); go env s
     | Proj (i, t) -> push (KProj i); go env t
-    | Lam (x, b) -> ret (VFun (None, x, b, env))
-    | Rec (self, x, b) -> ret (VFun (Some self, x, b, env))
+    | Lam (x, b) -> ret (VFun (x, b, env))
     | Const (Int n) -> ret (VInt n)
     | Const (Str s) -> ret (VStr s)
     | Prim (p, []) -> ret (prim p [])
@@ -266,9 +277,7 @@ let exec (start : start) : value =
          | KPrim (p, done_, x :: xs, env) -> push (KPrim (p, v :: done_, xs, env)); go env x)
   and call f a =
     match f with
-    | VFun (self, x, body, env) ->
-        let env = match self with Some n -> Env.add n f env | None -> env in
-        go (Env.add x a env) body
+    | VFun (x, body, env) -> go (Env.add x a env) body
     | _ -> fail "関数でない値を呼びました"
   in
   match start with
@@ -278,11 +287,26 @@ let exec (start : start) : value =
 let eval env e = exec (Eval (env, e))
 let apply f a = exec (Call (f, a))
 
-(* 定義を上から順に評価して、名前の表を作る *)
-let run (defs : def list) =
-  List.fold_left
-    (fun env d -> Env.add d.name (eval env d.value) env)
-    Env.empty defs
+(* 定義の組を上から順に評価して、名前の表を作る。
+   rec の組は、値(関数)を先に全部作ってから表に入れる。関数の中の名前は呼ばれたときに引くので、たがいに呼べる *)
+let run (groups : group list) =
+  Hashtbl.reset globals;
+  List.iter
+    (fun { recursive; defs } ->
+      if recursive then begin
+        let vs =
+          List.map
+            (fun d ->
+              match d.value with
+              | Lam (x, b) -> (d.name, VFun (x, b, Env.empty))
+              | _ -> fail (d.name ^ " は rec の組の定義なのに、関数ではありません"))
+            defs
+        in
+        List.iter (fun (n, v) -> Hashtbl.replace globals n v) vs
+      end
+      else List.iter (fun d -> Hashtbl.replace globals d.name (eval Env.empty d.value)) defs)
+    groups;
+  Hashtbl.fold Env.add globals Env.empty
 
 (* Up (先頭, 残り) が Down () まで続くものは <...> と表示する *)
 let rec show v =

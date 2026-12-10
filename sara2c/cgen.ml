@@ -29,7 +29,6 @@ let rec fv = function
         (fun acc a -> S.union acc (S.remove a.bind (fv a.body)))
         (fv s) arms
   | Lam (x, b) -> S.remove x (fv b)
-  | Rec (self, x, b) -> S.remove self (S.remove x (fv b))
 
 (* ---- 生成の状態 ---- *)
 
@@ -39,7 +38,7 @@ type g = {
   const_decls : Buffer.t;
   const_inits : Buffer.t;
   protos : Buffer.t;
-  members : Buffer.t; (* rec の組の仲間の番号の名前 *)
+  members : Buffer.t; (* 宣言した和の構成子の番号の名前(enum) *)
   fns : Buffer.t;
   mutable globals : (string * string) list; (* 定義の名前 → C の名前 *)
 }
@@ -218,8 +217,7 @@ let rec expr g fc env (e : core) : string =
       emit fc "pn_val %s = %s(%s, %s);" t (prim_fn p) ta tb;
       t
   | Prim (p, _) -> error ("演算の引数の数が合いません: " ^ prim_name p)
-  | Lam (x, b) -> closure g fc env ~self:None ~param:x ~body:b
-  | Rec (self, x, b) -> closure g fc env ~self:(Some self) ~param:x ~body:b
+  | Lam (x, b) -> closure g fc env ~param:x ~body:b
   | Switch (s, arms) -> switch g fc env ~tail:false s arms
 
 (* 関数の末尾の位置。どの道も return で終わる *)
@@ -286,7 +284,7 @@ and member_labels g (arms : arm list) : arm -> string =
 (* 和を受けて、構成子ごとに枝を分ける。
    Up と Down の2枝なら if / else、それ以外は switch。
    Up / Down の枝は、C では 上 / 下 と書く(生成するコードの先頭で PN_UP / PN_DOWN の別名にする)。
-   組の仲間などの枝は、名前から作った enum(PN_EVEN など)で書く。
+   宣言した和の枝は、名前から作った enum(PN_色_RED など)で書く。
    eq / lt を直接分岐するときは、Up () / Down () を作らずに C の比較で分ける。
    定数を左に置く(どの行も聞いているのは tag だから、上か下かを目で拾いやすい) *)
 and switch g fc env ~tail s arms : string =
@@ -357,10 +355,10 @@ and switch g fc env ~tail s arms : string =
   end
   else r
 
-(* lam / rec を C の関数に切り出して、使う名前を捕まえたクロージャを作る *)
-and closure g fc env ~self ~param ~body : string =
+(* lam を C の関数に切り出して、使う名前を捕まえたクロージャを作る。
+   定義(大域の名前)は捕まえず、呼ばれたときに C の大域変数から読む。rec の組の仲間も、そうしてたがいに呼べる *)
+and closure g fc env ~param ~body : string =
   let free = S.remove param (fv body) in
-  let free = match self with Some s -> S.remove s free | None -> free in
   S.iter
     (fun x ->
       if not (M.mem x env.vars) && not (List.mem_assoc x g.globals) then
@@ -369,14 +367,13 @@ and closure g fc env ~self ~param ~body : string =
   let caps = List.filter (fun x -> M.mem x env.vars) (S.elements free) in
   let fname = fresh g "fn" in
   let a = fresh g "a" in
-  (* 捕まえた名前は clo->f[i]、rec の自分自身は clo。引数が最後に勝つ *)
+  (* 捕まえた名前は clo->f[i]。引数が最後に勝つ *)
   let vars =
     List.fold_left
       (fun (i, m) x -> (i + 1, M.add x (Printf.sprintf "clo->f[%d]" i) m))
       (0, M.empty) caps
     |> snd
   in
-  let vars = match self with Some s -> M.add s "clo" vars | None -> vars in
   let vars = M.add param a vars in
   let fc2 = { buf = Buffer.create 256; ind = 1 } in
   tail_expr g fc2 { vars; owned = [ a ] } body;
@@ -399,7 +396,7 @@ and closure g fc env ~self ~param ~body : string =
 
 (* ---- プログラム全体 ---- *)
 
-let generate ~(source : string) (defs : def list) : string =
+let generate ~(source : string) (groups : group list) : string =
   Hashtbl.reset seen_enums;
   let g =
     {
@@ -416,16 +413,34 @@ let generate ~(source : string) (defs : def list) : string =
   let init = { buf = Buffer.create 1024; ind = 1 } in
   let global_decls = Buffer.create 256 in
   let empty = { vars = M.empty; owned = [] } in
-  List.iteri
-    (fun i d ->
-      let tv = expr g init empty d.value in
-      let gname = Printf.sprintf "g%d" i in
-      (* コメントの中なので、名前はそのまま書ける(UTF-8 も)。コメントを閉じる字だけ避ける *)
-      let label = String.map (function '*' | '/' -> '_' | c -> c) d.name in
-      Buffer.add_string global_decls (Printf.sprintf "static pn_val %s; /* %s */\n" gname label);
-      emit init "%s = %s;" gname tv;
-      g.globals <- (d.name, gname) :: g.globals)
-    defs;
+  let count = ref 0 in
+  List.iter
+    (fun { recursive; defs } ->
+      let named =
+        List.map
+          (fun d ->
+            let gname = Printf.sprintf "g%d" !count in
+            incr count;
+            (* コメントの中なので、名前はそのまま書ける(UTF-8 も)。コメントを閉じる字だけ避ける *)
+            let label = String.map (function '*' | '/' -> '_' | c -> c) d.name in
+            Buffer.add_string global_decls (Printf.sprintf "static pn_val %s; /* %s */\n" gname label);
+            (d, gname))
+          defs
+      in
+      (* rec の組は、値を作る前に仲間の名前を全部見えるようにする(値は関数なので、作るときには読まない) *)
+      if recursive then begin
+        List.iter
+          (fun (d, _) -> match d.value with Lam _ -> () | _ -> error (d.name ^ " は rec の組の定義なのに、関数ではありません"))
+          named;
+        List.iter (fun (d, gname) -> g.globals <- (d.name, gname) :: g.globals) named
+      end;
+      List.iter
+        (fun (d, gname) ->
+          let tv = expr g init empty d.value in
+          emit init "%s = %s;" gname tv;
+          if not recursive then g.globals <- (d.name, gname) :: g.globals)
+        named)
+    groups;
   let main_global =
     match List.assoc_opt "main" g.globals with
     | Some c -> c
@@ -450,7 +465,7 @@ let generate ~(source : string) (defs : def list) : string =
   add "\n/* ---- 定数と大域変数 ---- */\n";
   Buffer.add_buffer b g.const_decls;
   Buffer.add_buffer b global_decls;
-  add "\n/* ---- rec の組の仲間の番号 ---- */\n";
+  add "\n/* ---- 宣言した和の構成子の番号 ---- */\n";
   Buffer.add_buffer b g.members;
   add "\n/* ---- 関数 ---- */\n";
   Buffer.add_buffer b g.protos;
@@ -463,7 +478,7 @@ let generate ~(source : string) (defs : def list) : string =
   Buffer.add_buffer b init.buf;
   add "}\n\n";
   add "static void sara_cleanup(void) {\n";
-  List.iteri (fun i _ -> add (Printf.sprintf "  pn_drop(g%d);\n" i)) defs;
+  for i = 0 to !count - 1 do add (Printf.sprintf "  pn_drop(g%d);\n" i) done;
   add "}\n\n";
   add "/* ---- 構成子の名前の表(和ごと。0 番目は使わない) ---- */\n";
   List.iteri

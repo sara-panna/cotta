@@ -35,7 +35,6 @@ let rec fv = function
   | Switch (s, arms) ->
       List.fold_left (fun acc (a : arm) -> S.union acc (S.remove a.bind (fv a.body))) (fv s) arms
   | Lam (x, b) -> S.remove x (fv b)
-  | Rec (f, x, b) -> S.remove f (S.remove x (fv b))
 
 let rec bound = function
   | Var _ | Const _ -> S.empty
@@ -47,7 +46,6 @@ let rec bound = function
   | Switch (s, arms) ->
       List.fold_left (fun acc (a : arm) -> S.add a.bind (S.union acc (bound a.body))) (bound s) arms
   | Lam (x, b) -> S.add x (bound b)
-  | Rec (f, x, b) -> S.add f (S.add x (bound b))
 
 (* 束縛を全部新しい名前にして写す(展開のたびに) *)
 let rec rename env e =
@@ -74,11 +72,8 @@ let rec rename env e =
   | Lam (x, b) ->
       let y = fresh x in
       Lam (y, rename ((x, y) :: env) b)
-  | Rec (f, x, b) ->
-      let f' = fresh f and x' = fresh x in
-      Rec (f', x', rename ((x, x') :: (f, f') :: env) b)
 
-(* x の出現の数と、Lam / Rec の中にあるものがあるか *)
+(* x の出現の数と、Lam の中にあるものがあるか *)
 let occ x e =
   let n = ref 0 and under = ref false in
   let rec go inside = function
@@ -90,7 +85,7 @@ let occ x e =
     | Inject (_, _, p) -> go inside p
     | Proj (_, t) -> go inside t
     | Switch (s, arms) -> go inside s; List.iter (fun (a : arm) -> go inside a.body) arms
-    | Lam (_, b) | Rec (_, _, b) -> go true b
+    | Lam (_, b) -> go true b
   in
   go false e;
   (!n, !under)
@@ -107,11 +102,10 @@ let rec subst x v = function
   | Switch (s, arms) ->
       Switch (subst x v s, List.map (fun (a : arm) -> { a with body = subst x v a.body }) arms)
   | Lam (y, b) -> Lam (y, subst x v b)
-  | Rec (f, y, b) -> Rec (f, y, subst x v b)
 
 (* 副作用も失敗もなく、評価の順序に関わらない式 *)
 let rec pure = function
-  | Var _ | Const _ | Lam _ | Rec _ -> true
+  | Var _ | Const _ | Lam _ -> true
   | Tuple xs -> List.for_all pure xs
   | Inject (_, _, p) -> pure p
   | _ -> false
@@ -181,7 +175,6 @@ let rec once e =
     | Switch (s, arms) ->
         Switch (once s, List.map (fun (a : arm) -> { a with body = once a.body }) arms)
     | Lam (x, b) -> Lam (x, once b)
-    | Rec (f, x, b) -> Rec (f, x, once b)
   in
   step e
 
@@ -198,7 +191,7 @@ let rec mentions_std = function
   | Const _ -> None
   | Let (_, v, k) | App (v, k) -> (match mentions_std v with Some g -> Some g | None -> mentions_std k)
   | Tuple xs | Prim (_, xs) -> List.find_map mentions_std xs
-  | Inject (_, _, p) | Proj (_, p) | Lam (_, p) | Rec (_, _, p) -> mentions_std p
+  | Inject (_, _, p) | Proj (_, p) | Lam (_, p) -> mentions_std p
   | Switch (s, arms) ->
       (match mentions_std s with
        | Some g -> Some g

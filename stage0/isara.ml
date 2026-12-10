@@ -14,7 +14,7 @@ let run_file ~show_core path =
   let src = read_file path in
   try
     let defs = Front.compile src in
-    if show_core then List.iter (fun d -> print_endline (Core.def_to_string d)) defs
+    if show_core then List.iter (fun g -> print_endline (Core.group_to_string g)) defs
     else
       let env = Core.run defs in
       match Core.Env.find_opt "main" env with

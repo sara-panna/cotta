@@ -812,59 +812,24 @@ let body_of scope d args input =
   Fun.protect ~finally:(fun () -> arg_types := saved; flow := saved_flow) @@ fun () ->
   with_exp (List.assoc_opt d.dname !result_sums) (fun () -> lower scope input d.line d.rhs)
 
-let lower_single scope is_rec d : Core.def =
+(* 定義 1 つ。rec なら、自分の名前を本体から呼べる(Core の rec の組になる) *)
+let lower_single scope is_rec d : Core.group =
   let args, input = arguments d in
+  if is_rec && args = [] then error d.line "rec は関数にだけ付けられます";
   let inner = if is_rec then Names.add d.dname scope else scope in
   let body = body_of inner d args input in
-  let value =
-    match is_rec, args with
-    | true, first :: rest -> Rec (d.dname, first, lambdas rest body)
-    | true, [] -> error d.line "rec は関数にだけ付けられます"
-    | false, _ -> lambdas args body
-  in
-  { Core.name = d.dname; value }
+  { Core.recursive = is_rec; defs = [ { Core.name = d.dname; value = lambdas args body } ] }
 
-(* rec a ... and b ... は、(どれを実行するか | 引数の束) を受ける
-   1つの再帰関数にまとめる *)
-let lower_group scope (ds : definition list) : Core.def list =
-  let group = fresh "group" in
-  let members = List.map (fun d -> (d, arguments d)) ds in
-  let wrapper i (_, (args, _)) =
-    let names = List.map (fun _ -> fresh "a") args in
-    lambdas names
-      (App (Var group,
-            (* 仲間 i への呼び出しは、仲間の和の i + 1 番目(1 始まり)に引数の束を入れて渡す *)
-            Inject (0, i + 1, Tuple (List.map (fun a -> Var a) names))))
-  in
-  let inner =
-    List.fold_left (fun s d -> Names.add d.dname s) scope ds
-  in
-  let param = fresh "p" in
-  let arm i (d, (args, input)) =
+(* rec a ... and b ... は、たがいに名前で呼び合う定義の組(連立方程式)。
+   Core でも組のまま持つ。仲間を選ぶための和や、仲間の包みは作らない *)
+let lower_group scope (ds : definition list) : Core.group =
+  let inner = List.fold_left (fun s d -> Names.add d.dname s) scope ds in
+  let one d =
+    let args, input = arguments d in
     if args = [] then error d.line "and の組にできるのは関数だけです";
-    let payload = fresh "u" in
-    let body = body_of inner d args input in
-    let body =
-      List.fold_right
-        (fun (j, a) k -> Let (a, Proj (j, Var payload), k))
-        (List.mapi (fun j a -> (j + 1, a)) args) body
-    in
-    (* 組の仲間の名前を使えるようにする *)
-    let body =
-      List.fold_right
-        (fun (j, ((m : definition), _ as mm)) k ->
-          Let (m.dname, wrapper j mm, k))
-        (List.mapi (fun j m -> (j, m)) members) body
-    in
-    { sum = 0; tag = i + 1; name = d.dname; bind = payload; body }
+    { Core.name = d.dname; value = lambdas args (body_of inner d args input) }
   in
-  let merged =
-    Rec (group, param, Switch (Var param, List.mapi arm members))
-  in
-  { Core.name = group; value = merged }
-  :: List.mapi
-       (fun i ((d, _) as m) -> { Core.name = d.dname; value = wrapper i m })
-       members
+  { Core.recursive = true; defs = List.map one ds }
 
 (* 項目の列を展開する。シグネチャは、項目の列の中だけで効く *)
 let run_items ~is_std scope items =
@@ -918,7 +883,7 @@ let run_items ~is_std scope items =
                     if not (List.mem d.dname signed) then
                       error d.line (d.dname ^ " に型のシグネチャがありません"))
                   ds;
-                lower_group scope ds
+                [ lower_group scope ds ]
           in
           let scope =
             List.fold_left (fun s d -> Names.add d.dname s) scope ds
@@ -928,7 +893,7 @@ let run_items ~is_std scope items =
 
 (* check: シグネチャを頼りに、定義の型を検査する(Types.check_source)。REPL で式を評価するときは false
    (REPL は値と型のヒントを並べて見せるので、型が合わなくても値を出す) *)
-let compile ?(check = true) (src : string) : Core.def list =
+let compile ?(check = true) (src : string) : Core.group list =
   (* 標準を先に読んで、構成子と定義を登録する。そのあとで利用者のソースを読む
      (標準の中の Up / Down は、利用者の type より先に決まる) *)
   Prelude.reset ();
@@ -936,7 +901,8 @@ let compile ?(check = true) (src : string) : Core.def list =
   let std_items = program (lex Stdsrc.source) in
   Prelude.loading_std := false;
   let std_scope, std_defs = run_items ~is_std:true Names.empty std_items in
-  Opt.std_defs := List.map (fun (d : Core.def) -> (d.name, d.value)) std_defs;
+  Opt.std_defs :=
+    List.concat_map (fun (g : Core.group) -> List.map (fun (d : Core.def) -> (d.name, d.value)) g.defs) std_defs;
   Prelude.limit := max_int;
   let items = program (lex src) in
   let _, defs = run_items ~is_std:false std_scope items in
@@ -947,10 +913,15 @@ let compile ?(check = true) (src : string) : Core.def list =
      | None -> ());
   (* 糖衣は標準の定義の呼び出しになっているので、展開して片付ける。標準の定義そのものは出力しない *)
   List.map
-    (fun (d : Core.def) ->
-      let value = Opt.simplify d.value in
-      (match Opt.mentions_std value with
-       | Some g -> error 1 ("標準の定義 " ^ g ^ " を展開できませんでした")
-       | None -> ());
-      { d with value })
+    (fun (g : Core.group) ->
+      { g with
+        defs =
+          List.map
+            (fun (d : Core.def) ->
+              let value = Opt.simplify d.value in
+              (match Opt.mentions_std value with
+               | Some g -> error 1 ("標準の定義 " ^ g ^ " を展開できませんでした")
+               | None -> ());
+              { d with value })
+            g.defs })
     defs
