@@ -210,6 +210,12 @@ REPL とファイル実行ができる。これを、sara そのもので書き�
   境目は `depth_edge.sara`(9998 は通り、9999 で止まる)。
   - まだ: `prelude.sara` をさらりの正本にするか。
 
+## 順番(2026-12-10)
+
+1. sara のセルフホスト(sara2core の正本を sara で書く)。
+2. tsubaki2sara: nyanrus/tsubaki(Julia に似た言語)のプログラムを sara に変換して、std.lang の対応づけ(Alignment)の実力を見る。
+3. ほかの言語へ(下)。
+
 ## ほかの言語へ(予定)
 
 - 予定(2026-12-10): C を通さず Core から変換する sara2rust、sara2go、sara2wasip3。候補: sara2ts。
