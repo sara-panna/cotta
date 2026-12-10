@@ -725,8 +725,9 @@ and lower_t scope input line = function
       Lam (x, with_exp None (fun () -> lower scope (Some x) l body))
   | Box (false, body, l) ->
       if uses_input body then error l "札のない箱 [ ] では、入力の _ を使えません。入力を受けるなら fn [ … ] と書きます";
+      (* 札のない箱は () を受ける(型は () => A)。() で受けるので、引数の型が外から決まる *)
       let x = fresh "u" in
-      Lam (x, with_exp None (fun () -> lower scope None l body))
+      Lam (x, Open ([], Var x, with_exp None (fun () -> lower scope None l body)))
   | Pair es -> Tuple (List.map (lower scope input line) es)
   | ListLit es -> List (List.map (lower scope input line) es)   (* 先頭から順に評価する *)
   | ConsFn ->
@@ -849,7 +850,7 @@ and stage scope x line = function
        | Some (body, l) ->
            let k = fresh "else" in
            let kv = lower scope (Some x) l body in
-           Let (k, Lam (fresh "u", kv), branch_switch scope x line arms (Some (App (Var k, Tuple []))) ~top:true))
+           Let (k, (let u = fresh "u" in Lam (u, Open ([], Var u, kv))), branch_switch scope x line arms (Some (App (Var k, Tuple []))) ~top:true))
   | Apply (Name ("uncons", l), Pair [ (Box (true, _, _) as yes); (Box (true, _, _) as no) ])
     when not (Names.mem "uncons" scope) ->
       (* xs -> uncons ( fn [ (h | t) |-> … ] | fn [ () |-> … ] ): リストに聞くテスト。
@@ -1146,8 +1147,10 @@ let compile ?(check = true) ?(pending_ok = false) (src : string) : Core.group li
   in
   (* (*# core #*) のファイルは、Core の木をシグネチャで確かめる(Ccheck)。
      ふつうのファイルでも SARA_CCHECK=1 なら確かめる(試し) *)
-  (if check && (!core_file || Sys.getenv_opt "SARA_CCHECK" = Some "1") then
-     match Ccheck.check_groups src out with
+  (* SARA_CCHECK=strict なら、ふつうのファイルも Core と同じ厳しさで(試し) *)
+  let strict = !core_file || Sys.getenv_opt "SARA_CCHECK" = Some "strict" in
+  (if check && (strict || Sys.getenv_opt "SARA_CCHECK" = Some "1") then
+     match Ccheck.check_groups ~strict src out with
      | Some (l, m) -> error l m
      | None -> ());
   out

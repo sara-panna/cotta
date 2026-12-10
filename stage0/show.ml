@@ -135,7 +135,8 @@ let names xs = "(" ^ String.concat " | " (List.map nm xs) ^ ")"
 
 let arm_view a = (pat a, a.body)
 
-let lam_view x b = (nm x, b)
+(* () で受ける fn(Lam (x, Open ([], x, 本体)))は fn [ () |-> 本体 ] と書く *)
+let lam_view x b = match b with Open ([], Var y, k) when y = x -> ("()", k) | _ -> (nm x, b)
 
 (* 名前付け(Let、束を開く)は 1 行に詰めない(上から下へ読む)。受けるところで開くものは数えない *)
 let rec has_let = function
