@@ -145,11 +145,91 @@ let rec place x v e : core option =
 
 let std_value g = List.assoc_opt g !std_defs
 
+(* ---- 分岐の簡約 ----
+   - 分かっている構成子への分岐: Switch (Inject (s, t, p), arms) → 合う枝だけ(Let (枝の名前, p, 本体))
+   - 分岐の前の Let は外へ: Switch (Let (x, v, k), arms) → Let (x, v, Switch (k, arms))
+   - 分岐の中の分岐(case-of-case): Switch (Switch (s0, 内の枝), 外の枝) → Switch (s0, 内の枝ごとに外の分岐)
+     内の枝が構成子で終わるなら、外の枝のうち合うもの 1 つだけを入れる。(条件)? や ->? の展開で、
+     Up / Down を作ってすぐ分け直していたものが、1 つの分岐になる。
+     外の枝が 2 回以上写るときは、小さい枝だけにする(大きい枝を写すと、コードがふくらむ)。写しは名前を付け直す *)
+
+let rec size = function
+  | Var _ | Const _ -> 1
+  | Let (_, v, k) | App (v, k) -> 1 + size v + size k
+  | Tuple xs | Prim (_, xs) -> List.fold_left (fun n e -> n + size e) 1 xs
+  | Inject (_, _, p) | Proj (_, p) | Lam (_, p) -> 1 + size p
+  | Switch (s, arms) -> List.fold_left (fun n (a : arm) -> n + size a.body) (1 + size s) arms
+
+let rec ends_inject = function
+  | Inject (s, t, _) -> Some (s, t)
+  | Let (_, _, k) -> ends_inject k
+  | _ -> None
+
+(* 構成子で終わる式の、最後の Inject (_, _, p) を f p に置き換える *)
+let rec put_into e f =
+  match e with
+  | Let (x, v, k) -> Let (x, v, put_into k f)
+  | Inject (_, _, p) -> f p
+  | _ -> e
+
+let small = 12
+
+let case_of_case s0 (inner : arm list) (outer : arm list) : core option =
+  let find s t = List.find_opt (fun (o : arm) -> o.sum = s && o.tag = t) outer in
+  let uses (o : arm) =
+    List.fold_left
+      (fun n (a : arm) ->
+        match ends_inject a.body with
+        | None -> n + 1
+        | Some (s, t) -> if o.sum = s && o.tag = t then n + 1 else n)
+      0 inner
+  in
+  let outer_fv = fv (Switch (Tuple [], outer)) in
+  let ok =
+    List.for_all
+      (fun (a : arm) ->
+        (match ends_inject a.body with None -> true | Some (s, t) -> find s t <> None)
+        (* 内の枝の束縛が、外の枝の自由な名前を捕まえないこと *)
+        && S.is_empty (S.inter outer_fv (S.add a.bind (bound a.body))))
+      inner
+    && List.for_all (fun (o : arm) -> uses o <= 1 || size o.body <= small) outer
+  in
+  if not ok then None
+  else begin
+    let used = Hashtbl.create 8 in
+    let take (o : arm) =
+      if Hashtbl.mem used (o.sum, o.tag) then
+        match rename [] (Switch (Tuple [], [ o ])) with
+        | Switch (_, [ o' ]) -> o'
+        | _ -> o
+      else (Hashtbl.add used (o.sum, o.tag) (); o)
+    in
+    Some
+      (Switch
+         ( s0,
+           List.map
+             (fun (a : arm) ->
+               match ends_inject a.body with
+               | Some (s, t) ->
+                   let o = take (Option.get (find s t)) in
+                   { a with body = put_into a.body (fun p -> Let (o.bind, p, o.body)) }
+               | None -> { a with body = Switch (a.body, List.map take outer) })
+             inner ))
+  end
+
 let step e =
   match e with
   | Var g -> (match std_value g with Some v -> rename [] v | None -> e)
   | App (Lam (x, b), a) when is_made x -> Let (x, a, b)
   | App (Let (x, v, f), a) when is_made x && not (S.mem x (fv a)) -> Let (x, v, App (f, a))
+  | Switch (Inject (s, t, p), arms) ->
+      (match List.find_opt (fun (a : arm) -> a.sum = s && a.tag = t) arms with
+       | Some a -> Let (a.bind, p, a.body)
+       | None -> e)
+  | Switch (Let (x, v, k), arms) when not (S.mem x (fv (Switch (Tuple [], arms)))) ->
+      Let (x, v, Switch (k, arms))
+  | Switch (Switch (s0, inner), outer) ->
+      (match case_of_case s0 inner outer with Some e' -> e' | None -> e)
   | Let (x, v, b) when is_made x ->
       let n, under = occ x b in
       let safe = S.is_empty (S.inter (fv v) (bound b)) && not (S.mem x (bound b)) in
