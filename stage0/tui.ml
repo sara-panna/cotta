@@ -27,8 +27,8 @@ let eval_card (base : string) (text : string) : Repl.row list * string =
     let s = Repl.make ~defs:base () in
     if Repl.is_definition text then
       match Repl.try_define s text with
-      | Ok next -> ([ { Repl.text = "定義した"; out = Repl.Skipped } ], next)
-      | Error m -> ([ { Repl.text = "定義できません"; out = Repl.Err m } ], base)
+      | Ok next -> ([ Repl.mk_row "定義した" Repl.Skipped ], next)
+      | Error m -> ([ Repl.mk_row "定義できません" (Repl.Err m) ], base)
     else (Repl.rows s text, base)
   end
 

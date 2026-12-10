@@ -150,7 +150,7 @@ let is_definition (src : string) : bool =
 
 (* ---- 評価 ---- *)
 
-type outcome = Value of string | Err of string | Slow | Skipped
+type outcome = Value of string * string | Err of string | Slow | Skipped  (* Value は 値と、その型のヒント *)
 
 exception Timeout
 
@@ -183,6 +183,145 @@ let guard (limit : float) (f : unit -> outcome) : outcome =
   | Stack_overflow -> Err "スタックがあふれました"
   | Timeout -> Slow
 
+(* ---- ヒント ---- *)
+
+(* 値から型の見立てをつくる。型検査ではなく、いま流れている値の形を言うだけ *)
+let rec type_of (v : Core.value) : string =
+  let rec items acc = function
+    | Core.VInject (s, tag, Core.VTuple [| h; t |]) when s = Core.sum1 && tag = Core.tag1 -> items (h :: acc) t
+    | Core.VInject (s, tag, Core.VUnit) when s = Core.sum1 && tag = Core.tag2 -> Some (List.rev acc)
+    | _ -> None
+  in
+  match v with
+  | Core.VInt _ -> "Int"
+  | Core.VStr _ -> "Str"
+  | Core.VUnit -> "()"
+  | Core.VTuple xs -> "(" ^ String.concat " | " (Array.to_list (Array.map type_of xs)) ^ ")"
+  | Core.VFun _ -> "関数"
+  | Core.VInject _ ->
+    (match items [] v with
+     | Some [] -> "List"
+     | Some (h :: _) -> "List " ^ type_of h
+     | None -> "")
+
+(* 定義の頭から、関数が何をもらうかを読む。
+   rev acc := _ -> …  なら、引数 acc と、流れてくる値 _。 rec even : Int => Str; なら、宣言した型。 *)
+type fn_info = { params : string list; flow : bool; sg : string option }
+
+(* 一番外側の語と記号に切る(括弧の中・文字列・コメントは飛ばす)。(語, 始まり, 終わり) *)
+let top_tokens (src : string) : (string * int * int) list =
+  let n = String.length src in
+  let out = ref [] in
+  let i = ref 0 in
+  let at s = let l = String.length s in !i + l <= n && String.sub src !i l = s in
+  let is_word c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '_' || c = '\'' || Char.code c >= 0x80 in
+  let skip_group () =
+    let depth = ref 0 and fin = ref false in
+    while !i < n && not !fin do
+      let c = src.[!i] in
+      if c = '"' then begin
+        incr i;
+        while !i < n && src.[!i] <> '"' do (if src.[!i] = '\\' then incr i); incr i done;
+        incr i
+      end
+      else if at "(*" then begin
+        let d = ref 1 in
+        i := !i + 2;
+        while !i < n && !d > 0 do
+          if at "(*" then (incr d; i := !i + 2) else if at "*)" then (decr d; i := !i + 2) else incr i
+        done
+      end
+      else begin
+        if c = '(' || c = '[' || c = '{' then incr depth
+        else if c = ')' || c = ']' || c = '}' then (decr depth; if !depth = 0 then fin := true);
+        incr i
+      end
+    done
+  in
+  while !i < n do
+    let c = src.[!i] in
+    let st = !i in
+    if c = ' ' || c = '\n' || c = '\t' || c = '\r' then incr i
+    else if at "(*" then begin
+      let d = ref 1 in
+      i := !i + 2;
+      while !i < n && !d > 0 do
+        if at "(*" then (incr d; i := !i + 2) else if at "*)" then (decr d; i := !i + 2) else incr i
+      done
+    end
+    else if c = '(' || c = '[' || c = '{' then (skip_group (); out := ("(", st, !i) :: !out)
+    else if c = '"' then begin
+      incr i;
+      while !i < n && src.[!i] <> '"' do (if src.[!i] = '\\' then incr i); incr i done;
+      incr i;
+      out := ("\"", st, min n !i) :: !out
+    end
+    else if is_word c then begin
+      while !i < n && is_word src.[!i] do incr i done;
+      out := (String.sub src st (!i - st), st, !i) :: !out
+    end
+    else if at ":=" then (i := !i + 2; out := (":=", st, !i) :: !out)
+    else if at "->" then (i := !i + 2; out := ("->", st, !i) :: !out)
+    else if at "→" then (i := !i + String.length "→"; out := ("->", st, !i) :: !out)
+    else (incr i; out := (String.make 1 c, st, !i) :: !out)
+  done;
+  List.rev !out
+
+let is_name w =
+  w <> "" && (match w.[0] with '0' .. '9' | '"' | '(' -> false | _ -> true)
+  && String.for_all (fun c -> (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '_' || c = '\'' || Char.code c >= 0x80) w
+
+(* 定義の文字列から、名前ごとの fn_info を集める *)
+let fn_infos (src : string) : (string * fn_info) list =
+  let toks = Array.of_list (top_tokens src) in
+  let nt = Array.length toks in
+  let tok k = let w, _, _ = toks.(k) in w in
+  let table = ref [] in
+  let set name f = table := (name, f (try List.assoc name !table with Not_found -> { params = []; flow = false; sg = None })) :: List.remove_assoc name !table in
+  let stmt_start = ref 0 in
+  for k = 0 to nt - 1 do
+    if tok k = ";" then stmt_start := k + 1
+    else if tok k = ":=" then begin
+      (* 頭: 直前の語を、rec / and / 文のはじめまで戻る *)
+      let j = ref (k - 1) in
+      while !j >= !stmt_start && is_name (tok !j) && not (List.mem (tok !j) [ "rec"; "and"; "mod"; "type"; "where"; "else" ]) do decr j done;
+      let head = List.init (k - 1 - !j) (fun m -> tok (!j + 1 + m)) in
+      let kw_type = !j >= !stmt_start && tok !j = "type" in
+      let flow = k + 2 < nt && tok (k + 1) = "_" && tok (k + 2) = "->" in
+      (match head with
+       | name :: params when not kw_type -> set name (fun f -> { f with params; flow })
+       | _ -> ())
+    end
+    else if tok k = ":" && k > 0 then begin
+      (* 署名: name : 型 ; 。:= がこの文にないときだけ *)
+      let e = ref k in
+      while !e < nt && tok !e <> ";" do incr e done;
+      let has_def = ref false in
+      for m = !stmt_start to !e - 1 do if tok m = ":=" then has_def := true done;
+      if (not !has_def) && is_name (tok (k - 1)) then begin
+        let _, _, a = toks.(k) in
+        let b = if !e < nt then (let _, s, _ = toks.(!e) in s) else String.length src in
+        let text = String.trim (String.sub src a (b - a)) in
+        set (tok (k - 1)) (fun f -> { f with sg = Some text })
+      end
+    end
+  done;
+  !table
+
+(* 段の式の、先頭の語が関数なら、何をもらうかのヒントを返す *)
+let fn_hint (infos : (string * fn_info) list) (stage : string) : string =
+  match top_tokens stage with
+  | (w, _, _) :: _ when is_name w ->
+    (match List.assoc_opt w infos with
+     | None -> ""
+     | Some f ->
+       let names = f.params @ (if f.flow then [ "_" ] else []) in
+       let args = if f.params = [] then "" else "(" ^ String.concat " | " names ^ ")" in
+       (match f.sg with
+        | Some t -> (if args = "" then ": " ^ t else args ^ " : " ^ t)
+        | None -> args))
+  | _ -> ""
+
 (* 名前らしい並びに分ける(main を使っているかの目安) *)
 let words (src : string) : string list =
   let b = Buffer.create 16 and out = ref [] in
@@ -203,7 +342,7 @@ let eval (s : session) (expr : string) : outcome =
       let uses_main = List.mem "main" (words expr) in
       let defs = if uses_main then defs else List.filter (fun (d : Core.def) -> d.name <> "main") defs in
       match Core.Env.find_opt "it" (Core.run defs) with
-      | Some v -> Value (Core.show v)
+      | Some v -> Value (Core.show v, type_of v)
       | None -> Err "値がありません")
 
 let terminated (src : string) : string =
@@ -220,22 +359,26 @@ let try_define (s : session) (src : string) : (string, string) result =
 
 (* ---- 段ごとの値 ---- *)
 
-type row = { text : string; out : outcome }
+type row = { text : string; out : outcome; ghost : string }  (* ghost: 関数が何をもらうかのヒント *)
+
+let mk_row text out = { text; out; ghost = "" }
 
 (* 入力を段に区切り、各段までの値を出す。
    失敗か時間切れが出たら、それ以降の段は評価しない(値を出さない) *)
 let rows (s : session) (input : string) : row list =
   let sts = stages input in
+  let infos = fn_infos s.defs in
   let stop = ref false in
   List.mapi
     (fun i st ->
       let text = if i = 0 then "  " ^ collapse st else "    -> " ^ collapse st in
-      if !stop || st = "" then { text; out = Skipped }
+      let ghost = if st = "" then "" else fn_hint infos st in
+      if !stop || st = "" then { text; out = Skipped; ghost }
       else begin
         let prefix = String.concat " -> " (List.filteri (fun j _ -> j <= i) sts) in
         let out = eval s prefix in
         (match out with Err _ | Slow -> stop := true | _ -> ());
-        { text; out }
+        { text; out; ghost }
       end)
     sts
 
@@ -243,8 +386,8 @@ let preview (s : session) (input : string) : row list =
   if String.trim input = "" then []
   else if is_definition input then
     match try_define s input with
-    | Ok _ -> [ { text = "  " ^ collapse input; out = Value "(定義。Enter で足す)" } ]
-    | Error m -> [ { text = "  " ^ collapse input; out = Err m } ]
+    | Ok _ -> [ mk_row ("  " ^ collapse input) (Value ("(定義。Enter で足す)", "")) ]
+    | Error m -> [ mk_row ("  " ^ collapse input) (Err m) ]
   else rows s input
 
 (* ---- 描く ---- *)
@@ -270,23 +413,35 @@ let render ?(color = false) ?paint ?(cols = 0) (rs : row list) : string list =
   let p = match paint with Some p -> p | None -> if color then basic_paint else no_paint in
   (* 長い行は切る。端末の幅を超えて折り返すと、描き直しの行数が狂う *)
   let cap = if cols > 0 then max 12 (cols * 2 / 3) else max_int in
-  let rs = List.map (fun r -> { r with text = truncate r.text cap }) rs in
-  let w = List.fold_left (fun a r -> max a (width r.text)) 0 rs in
+  let full (r : row) = if r.ghost = "" then r.text else r.text ^ "  " ^ r.ghost in
+  let rs =
+    List.map
+      (fun (r : row) ->
+        let r = { r with text = truncate r.text cap } in
+        if width (full r) > cap then { r with ghost = "" } else r)
+      rs
+  in
+  let w = List.fold_left (fun a r -> max a (width (full r))) 0 rs in
   let n = List.length rs in
   List.mapi
-    (fun i r ->
+    (fun i (r : row) ->
       let last = i = n - 1 in
-      let tail, paint_tail =
+      let tail, paint_tail, ty =
         match r.out with
-        | Value v -> ("= " ^ v, if last then p.final else p.hint)
-        | Err m -> ("! " ^ m, p.error)
-        | Slow -> ("… 時間がかかっています", p.error)
-        | Skipped -> ("", Fun.id)
+        | Value (v, ty) -> ("= " ^ v, (if last then p.final else p.hint), ty)
+        | Err m -> ("! " ^ m, p.error, "")
+        | Slow -> ("… 時間がかかっています", p.error, "")
+        | Skipped -> ("", Fun.id, "")
       in
-      if tail = "" then p.expr r.text
+      let shown_head = p.expr r.text ^ (if r.ghost = "" then "" else "  " ^ p.hint r.ghost) in
+      if tail = "" then shown_head
       else begin
-        let head = pad r.text (w + 3) in
-        let room = if cols > 0 then max 4 (cols - width head) else max_int in
-        p.expr head ^ paint_tail (truncate tail room)
+        let head_w = w + 3 in
+        let head = shown_head ^ String.make (max 0 (head_w - width (full r))) ' ' in
+        let room = if cols > 0 then max 4 (cols - head_w) else max_int in
+        let t = truncate tail room in
+        let tytail = if ty = "" then "" else "  : " ^ ty in
+        let ty_shown = if tytail <> "" && (cols = 0 || width t + width tytail <= room) then p.hint tytail else "" in
+        head ^ paint_tail t ^ ty_shown
       end)
     rs
