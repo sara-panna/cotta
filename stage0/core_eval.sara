@@ -3,7 +3,7 @@
    セルフホストの芯。構文はまだ動くので、ここはコンパイラではなく、書き心地を見るための試金石。
 
    Core の木は、sara の和として持つ。名前は C(Core)と V(Value)で始める。
-   環境は <(名前 | 値)> のリスト。見つかった最初のものが効く。
+   環境は専用の型 Env(EnvBind(名前 | 値 | 残り))。
    この版は、正しい Core だけを受ける。未定義の名前などは VErr になるだけで、先へは進めない。
    (Core.eval の Runtime_error にあたる所を、二択のレールで運ぶのは次の版) *)
 
@@ -13,18 +13,23 @@ type Core := CVar Str +| CLet (Str | Core | Core) +| CApp (Core | Core) +| CUnit
            +| CInt Int +| CStr Str +| CPrim (Str | Core*);
 
 type Value := VInt Int +| VStr Str +| VUnit +| VTuple Value* +| VInj (Int | Value)
-            +| VFun (Str | Core | Value*) +| VRec (Str | Str | Core | Value*) +| VErr Str;
+            +| VFun (Str | Core | Env) +| VRec (Str | Str | Core | Env) +| VErr Str;
+
+(* 環境。名前に値を結ぶ札を、新しいものから順に重ねる。見つかった最初のものが効く *)
+type Env := EnvNil +| EnvBind (Str | Value | Env);
 
 (* ---- 小さい部品 ---- *)
 
-(* 環境を引く。最初に見つかったものが効く *)
-rec lookup name := _ -> (:)? -> {
-  Up(kv | t) |-> kv -> (k | v) |-> { (k = name)? -> v ; else -> t -> lookup name } ;
-  Down |-> name -> Value.VErr
+(* 環境を引く *)
+rec lookup name := _ -> {
+  EnvBind(k | v | t) |-> { (k = name)? -> v ; else -> t -> lookup name } ;
+  EnvNil |-> name -> Value.VErr
 };
 
+empty := () -> Env.EnvNil;
+
 (* 環境を延ばす *)
-extend x v := _ -> ((x | v) | _) -> (:);
+extend x v := _ -> (x | v | _) -> Env.EnvBind;
 
 (* n 番目(1 始まり) *)
 rec nth i := _ -> (:)? -> {
@@ -50,8 +55,8 @@ bad := "型が合いません" -> Value.VErr;
 
 (* ---- 本体 ---- *)
 
-rec eval : Value* => Core => Value;
-rec evalAll : Value* => Core* => Value*;
+rec eval : Env => Core => Value;
+rec evalAll : Env => Core* => Value*;
 rec apply : Value => Value => Value;
 rec prim : Str => Value* => Value;
 
@@ -122,6 +127,6 @@ stepArm := arm 2 "u" (cprim "add" (cvar "n") (capp (cvar "f") (cprim "sub" (cvar
 sumArms := <zeroArm, stepArm>;
 sumto := crec "f" "n" (cswitch (cprim "eq" (cvar "n") (cint 0)) sumArms);
 
-main := ( square -> eval <>
-        | (capp sumto (cint 10)) -> eval <>
-        | (capp sumto (cint 100)) -> eval <> );
+main := ( square -> eval empty
+        | (capp sumto (cint 10)) -> eval empty
+        | (capp sumto (cint 100)) -> eval empty );
