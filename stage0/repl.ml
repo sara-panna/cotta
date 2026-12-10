@@ -91,6 +91,45 @@ let stages (src : string) : string list =
   flush ();
   List.rev !out
 
+(* 入力がここで終わりか。括弧・文字列・コメントが開いたままか、-> や := で終わっていたら、まだ続く。
+   Enter で「確定する」か「次の行へ進む」かの判断に使う *)
+let complete (src : string) : bool =
+  let n = String.length src in
+  let depth = ref 0 and comment = ref 0 and in_str = ref false in
+  let i = ref 0 in
+  let at s = let l = String.length s in !i + l <= n && String.sub src !i l = s in
+  while !i < n do
+    let c = src.[!i] in
+    if !in_str then begin
+      if c = '\\' && !i + 1 < n then incr i else if c = '"' then in_str := false;
+      incr i
+    end else if !comment > 0 then begin
+      if at "*)" then (decr comment; i := !i + 2)
+      else if at "(*" then (incr comment; i := !i + 2)
+      else incr i
+    end else if at "(*" then (incr comment; i := !i + 2)
+    else begin
+      if c = '"' then in_str := true
+      else if c = '(' || c = '[' || c = '{' then incr depth
+      else if c = ')' || c = ']' || c = '}' then decr depth;
+      incr i
+    end
+  done;
+  let t = String.trim src in
+  let ends p = let l = String.length p and m = String.length t in m >= l && String.sub t (m - l) l = p in
+  not !in_str && !comment = 0 && !depth <= 0
+  && not (List.exists ends [ "->"; "→"; ":="; "↦" ])
+
+(* 表示用に、改行や続く空白を1つの空白にまとめる(評価には使わない) *)
+let collapse (s : string) : string =
+  let b = Buffer.create (String.length s) and sp = ref false in
+  String.iter
+    (fun c ->
+      if c = ' ' || c = '\n' || c = '\t' || c = '\r' then sp := true
+      else (if !sp && Buffer.length b > 0 then Buffer.add_char b ' '; sp := false; Buffer.add_char b c))
+    s;
+  Buffer.contents b
+
 (* 定義か式か。:= が一番外側にあるか、rec / type / mod で始まれば定義 *)
 let is_definition (src : string) : bool =
   let t = String.trim src in
@@ -190,7 +229,7 @@ let rows (s : session) (input : string) : row list =
   let stop = ref false in
   List.mapi
     (fun i st ->
-      let text = if i = 0 then "  " ^ st else "    -> " ^ st in
+      let text = if i = 0 then "  " ^ collapse st else "    -> " ^ collapse st in
       if !stop || st = "" then { text; out = Skipped }
       else begin
         let prefix = String.concat " -> " (List.filteri (fun j _ -> j <= i) sts) in
@@ -204,8 +243,8 @@ let preview (s : session) (input : string) : row list =
   if String.trim input = "" then []
   else if is_definition input then
     match try_define s input with
-    | Ok _ -> [ { text = "  " ^ String.trim input; out = Value "(定義。Enter で足す)" } ]
-    | Error m -> [ { text = "  " ^ String.trim input; out = Err m } ]
+    | Ok _ -> [ { text = "  " ^ collapse input; out = Value "(定義。Enter で足す)" } ]
+    | Error m -> [ { text = "  " ^ collapse input; out = Err m } ]
   else rows s input
 
 (* ---- 描く ---- *)
@@ -214,6 +253,9 @@ let dim = "\027[2m" and bold = "\027[1m" and amber = "\027[33m" and reset = "\02
 
 (* 値の列をそろえて、1行ずつの文字列にする。cols は端末の幅(0 なら切らない) *)
 let render ?(color = false) ?(cols = 0) (rs : row list) : string list =
+  (* 長い行は切る。端末の幅を超えて折り返すと、描き直しの行数が狂う *)
+  let cap = if cols > 0 then max 12 (cols * 2 / 3) else max_int in
+  let rs = List.map (fun r -> { r with text = truncate r.text cap }) rs in
   let w = List.fold_left (fun a r -> max a (width r.text)) 0 rs in
   let n = List.length rs in
   List.mapi
@@ -227,7 +269,7 @@ let render ?(color = false) ?(cols = 0) (rs : row list) : string list =
         | Slow -> ("… 時間がかかっています", amber)
         | Skipped -> ("", "")
       in
-      if tail = "" then (if cols > 0 then truncate r.text cols else r.text)
+      if tail = "" then r.text
       else begin
         let head = pad r.text (w + 3) in
         let room = if cols > 0 then max 4 (cols - width head) else max_int in

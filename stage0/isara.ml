@@ -29,23 +29,25 @@ let run_file ~show_core path =
 (* ---- 端末でないとき ---- *)
 
 let repl_plain (s : Repl.session) =
-  let rec loop () =
+  (* 括弧などが閉じるまで、次の行を足していく *)
+  let rec loop pending =
     match In_channel.input_line stdin with
     | None -> ()
     | Some line ->
-      let t = String.trim line in
-      if t = "" then loop ()
+      let t = String.trim (if pending = "" then line else pending ^ "\n" ^ line) in
+      if t = "" then loop ""
       else if t = ":q" then ()
+      else if not (Repl.complete t) then loop t
       else begin
         if Repl.is_definition t then begin
           match Repl.try_define s t with
           | Ok next -> s.defs <- next; print_endline "  定義しました"
           | Error m -> print_endline ("  ! " ^ m)
         end else List.iter print_endline (Repl.render (Repl.rows s t));
-        loop ()
+        loop ""
       end
   in
-  loop ()
+  loop ""
 
 (* ---- 端末 ---- *)
 
@@ -135,6 +137,7 @@ let text_of l = String.concat "" (List.rev l.left @ l.right)
 let set_text l s = l.left <- List.rev (Repl.chars_of s); l.right <- []
 
 let prompt = "isara> "
+let cont_prompt = "   ... "
 
 let repl_tty (s : Repl.session) =
   let saved = Unix.tcgetattr Unix.stdin in
@@ -144,6 +147,16 @@ let repl_tty (s : Repl.session) =
   at_exit restore;
   let history = ref [] and hist_pos = ref (-1) in
   let l = { left = []; right = [] } in
+  (* 複数行の入力: 確定した前の行(上から順)と、いま書いている行 l *)
+  let prev = ref [] in
+  let rows_above = ref 0 in  (* いまのカーソルの行より上にある入力の行数 *)
+  let full () = String.concat "\n" (!prev @ [ text_of l ]) in
+  let cur_prompt () = if !prev = [] then prompt else cont_prompt in
+  let set_multi t =
+    match List.rev (String.split_on_char '\n' t) with
+    | last :: rest -> prev := List.rev rest; set_text l last
+    | [] -> ()
+  in
   let cols = ref (columns ()) in
   let shown = ref 0 in  (* 入力欄の下に出している行数 *)
   let place_cursor () =
@@ -159,15 +172,23 @@ let repl_tty (s : Repl.session) =
   in
   let draw_input () =
     let shown_text, col, _ = place_cursor () in
-    emit ("\r\027[2K" ^ prompt ^ shown_text ^ "\r\027[" ^ string_of_int (col + 1) ^ "G")
+    emit ("\r\027[2K" ^ cur_prompt () ^ shown_text ^ "\r\027[" ^ string_of_int (col + 1) ^ "G")
   in
   (* 下の整形と値を描き直す。入力欄の行に戻って終わる *)
   let draw_all () =
     cols := columns ();
-    let rs = Repl.preview s (text_of l) in
+    let rs = Repl.preview s (full ()) in
     let lines = Repl.render ~color:true ~cols:(!cols - 1) rs in
     let shown_text, col, _ = place_cursor () in
-    emit ("\r\027[2K" ^ prompt ^ shown_text);
+    (* 入力の1行目まで戻って、入力の行をすべて描き直す *)
+    if !rows_above > 0 then emit ("\027[" ^ string_of_int !rows_above ^ "A");
+    emit "\r\027[J";
+    let pw = Repl.width prompt in
+    List.iteri
+      (fun i t -> emit ((if i = 0 then prompt else cont_prompt) ^ Repl.truncate t (max 4 (!cols - pw - 1)) ^ "\n"))
+      !prev;
+    rows_above := List.length !prev;
+    emit (cur_prompt () ^ shown_text);
     emit "\n\027[J";
     emit (String.concat "\n" (if lines = [] then [ "" ] else lines));
     let up = max 1 (List.length lines) in
@@ -176,7 +197,7 @@ let repl_tty (s : Repl.session) =
     flush_out ()
   in
   let commit () =
-    let t = String.trim (text_of l) in
+    let t = String.trim (full ()) in
     emit ("\027[" ^ string_of_int !shown ^ "B\r\n");
     shown := 0;
     if t <> "" then begin
@@ -188,10 +209,11 @@ let repl_tty (s : Repl.session) =
       end
     end;
     hist_pos := -1;
-    l.left <- []; l.right <- [];
+    l.left <- []; l.right <- []; prev := []; rows_above := 0;
     flush_out ()
   in
   let dirty = ref true in
+  let force_all = ref false in  (* 入力の行数が変わったので、全部描き直す *)
   let finish = ref false in
   print_string "isara(愛さら)  Ctrl-D で終わり\n\n"; flush stdout;
   draw_all ();
@@ -204,7 +226,17 @@ let repl_tty (s : Repl.session) =
         dirty := true;
         (match k with
          | Char c -> l.left <- c :: l.left
-         | Back -> (match l.left with _ :: t -> l.left <- t | [] -> ())
+         | Back ->
+           (match l.left with
+            | _ :: t -> l.left <- t
+            | [] ->
+              (* 行頭で消したら、前の行とつなげる *)
+              (match List.rev !prev with
+               | last :: rest_rev ->
+                 prev := List.rev rest_rev;
+                 l.left <- List.rev (Repl.chars_of last);
+                 force_all := true
+               | [] -> ()))
          | Del -> (match l.right with _ :: t -> l.right <- t | [] -> ())
          | Left -> (match l.left with c :: t -> l.left <- t; l.right <- c :: l.right | [] -> ())
          | Right -> (match l.right with c :: t -> l.right <- t; l.left <- c :: l.left | [] -> ())
@@ -216,18 +248,27 @@ let repl_tty (s : Repl.session) =
            l.left <- go l.left
          | Up ->
            let n = List.length !history in
-           if !hist_pos + 1 < n then (incr hist_pos; set_text l (List.nth !history !hist_pos))
+           if !hist_pos + 1 < n then (incr hist_pos; set_multi (List.nth !history !hist_pos); force_all := true)
          | Down ->
-           if !hist_pos > 0 then (decr hist_pos; set_text l (List.nth !history !hist_pos))
-           else if !hist_pos = 0 then (hist_pos := -1; set_text l "")
-         | Interrupt -> l.left <- []; l.right <- []; hist_pos := -1
-         | Eof -> if text_of l = "" then finish := true
+           if !hist_pos > 0 then (decr hist_pos; set_multi (List.nth !history !hist_pos); force_all := true)
+           else if !hist_pos = 0 then (hist_pos := -1; set_multi ""; force_all := true)
+         | Interrupt -> l.left <- []; l.right <- []; prev := []; hist_pos := -1; force_all := true
+         | Eof -> if text_of l = "" && !prev = [] then finish := true
          | Enter ->
-           draw_all ();
-           if String.trim (text_of l) = ":q" then finish := true;
-           commit (); draw_all (); dirty := false
+           let t = full () in
+           if String.trim t <> "" && not (Repl.complete t) then begin
+             (* まだ続く: 確定せずに次の行へ進む *)
+             prev := !prev @ [ text_of l ];
+             l.left <- []; l.right <- [];
+             force_all := true
+           end else begin
+             draw_all ();
+             if String.trim t = ":q" then finish := true;
+             commit (); draw_all (); dirty := false
+           end
          | Other -> ());
-        if not !finish && !dirty then (draw_input (); flush_out ())
+        if !force_all && not !finish then (force_all := false; draw_all (); dirty := false)
+        else if not !finish && !dirty then (draw_input (); flush_out ())
   done;
   emit ("\027[" ^ string_of_int !shown ^ "B\r\n");
   flush_out ();
