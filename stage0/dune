@@ -18,5 +18,5 @@
 
 (executable
  (name isara)
- (modules isara repl)
+ (modules isara repl term tui)
  (libraries sara_core unix))

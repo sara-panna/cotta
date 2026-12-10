@@ -1,6 +1,7 @@
 (* 使い方: isara                      対話環境(REPL)に入る
            isara ファイル.sara        main の値を表示する
            isara -i ファイル.sara     ファイルを読み込んでから対話環境に入る
+           isara -t [ファイル.sara]   カード画面(TUI)に入る
            isara --core ファイル.sara 展開した Core を S式で表示する
 
    対話環境は、書いている間に結果が変わる。入力は1行で、その下に、
@@ -50,85 +51,8 @@ let repl_plain (s : Repl.session) =
   loop ""
 
 (* ---- 端末 ---- *)
-
-type key =
-  | Char of string | Left | Right | Up | Down | Home | End | Del | Back
-  | Enter | Interrupt | Eof | Kill_line | Kill_word | Other
-
-let out = Buffer.create 4096
-let emit s = Buffer.add_string out s
-let flush_out () = print_string (Buffer.contents out); Buffer.clear out; flush stdout
-
-let columns () =
-  try
-    let ic = Unix.open_process_in "stty size 2>/dev/null" in
-    let l = try input_line ic with End_of_file -> "" in
-    ignore (Unix.close_process_in ic);
-    match String.split_on_char ' ' (String.trim l) with
-    | [ _; c ] -> int_of_string c
-    | _ -> 80
-  with _ -> 80
-
-let byte_buf = Bytes.create 1
-let read_byte () : int option =
-  match Unix.read Unix.stdin byte_buf 0 1 with
-  | 0 -> None
-  | _ -> Some (Char.code (Bytes.get byte_buf 0))
-  | exception Unix.Unix_error (Unix.EINTR, _, _) -> Some (-1)
-
-let ready (secs : float) : bool =
-  match Unix.select [ Unix.stdin ] [] [] secs with
-  | [], _, _ -> false
-  | _ -> true
-  | exception Unix.Unix_error (Unix.EINTR, _, _) -> false
-
-let read_key () : key option =
-  match read_byte () with
-  | None -> None
-  | Some (-1) -> Some Other
-  | Some b ->
-    Some
-      (match b with
-       | 13 | 10 -> Enter
-       | 127 | 8 -> Back
-       | 3 -> Interrupt
-       | 4 -> Eof
-       | 1 -> Home
-       | 5 -> End
-       | 2 -> Left
-       | 6 -> Right
-       | 21 -> Kill_line
-       | 23 -> Kill_word
-       | 27 ->
-         if not (ready 0.02) then Other
-         else begin
-           match read_byte () with
-           | Some 91 | Some 79 ->
-             let rec params acc =
-               match read_byte () with
-               | Some c when (c >= 48 && c <= 57) || c = 59 -> params (acc ^ String.make 1 (Char.chr c))
-               | Some c -> (acc, c)
-               | None -> (acc, 0)
-             in
-             (match params "" with
-              | _, 65 -> Up | _, 66 -> Down | _, 67 -> Right | _, 68 -> Left
-              | _, 72 -> Home | _, 70 -> End
-              | ("3", 126) -> Del
-              | (("1" | "7"), 126) -> Home
-              | (("4" | "8"), 126) -> End
-              | _ -> Other)
-           | _ -> Other
-         end
-       | b when b >= 32 && b < 127 -> Char (String.make 1 (Char.chr b))
-       | b when b >= 0xC0 ->
-         let extra = if b < 0xE0 then 1 else if b < 0xF0 then 2 else 3 in
-         let bs = Buffer.create 4 in
-         Buffer.add_char bs (Char.chr b);
-         for _ = 1 to extra do
-           match read_byte () with Some c when c >= 0 -> Buffer.add_char bs (Char.chr c) | _ -> ()
-         done;
-         Char (Buffer.contents bs)
-       | _ -> Other)
+(* ---- 端末(キー入力と描画の部品は term.ml) ---- *)
+open Term
 
 (* 入力欄: カーソルの左(逆順)と右 *)
 type line = { mutable left : string list; mutable right : string list }
@@ -266,7 +190,7 @@ let repl_tty (s : Repl.session) =
              if String.trim t = ":q" then finish := true;
              commit (); draw_all (); dirty := false
            end
-         | Other -> ());
+         | Other | New_card | Quit -> ());
         if !force_all && not !finish then (force_all := false; draw_all (); dirty := false)
         else if not !finish && !dirty then (draw_input (); flush_out ())
   done;
@@ -285,10 +209,23 @@ let repl ~load =
   let s = Repl.make ~defs () in
   if Unix.isatty Unix.stdin && Unix.isatty Unix.stdout then repl_tty s else repl_plain s
 
+let tui ~load =
+  let defs =
+    match load with
+    | None -> ""
+    | Some path ->
+      (try ignore (Front.compile (read_file path)); read_file path
+       with Front.Compile_error m -> prerr_endline ("コンパイルエラー: " ^ m); exit 1)
+  in
+  if Unix.isatty Unix.stdin && Unix.isatty Unix.stdout then Tui.run ~defs
+  else (prerr_endline "カード画面は端末でだけ使えます"; exit 2)
+
 let () =
   match List.tl (Array.to_list Sys.argv) with
   | [] -> repl ~load:None
+  | [ "-t" ] -> tui ~load:None
+  | [ "-t"; p ] -> tui ~load:(Some p)
   | [ "-i"; p ] -> repl ~load:(Some p)
   | [ "--core"; p ] -> run_file ~show_core:true p
   | [ p ] when String.length p > 0 && p.[0] <> '-' -> run_file ~show_core:false p
-  | _ -> prerr_endline "使い方: isara [-i ファイル.sara | [--core] ファイル.sara]"; exit 2
+  | _ -> prerr_endline "使い方: isara [-i|-t ファイル.sara | [--core] ファイル.sara]"; exit 2
