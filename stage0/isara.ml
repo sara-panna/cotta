@@ -1,7 +1,8 @@
 (* 使い方: isara                      カード画面(TUI)に入る
            isara -i ファイル.sara     ファイルの定義を土台にして、カード画面に入る
            isara ファイル.sara        main の値を表示する
-           isara --core ファイル.sara 展開した Core を S式で表示する
+           isara --core ファイル.sara 展開した Core を sara の順で表示する
+           isara --core-sexp ファイル.sara  同じ Core を S式で(機械で比べる用)
 
    カード画面は、入力をノートのようにカードにして縦に並べる(tui.ml)。端末が要る。
    端末でなければ(パイプで繋いだときは)、1行ずつ読んで、飾りなしで同じ表を出す。 *)
@@ -10,11 +11,14 @@ let read_file path = In_channel.with_open_bin path In_channel.input_all
 
 (* ---- ファイルを走らせる ---- *)
 
-let run_file ~show_core path =
+let run_file ?(sexp = false) ~show_core path =
   let src = read_file path in
   try
     let defs = Front.compile src in
-    if show_core then List.iter (fun g -> print_endline (Core.group_to_string g)) defs
+    if show_core then
+      print_endline
+        (String.concat "\n\n"
+           (List.map (fun g -> if sexp then Core.group_to_string g else Show.group_to_sara g) defs))
     else
       let env = Core.run defs in
       match Core.Env.find_opt "main" env with
@@ -66,5 +70,6 @@ let () =
   | [] -> interactive ~load:None
   | [ "-i"; p ] -> interactive ~load:(Some p)
   | [ "--core"; p ] -> run_file ~show_core:true p
+  | [ "--core-sexp"; p ] -> run_file ~sexp:true ~show_core:true p
   | [ p ] when String.length p > 0 && p.[0] <> '-' -> run_file ~show_core:false p
   | _ -> prerr_endline "使い方: isara [-i ファイル.sara | [--core] ファイル.sara]"; exit 2

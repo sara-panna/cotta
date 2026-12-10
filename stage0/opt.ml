@@ -217,6 +217,17 @@ let case_of_case s0 (inner : arm list) (outer : arm list) : core option =
              inner ))
   end
 
+(* 枝が受けた値に、すぐ名前を付け直しているだけなら、枝で直接その名前で受ける
+   (Up(%b) |-> %b -> n |-> … は Up(n) |-> …)。Lam の引数も同じ *)
+let renamable (a : arm) =
+  is_made a.bind
+  && match a.body with Let (_, Var b, k) -> b = a.bind && not (S.mem b (fv k)) | _ -> false
+
+let rename_arm (a : arm) =
+  if renamable a then
+    match a.body with Let (x, _, k) -> { a with bind = x; body = k } | _ -> a
+  else a
+
 let step e =
   match e with
   | Var g -> (match std_value g with Some v -> rename [] v | None -> e)
@@ -230,6 +241,8 @@ let step e =
       Let (x, v, Switch (k, arms))
   | Switch (Switch (s0, inner), outer) ->
       (match case_of_case s0 inner outer with Some e' -> e' | None -> e)
+  | Switch (s, arms) when List.exists renamable arms -> Switch (s, List.map rename_arm arms)
+  | Lam (p, Let (x, Var p', k)) when is_made p && p = p' && not (S.mem p (fv k)) -> Lam (x, k)
   | Let (x, v, b) when is_made x ->
       let n, under = occ x b in
       let safe = S.is_empty (S.inter (fv v) (bound b)) && not (S.mem x (bound b)) in
