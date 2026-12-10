@@ -62,7 +62,7 @@ dune build
 - **署名のない関数**は、定義の頭の名前と、流れた値の型から作るヒント `(acc: List | _: List Int)` を出す。
 
 型の言葉と解決は `types.ml`(sara-lang の `types-and-stdlib.md` と `language-spec.md` に従う)。
-- 読める型: 型変数 `A`、リスト `A*`、関数 `A => B`(右につながる)、和 `A +| B`、束 `(A | B)` と `( kept: B* | dropped: C* )`、`()`、`Range Int` のような引数つきの型、`type` の宣言(構成子の型になる)。
+- 読める型: 型変数 `A`、リスト `A*`、関数 `A => B`(右につながる)、和 `A +| B`(`Up A +| Down B`、`u'A +| d'B` とも書ける。印があれば順序は自由)、束 `(A | B)` と `( kept: B* | dropped: C* )`、`()`、`Range Int` のような引数つきの型、`type` の宣言(構成子の型になる)。
 - 標準の署名(`keep`、`partition`、`join`、`concat` など)は `types.ml` の `std_source` に、仕様の表から写してある。実装が stage0 にまだないものもあるので、型は出ても実行は「定義されていません」になる。
 - 数の型(`Int`、`Float`、`Byte`、`I8`…)は、リテラルの幅が期待型で決まるので、たがいに合うものとして通す。
 - **2レールと分岐**(第3段):

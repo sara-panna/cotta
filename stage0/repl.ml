@@ -400,6 +400,9 @@ let terminated (src : string) : string =
 (* 定義として読めるか。読めたら新しい定義の文字列を返す *)
 let try_define (s : session) (src : string) : (string, string) result =
   let next = s.defs ^ "\n" ^ terminated src in
+  match (if is_signature src then Types.sig_error src else None) with
+  | Some m -> Error ("型が読めません: " ^ m)
+  | None ->
   match with_timeout s.limit (fun () -> ignore (Front.compile next)) with
   | () -> Ok next
   | exception Front.Compile_error m -> Error (strip_line m)

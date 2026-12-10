@@ -243,11 +243,55 @@ let rec ty_fun st =
   let a = ty_sum st in
   if is_p st "=>" then (advance st; TFun (a, ty_fun st)) else a
 
+(* A +| B は、二択(Up が A、Down が B)。
+   Up / Down(上 / 下、糖衣 u' / d')の印が付いた選択肢は、書いた順に依らず、その側に置く。
+   印のない選択肢は、Up が決まっていなければ左から Up 側、残りは Down 側。
+   Down 側に選択肢が 2 つ以上あるときは、今は右へ入れ子の二択として持つ(名前の集まりはまだ持てない) *)
 and ty_sum st =
-  let a = ty_app st in
-  if is_p st "+|" then (advance st; TSum (a, ty_sum st)) else a
+  let rec ops acc =
+    let a = ty_app st in
+    if is_p st "+|" then (advance st; ops (a :: acc)) else List.rev (a :: acc)
+  in
+  let side = function
+    | TCon (("Up" | "上"), [ x ]) -> `Up x
+    | TCon (("Down" | "下"), [ x ]) -> `Down x
+    | t -> `Plain t
+  in
+  let rec fold = function
+    | [] -> raise (Parse "+| の片側が空です")
+    | [ t ] -> t
+    | t :: tl -> TSum (t, fold tl)
+  in
+  match ops [] with
+  | [ t ] -> (match side t with `Plain t -> t | _ -> raise (Parse "Up / Down は +| の選択肢として書きます"))
+  | l ->
+    let ups = List.filter_map (fun t -> match side t with `Up x -> Some x | _ -> None) l in
+    let downs = List.filter_map (fun t -> match side t with `Down x -> Some x | _ -> None) l in
+    let plain = List.filter_map (fun t -> match side t with `Plain x -> Some x | _ -> None) l in
+    (match ups, downs with
+     | [], [] -> fold plain
+     | [ u ], _ -> TSum (u, fold (downs @ plain))
+     | [], _ -> TSum (fold plain, fold downs)
+     | _ -> raise (Parse "Up が 2 つあります"))
 
+(* 糖衣: u'T は Up T、d'T は Down T(X'Y は「X の Y」。std'nil と同じ読み) *)
 and ty_app st =
+  let prefixed w = String.length w >= 2 && (String.sub w 0 2 = "u'" || String.sub w 0 2 = "d'") in
+  match peek st with
+  | Some { k = Word; s = w; _ } when prefixed w ->
+    advance st;
+    let ctor = if w.[0] = 'u' then "Up" else "Down" in
+    let rest = String.sub w 2 (String.length w - 2) in
+    let inner =
+      if rest = "" then ty_post st
+      else begin
+        let a = ref (if st.is_var rest then TGen rest else TCon (rest, [])) in
+        while is_p st "*" do advance st; a := TList !a done;
+        !a
+      end
+    in
+    TCon (ctor, [ inner ])
+  | _ ->
   let head = ty_post st in
   match head with
   | TCon (n, []) ->
@@ -407,6 +451,16 @@ let read_sig env (toks : tok array) : env =
        if st.pos < Array.length st.toks then raise (Parse "型のあとに余りがあります");
        { env with sigs = (n, t) :: List.remove_assoc n env.sigs })
   | _ -> env
+
+(* 署名の文が読めるか。読めなければ理由を返す(REPL で、入れたときに見せる) *)
+let sig_error (src : string) : string option =
+  let toks = tokenize src in
+  List.find_map
+    (fun (lo, hi) ->
+      let st = sub_toks toks lo hi in
+      if Array.length st = 0 then None
+      else try ignore (read_sig empty st); None with Parse m -> Some m)
+    (statements toks)
 
 (* ソースの文字列から、署名と type の宣言を読み足す。読めない文は飛ばす *)
 let add_source (env : env) (src : string) : env =
