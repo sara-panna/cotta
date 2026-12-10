@@ -1082,7 +1082,7 @@ let run_items ?(pending_ok = false) ~is_std scope items =
                  if List.mem_assoc d.dname !got then error d.line (d.dname ^ " は定義済みです");
                  let inner = List.fold_left (fun s n -> Names.add n s) scope names in
                  let args, _ = arguments d in
-                 if args = [] then error d.line (d.dname ^ " は rec の組の仲間なので、関数として定義します");
+                 if args = [] && (match d.rhs with Box (true, _, _) -> false | _ -> true) then error d.line (d.dname ^ " は rec の組の仲間なので、関数として定義します");
                  let one = lower_single inner false d in
                  got := (d.dname, List.hd one.Core.defs) :: !got;
                  if List.for_all (fun n -> List.mem_assoc n !got) names then begin

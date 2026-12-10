@@ -71,7 +71,7 @@ for f in sara2c/tests/errors/*.sara; do
 done
 # 往復のテスト。--core で書き出した Core を、そのまま sara として実行して、元と同じ結果になること
 # (Core は sara の一部分)。ROUNDTRIP_SKIP は、まだ読めない形が残っているもの(stage0/TODO.md)
-ROUNDTRIP_SKIP="core_eval group_spread mutual mutual_ja names"
+ROUNDTRIP_SKIP=""
 for f in sara2c/tests/*.sara; do
   name=$(basename "$f" .sara)
   case " $ROUNDTRIP_SKIP " in *" $name "*) continue ;; esac

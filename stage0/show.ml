@@ -353,14 +353,24 @@ let def ~prefix { name; value } =
   let ind = match value with Lam _ -> 0 | _ -> 2 in
   add (join [ first ] (block ~ind ~col:(len first) value)) ";"
 
-(* rec の組: 仲間が 1 つなら rec name := …;、2 つ以上なら rec a and b; と組を宣言してから 1 つずつ *)
-let group_to_sara { recursive; defs } =
+(* rec の組: 仲間が 1 つなら rec name := …;、2 つ以上なら rec a and b; と組を宣言してから 1 つずつ。
+   sigs は、利用者が書いたシグネチャ((名前の列, 文))。あれば定義の前にそのまま書き写す。
+   呼び合う組は、組のシグネチャ(rec a : 型 and b : 型;)を組の宣言に使う *)
+let group_to_sara ?(sigs = []) { recursive; defs } =
+  let sig_of names = List.find_map (fun (ns, text) -> if ns = names then Some text else None) sigs in
+  let with_sig ~prefix d =
+    match sig_of [ d.name ] with
+    | Some text -> (text :: def ~prefix d)
+    | None -> def ~prefix d
+  in
   let lines =
     match recursive, defs with
-    | true, [ d ] -> def ~prefix:"rec " d
+    | true, [ d ] -> with_sig ~prefix:"rec " d
     | true, ds ->
-        ("rec " ^ String.concat " and " (List.map (fun d -> d.name) ds) ^ ";")
-        :: List.concat (List.map (fun d -> "" :: def ~prefix:"" d) ds)
-    | false, ds -> List.concat (List.map (def ~prefix:"") ds)
+        (match sig_of (List.map (fun d -> d.name) ds) with
+         | Some text -> [ text ]
+         | None -> [ "rec " ^ String.concat " and " (List.map (fun d -> d.name) ds) ^ ";" ])
+        @ List.concat (List.map (fun d -> "" :: def ~prefix:"" d) ds)
+    | false, ds -> List.concat (List.map (with_sig ~prefix:"") ds)
   in
   String.concat "\n" lines

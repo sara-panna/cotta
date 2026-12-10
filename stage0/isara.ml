@@ -11,6 +11,46 @@ let read_file path = In_channel.with_open_bin path In_channel.input_all
 
 (* ---- ファイルを走らせる ---- *)
 
+(* 利用者のシグネチャを、書いたとおりに抜き出す。行の頭の「[rec] 名前 :」から ; まで。
+   (名前の列, 文)。名前の列は、先頭の名前と、and の後の名前。Core の書き出しで、定義の前に書き写す *)
+let signatures src =
+  let lines = String.split_on_char '\n' src in
+  let words s =
+    String.split_on_char ' ' (String.map (fun c -> if c = '\t' || c = '\n' then ' ' else c) s)
+    |> List.filter (( <> ) "")
+  in
+  let is_sig l =
+    l <> "" && l.[0] <> ' ' && l.[0] <> '\t' && l.[0] <> '('
+    && (match words l with
+        | "rec" :: _ :: ":" :: _ | "rec" :: _ :: ":=" :: _ -> List.nth (words l) 2 = ":"
+        | _ :: ":" :: _ -> true
+        | _ -> false)
+  in
+  let names stmt =
+    let rec go = function
+      | "and" :: n :: rest -> n :: go rest
+      | _ :: rest -> go rest
+      | [] -> []
+    in
+    match words stmt with
+    | "rec" :: n :: rest | n :: rest -> n :: go rest
+    | [] -> []
+  in
+  let rec collect acc cur = function
+    | [] -> List.rev acc
+    | l :: rest ->
+        (match cur with
+         | Some c ->
+             let c = c ^ "\n" ^ l in
+             if String.contains l ';' then collect ((names c, c) :: acc) None rest
+             else collect acc (Some c) rest
+         | None when is_sig l ->
+             if String.contains l ';' then collect ((names l, l) :: acc) None rest
+             else collect acc (Some l) rest
+         | None -> collect acc None rest)
+  in
+  collect [] None lines
+
 (* 利用者の type / typealias 宣言を、書いたとおりに抜き出す(行の頭から ; まで)。
    Core は和を番号で持つが、読み直すときに構成子の名前と番号を同じにするため、Core の前に置く *)
 let type_decls src =
@@ -41,7 +81,7 @@ let run_file ?(sexp = false) ~show_core path =
           else "(*# core #*)\n\n"
                ^ (match type_decls src with [] -> "" | ts -> String.concat "\n" ts ^ "\n\n"))
          ^ String.concat "\n\n"
-           (List.map (fun g -> if sexp then Core.group_to_string g else Show.group_to_sara g) defs))
+           (List.map (fun g -> if sexp then Core.group_to_string g else Show.group_to_sara ~sigs:(signatures src) g) defs))
     else
       let env = Core.run defs in
       match Core.Env.find_opt "main" env with
