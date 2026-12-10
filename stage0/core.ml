@@ -274,7 +274,7 @@ let choose arms vs =
    深い非末尾再帰でも OS のスタックあふれ(Stack_overflow や SIGSEGV)にならない。
    スタックの深さの上限は、ランタイム自身が決めて、超えたら自分のエラーで止まる。
    末尾の位置(Let の続き、Switch の枝、関数の本体)は継続を積まないので、末尾再帰は今までどおり深くならない *)
-let max_depth = 1_000_000
+let max_depth = ref 1_000_000   (* 差分テスト(coredata.ml)は小さくする *)
 
 (* 継続: 値が1つ返ってきたら、次に何をするか *)
 type frame =
@@ -300,7 +300,7 @@ let exec (start : start) : value =
   let depth = ref 0 in
   let push f =
     incr depth;
-    if !depth > max_depth then fail "スタックがあふれました";
+    if !depth > !max_depth then fail "スタックがあふれました";
     stack := f :: !stack
   in
   let rec go env = function

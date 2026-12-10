@@ -87,6 +87,8 @@ let fault msg =
   in
   match msg with
   | "0 で割りました" -> Some (bare "Fault" "DivByZero")
+  | "整数があふれました" -> Some (bare "Fault" "Overflow")
+  | "スタックがあふれました" -> Some (bare "Fault" "StackOverflow")
   | "関数は比べられません" -> Some (bare "Fault" "CompareFunction")
   | "(:) の残りがリストではありません" -> Some (bare "Fault" "ConsNotList")
   | "(:)? はリストにだけ聞けます" -> Some (bare "Fault" "UnconsNotList")
@@ -112,10 +114,15 @@ let fault msg =
 let up v = "(" ^ v ^ " -> inU)"
 let down f = "(" ^ f ^ " -> inD)"
 
+(* 差分テストのスタックの深さの上限。core_eval.sara は sara の上で動くので、
+   core.ml の 1000000 までは届かない(届く前に、外の sara のスタックがあふれる) *)
+let limit = 10_000
+
 (* プログラムの Core と、core.ml で動かした結果(want)を、sara の定義として書き出す。
-   比べられないとき(結果が関数を含む、あふれなど core_eval.sara がまだ見ていない失敗)は None *)
+   比べられないとき(結果が関数を含むなど)は None *)
 let differential groups =
   let want =
+    max_depth := limit;
     try
       let env = run groups in
       match Env.find_opt "main" env with
@@ -129,6 +136,6 @@ let differential groups =
     (fun w ->
       "prog : Group*;\nprog := " ^ program groups ^ ";\n\n"
       ^ "want : u'Value +| d'Fault;\nwant := " ^ w ^ ";\n\n"
-      ^ "got := prog -> run?;\n\n"
+      ^ "got := prog -> run? " ^ string_of_int limit ^ ";\n\n"
       ^ "main := got -> g |-> { (g = want)? -> \"同じ\" ; else -> \"違う\" };\n")
     want
