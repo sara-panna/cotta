@@ -1,6 +1,6 @@
-# sara2typst(さらさら記法 → Typst)
+# sara2typst(sara → Typst)
 
-さらさら記法の1次元テキストを、紙面記法(2次元)の形で Typst に清書する変換器です(OCaml 製)。
+sara の1次元テキストを、紙面記法(2次元)の形で Typst に清書する変換器です(OCaml 製)。
 [sara-lang の「Transformer」](https://github.com/sara-panna/sara-lang) の1つで、元の表記を保ったまま Typst へ書き出します。
 stage0 とは独立していて、現行仕様(`fn`、`->?`、`where`、`[ ]`、`*[ ]`、`/[ ]`、`∈`、`f"..."` など)を読みます。
 

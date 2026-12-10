@@ -1,4 +1,4 @@
-; sara2typst: さらさら記法 → Typst(紙面記法の清書)。プレリュード prelude.typ は実行ファイルに埋め込む。
+; sara2typst: sara → Typst(紙面記法の清書)。プレリュード prelude.typ は実行ファイルに埋め込む。
 (rule
  (targets prelude.ml)
  (deps prelude.typ)

@@ -1,4 +1,4 @@
-; stage0: さらさら記法の最小処理系(字句・構文 → Core → インタプリタ)
+; stage0: sara の最小処理系(字句・構文 → Core → インタプリタ)
 ; 標準(prelude.sara)は、ソースの文字列として実行ファイルに埋め込む
 (rule
  (targets stdsrc.ml)
