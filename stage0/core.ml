@@ -8,6 +8,8 @@
    - 比較の演算は Up () か Down () を返す
    - 和を受けて、構成子ごとに枝を分けるのは Switch だけ(s -> { A |-> a ; B |-> b })。
      タグは、和の中の構成子の位置で、1 始まり(Up = 1, Down = 2)。
+     構成子の正体は(和の番号, タグ)の組。枝も和の番号を持ち、両方が合う枝を選ぶ
+     (色.Red と 形.Circle はどちらもタグ 1 だが、取り違えない)。
      左上を原点にして、右へ、下へ増える。0 はどのタグでもない。
      rec の組(相互再帰)の「どの仲間か」も、仲間の和に対する Switch で選ぶ *)
 
@@ -34,7 +36,8 @@ type core =
   | Prim of prim * core list
 
 (* name は構成子の名前(Up、Down、組の仲間の名前など)。読み手向けの札で、評価には使わない *)
-and arm = { tag : int; name : string; bind : string; body : core }
+and arm = { sum : int; tag : int; name : string; bind : string; body : core }
+(* sum: 和の番号(Inject と同じ)。rec の組の仲間の和は 0 *)
 
 type def = { name : string; value : core }
 
@@ -86,8 +89,8 @@ let rec to_sexp = function
   | Prim (p, args) ->
       node "prim" (Atom (prim_name p) :: List.map to_sexp args)
 
-and arm_to_sexp { tag; name; bind; body } =
-  List [ num tag; Atom name; Atom bind; to_sexp body ]
+and arm_to_sexp { sum; tag; name; bind; body } =
+  List [ num sum; num tag; Atom name; Atom bind; to_sexp body ]
 
 (* 短い式は1行、長い式は折り返して字下げする *)
 let rec flat = function
@@ -166,44 +169,92 @@ let prim p args =
   | (Add | Sub | Mul | Div | Mod), [ VInt a; VInt b ] -> VInt (arith p a b)
   | _ -> fail ("演算の引数が合いません: " ^ prim_name p)
 
-let rec eval env = function
-  | Var x ->
-      (match Env.find_opt x env with
-       | Some v -> v
-       | None -> fail ("未定義の名前: " ^ x))
-  | Let (x, v, k) ->
-      let v = eval env v in
-      eval (Env.add x v env) k
-  | App (f, a) ->
-      let f = eval env f in
-      let a = eval env a in
-      apply f a
-  | Unit -> VUnit
-  | Tuple xs -> VTuple (Array.of_list (List.map (eval env) xs))
-  | Inject (s, t, p) -> VInject (s, t, eval env p)
-  | Switch (s, arms) ->
-      (match eval env s with
-       | VInject (_, t, payload) ->
-           (match List.find_opt (fun a -> a.tag = t) arms with
-            | Some a -> eval (Env.add a.bind payload env) a.body
-            | None -> fail "合う枝がありません")
-       | _ -> fail "タグのない値は分岐できません")
-  | Proj (i, t) ->
-      (match eval env t with
-       | VTuple xs when i >= 1 && i <= Array.length xs -> xs.(i - 1)
-       | _ -> fail "射影できません")
-  | Lam (x, b) -> VFun (None, x, b, env)
-  | Rec (self, x, b) -> VFun (Some self, x, b, env)
-  | Const (Int n) -> VInt n
-  | Const (Str s) -> VStr s
-  | Prim (p, args) -> prim p (List.map (eval env) args)
+(* 評価は、継続のスタックをヒープに持つ機械(CEK マシン)で行う。
+   OCaml のスタックは使わない(go / ret / call は互いに末尾で呼び合うだけ)ので、
+   深い非末尾再帰でも OS のスタックあふれ(Stack_overflow や SIGSEGV)にならない。
+   スタックの深さの上限は、ランタイム自身が決めて、超えたら自分のエラーで止まる。
+   末尾の位置(Let の続き、Switch の枝、関数の本体)は継続を積まないので、末尾再帰は今までどおり深くならない *)
+let max_depth = 1_000_000
 
-and apply f a =
-  match f with
-  | VFun (self, x, body, env) ->
-      let env = match self with Some n -> Env.add n f env | None -> env in
-      eval (Env.add x a env) body
-  | _ -> fail "関数でない値を呼びました"
+(* 継続: 値が1つ返ってきたら、次に何をするか *)
+type frame =
+  | KLet of string * core * value Env.t                    (* 値に名前を付けて、続きを評価する *)
+  | KArg of core * value Env.t                             (* 関数が返った。次は引数を評価する *)
+  | KCall of value                                         (* 引数が返った。関数を呼ぶ *)
+  | KTuple of value list * core list * value Env.t         (* 評価済み(逆順)と、残り *)
+  | KInject of int * int
+  | KSwitch of arm list * value Env.t
+  | KProj of int
+  | KPrim of prim * value list * core list * value Env.t   (* 評価済みの引数(逆順)と、残り *)
+
+type start = Eval of value Env.t * core | Call of value * value
+
+let exec (start : start) : value =
+  let stack = ref [] in
+  let depth = ref 0 in
+  let push f =
+    incr depth;
+    if !depth > max_depth then fail "スタックがあふれました";
+    stack := f :: !stack
+  in
+  let rec go env = function
+    | Var x ->
+        (match Env.find_opt x env with
+         | Some v -> ret v
+         | None -> fail ("未定義の名前: " ^ x))
+    | Let (x, v, k) -> push (KLet (x, k, env)); go env v
+    | App (f, a) -> push (KArg (a, env)); go env f
+    | Unit -> ret VUnit
+    | Tuple [] -> ret (VTuple [||])
+    | Tuple (x :: xs) -> push (KTuple ([], xs, env)); go env x
+    | Inject (s, t, p) -> push (KInject (s, t)); go env p
+    | Switch (s, arms) -> push (KSwitch (arms, env)); go env s
+    | Proj (i, t) -> push (KProj i); go env t
+    | Lam (x, b) -> ret (VFun (None, x, b, env))
+    | Rec (self, x, b) -> ret (VFun (Some self, x, b, env))
+    | Const (Int n) -> ret (VInt n)
+    | Const (Str s) -> ret (VStr s)
+    | Prim (p, []) -> ret (prim p [])
+    | Prim (p, x :: xs) -> push (KPrim (p, [], xs, env)); go env x
+  and ret v =
+    match !stack with
+    | [] -> v
+    | f :: rest ->
+        stack := rest;
+        decr depth;
+        (match f with
+         | KLet (x, k, env) -> go (Env.add x v env) k
+         | KArg (a, env) -> push (KCall v); go env a
+         | KCall fv -> call fv v
+         | KTuple (done_, [], _) -> ret (VTuple (Array.of_list (List.rev (v :: done_))))
+         | KTuple (done_, x :: xs, env) -> push (KTuple (v :: done_, xs, env)); go env x
+         | KInject (s, t) -> ret (VInject (s, t, v))
+         | KSwitch (arms, env) ->
+             (match v with
+              | VInject (s, t, payload) ->
+                  (match List.find_opt (fun a -> a.tag = t) arms with
+                   | Some a when a.sum = s -> go (Env.add a.bind payload env) a.body
+                   | _ -> fail "合う枝がありません")
+              | _ -> fail "タグのない値は分岐できません")
+         | KProj i ->
+             (match v with
+              | VTuple xs when i >= 1 && i <= Array.length xs -> ret xs.(i - 1)
+              | _ -> fail "射影できません")
+         | KPrim (p, done_, [], _) -> ret (prim p (List.rev (v :: done_)))
+         | KPrim (p, done_, x :: xs, env) -> push (KPrim (p, v :: done_, xs, env)); go env x)
+  and call f a =
+    match f with
+    | VFun (self, x, body, env) ->
+        let env = match self with Some n -> Env.add n f env | None -> env in
+        go (Env.add x a env) body
+    | _ -> fail "関数でない値を呼びました"
+  in
+  match start with
+  | Eval (env, e) -> go env e
+  | Call (f, a) -> call f a
+
+let eval env e = exec (Eval (env, e))
+let apply f a = exec (Call (f, a))
 
 (* 定義を上から順に評価して、名前の表を作る *)
 let run (defs : def list) =

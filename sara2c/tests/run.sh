@@ -5,8 +5,6 @@
 #     sara2c で C23 に変換して gcc / clang でビルドした結果を比べる(標準出力・エラー出力・終了コード)。
 #   - 正常終了するものは PN_STATS=1 で live=0(メモリを残さない)も確かめる。
 #   - errors/*.sara はコンパイルエラーのテスト(下を参照)。コンパイラに依らないので 1 回だけ実行する。
-#   - err_stack.sara だけは、インタプリタ側が OCaml のスタックあふれでセグフォルトするので、
-#     期待する出力を直接書いてある。
 cd "$(dirname "$0")/../.." || exit 2
 ISARA=_build/default/stage0/isara.exe
 S2C=_build/default/sara2c/sara2c.exe
@@ -17,11 +15,7 @@ for cc in ${CCS:-gcc clang}; do
   command -v "$cc" >/dev/null 2>&1 || { echo "skip: $cc がありません"; continue; }
   for f in sara2c/tests/*.sara; do
     name=$(basename "$f" .sara)
-    if [ "$name" = err_stack ]; then
-      want_out=""; want_err="実行時エラー: スタックがあふれました"; want_code=1
-    else
-      want_out=$("$ISARA" "$f" 2>"$TMP/ie"); want_code=$?; want_err=$(cat "$TMP/ie")
-    fi
+    want_out=$("$ISARA" "$f" 2>"$TMP/ie"); want_code=$?; want_err=$(cat "$TMP/ie")
     if ! "$S2C" "$f" -o "$TMP/$name.c" 2>"$TMP/ce"; then
       echo "FAIL [$cc] $name: sara2c が失敗: $(cat "$TMP/ce")"; bad=$((bad+1)); continue
     fi

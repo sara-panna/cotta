@@ -61,7 +61,7 @@ struct pn_obj {
   uint32_t rc;
   enum pn_kind kind;
   uint8_t tag;   /* PN_INJECT: タグ(その和の中の位置) */
-  uint8_t sum;   /* PN_INJECT: 和の番号(表示用の札。分岐には使わない) */
+  uint8_t sum;   /* PN_INJECT: 和の番号。構成子の正体は(和の番号, タグ)。分岐でも確かめる */
   uint32_t n;    /* PN_TUPLE / PN_INJECT / PN_FUN: f の個数。PN_STR: バイト数 */
   union {
     int64_t i;   /* PN_INT */
@@ -201,6 +201,13 @@ PN_API inline const char *pn_str_data(pn_val v) { return (const char *)v->f; }
 PN_API inline uint8_t pn_tag(pn_val v) {
   if (v->kind != PN_INJECT) pn_fail("タグのない値は分岐できません");
   return v->tag;
+}
+
+/* 分岐の前に、値がその和の構成子かを確かめる。色.Red と 形.Circle はどちらもタグ 1 なので、
+   和の番号を見ないと別の型の値で別の枝が動いてしまう */
+PN_API inline void pn_check_sum(pn_val v, uint8_t sum) {
+  if (v->kind != PN_INJECT) pn_fail("タグのない値は分岐できません");
+  if (v->sum != sum) pn_fail("合う枝がありません");
 }
 
 /* 借用。タグを持つ値 v が drop される前に dup すること */

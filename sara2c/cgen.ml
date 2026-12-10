@@ -307,6 +307,10 @@ and switch g fc env ~tail s arms : string =
         let tg = Printf.sprintf "pn_tag(%s)" ts in
         (Printf.sprintf "%s == %s" (tag_label tag1) tg, tg, Printf.sprintf "pn_payload(%s)" ts, Some ts)
   in
+  (* 構成子の正体は(和の番号, タグ)。比較を直接分けるとき(scrut が None)は、和は決まっている *)
+  (match scrut, arms with
+   | Some ts, a :: _ -> emit fc "pn_check_sum(%s, %d);" ts a.sum
+   | _ -> ());
   let r = fresh g "r" in
   if not tail then emit fc "pn_val %s = nullptr;" r;
   (* 1つの枝の中身。switch では末尾に break が要る *)

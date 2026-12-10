@@ -709,9 +709,9 @@ and stage scope x line = function
       std_call (if flat then "try_flat" else "try_lift") [ Var x; Lam (Opt.fresh "u", f) ]
   | Branch arms ->
       (* 枝の名前(Up(h | t))は、パース時に Recv(名前を受ける段)に書き換えてあるので、ここでは本体だけ *)
-      let arm tag name ({ body; _ } : branch_arm) =
+      let arm sum tag name ({ body; _ } : branch_arm) =
         let payload = fresh "b" in
-        { tag; name; bind = payload; body = lower scope (Some payload) line body }
+        { sum; tag; name; bind = payload; body = lower scope (Some payload) line body }
       in
       (* 枝の名前を表で引く。同じ和の構成子が、1つずつ全部そろっていること *)
       let cands =
@@ -776,7 +776,7 @@ and stage scope x line = function
           if not (List.exists (fun ((c : Prelude.ctor), _, _) -> c.ctag = m.ctag) resolved) then
             error line (m.cname ^ " の枝がありません"))
         (Prelude.members sum);
-      Switch (Var x, List.map (fun ((c : Prelude.ctor), _, a) -> arm c.ctag c.cname a) resolved)
+      Switch (Var x, List.map (fun ((c : Prelude.ctor), _, a) -> arm c.csumid c.ctag c.cname a) resolved)
   | Cond (test, l) ->
       if not (uses_input test) then error l ("条件の中で _ を使っていません。x -> (_ = 0)? のように調べる値を流すか、"
                  ^ "{ (x = 0)? -> ... ; else -> ... } のガードを使ってください");
@@ -857,7 +857,7 @@ let lower_group scope (ds : definition list) : Core.def list =
           Let (m.dname, wrapper j mm, k))
         (List.mapi (fun j m -> (j, m)) members) body
     in
-    { tag = i + 1; name = d.dname; bind = payload; body }
+    { sum = 0; tag = i + 1; name = d.dname; bind = payload; body }
   in
   let merged =
     Rec (group, param, Switch (Var param, List.mapi arm members))
