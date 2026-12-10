@@ -5,6 +5,7 @@
            isara --core-sexp ファイル.sara  同じ Core を S式で(機械で比べる用)
            isara --core-data ファイル.sara  Core と core.ml で動かした結果を、core_eval.sara のデータとして
                                             (差分テスト用。比べられないときは何も書かず、終了コード 3)
+           isara --check-data ファイル.sara Core、シグネチャ、構成子の表と ccheck.ml の結果を、core/check.sara のデータとして
 
    カード画面は、入力をノートのようにカードにして縦に並べる(tui.ml)。端末が要る。
    端末でなければ(パイプで繋いだときは)、1行ずつ読んで、飾りなしで同じ表を出す。 *)
@@ -136,6 +137,11 @@ let () =
   | [ "-i"; p ] -> interactive ~load:(Some p)
   | [ "--core"; p ] -> run_file ~show_core:true p
   | [ "--core-sexp"; p ] -> run_file ~sexp:true ~show_core:true p
+  | [ "--check-data"; p ] ->
+      let src = read_file p in
+      (match Front.compile ~core_check:false src with
+       | defs -> (match Checkdata.differential src defs with Some s -> print_string s | None -> exit 3)
+       | exception Front.Compile_error m -> prerr_endline ("コンパイルエラー: " ^ m); exit 1)
   | [ "--core-data"; p ] ->
       (match Front.compile (read_file p) with
        | defs -> (match Coredata.differential defs with Some s -> print_string s | None -> exit 3)

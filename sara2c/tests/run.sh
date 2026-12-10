@@ -120,5 +120,35 @@ if [ -f "$SARALIB/eval/core_eval.sara" ]; then
 else
   echo "skip: [差分] saralib-std がありません($SARALIB)"
 fi
+# 検査の差分のテスト。同じ Core とシグネチャを、ccheck.ml と、その正本 core/check.sara(saralib-std)の両方で検査して、
+# 結果(通るか、どの定義で何が見つかったか)が同じこと。isara --check-data が、Core と表と ccheck.ml の結果を書き出す。
+# 型の検査の前の段で止まるもの(コンパイルエラー)は、検査まで届かないので数えない。
+if [ -f "$SARALIB/core/check.sara" ]; then
+  # sara にはまだモジュールがないので、Core の型は eval/core_eval.sara と core/check.sara の両方に書いてある。同じかを確かめる
+  core_types() { sed -n '/^(\* ---- Core の形/,/^type Group := /p' "$1"; }
+  if [ "$(core_types "$SARALIB/eval/core_eval.sara")" = "$(core_types "$SARALIB/core/check.sara")" ]; then
+    ok=$((ok+1)); echo "ok   [Core の型] eval/core_eval.sara と core/check.sara で同じ"
+  else
+    bad=$((bad+1)); echo "FAIL [Core の型] eval/core_eval.sara と core/check.sara で違います"
+  fi
+  sed '/^(\* ---- 試し/,$d' "$SARALIB/core/check.sara" >"$TMP/ck.sara"
+  for f in sara2c/tests/*.sara sara2c/tests/errors/*.sara; do
+    name=${f#sara2c/tests/}; name=${name%.sara}
+    "$ISARA" --check-data "$f" >"$TMP/cdata.sara" 2>/dev/null; code=$?
+    [ "$code" = 1 ] && continue
+    if [ "$code" = 3 ]; then echo "skip [検査の差分] $name: 比べられない結果"; continue; fi
+    cat "$TMP/ck.sara" "$TMP/cdata.sara" >"$TMP/cdiff.sara"
+    got=$("$ISARA" "$TMP/cdiff.sara" 2>&1)
+    if [ "$got" = 'main = "同じ"' ]; then ok=$((ok+1)); echo "ok   [検査の差分] $name"
+    else
+      bad=$((bad+1)); echo "FAIL [検査の差分] $name: $got"
+      sed 's/^main := .*/main := (testGot | testWant);/' "$TMP/cdata.sara" >"$TMP/cdata2.sara"
+      cat "$TMP/ck.sara" "$TMP/cdata2.sara" >"$TMP/cdiff.sara"
+      echo "   (check.sara | ccheck.ml): $("$ISARA" "$TMP/cdiff.sara" 2>&1)"
+    fi
+  done
+else
+  echo "skip: [検査の差分] saralib-std がありません($SARALIB)"
+fi
 echo "$ok passed, $bad failed"
 [ $bad = 0 ]

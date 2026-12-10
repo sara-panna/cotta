@@ -213,6 +213,11 @@ REPL とファイル実行ができる。これを、sara そのもので書き�
 ## 順番(2026-12-10)
 
 1. sara のセルフホスト(sara2core の正本を sara で書く)。
+   - 済(2026-12-10): Core の型の検査の正本(saralib-std の core/check.sara)。ccheck.ml はその写し。
+     差分テスト [検査の差分]: `isara --check-data`(checkdata.ml)が Core、シグネチャ、構成子の表、ccheck.ml の結果を書き出す。
+     52 のプログラムで同じ。検査で見つかるエラーのテストを 4 つ足した(need_signature、less_type、proj_range、fn_needs_signature)。
+     まだ: 写し(ccheck.ml、types.ml)の下のレーンの並べ方を、文字列ではなく型の形にして、正本に合わせる。
+     まだ: 枝が足りない(MissingArm)と、型の決まらないもの(Unknown)は、その前の段(types.ml の検査)で止まるので、差分テストに出てこない。
 2. tsubaki2sara: nyanrus/tsubaki(Julia に似た言語)のプログラムを sara に変換して、std.lang の対応づけ(Alignment)の実力を見る。
 3. ほかの言語へ(下)。
 

@@ -1110,7 +1110,7 @@ let run_items ?(pending_ok = false) ~is_std scope items =
 
 (* check: シグネチャを頼りに、定義の型を検査する(Types.check_source)。REPL で式を評価するときは false
    (REPL は値と型のヒントを並べて見せるので、型が合わなくても値を出す) *)
-let compile ?(check = true) ?(pending_ok = false) (src : string) : Core.group list =
+let compile ?(check = true) ?(core_check = true) ?(pending_ok = false) (src : string) : Core.group list =
   (* 標準を先に読んで、構成子と定義を登録する。そのあとで利用者のソースを読む
      (標準の中の Up / Down は、利用者の type より先に決まる) *)
   Prelude.reset ();
@@ -1147,7 +1147,7 @@ let compile ?(check = true) ?(pending_ok = false) (src : string) : Core.group li
   in
   (* Core は型の検査を必要とする(sara-lang の core-and-execution-model.md「Core の型」)。
      どのプログラムも、Core にしたあとで、わからないものを通さずに確かめる *)
-  (if check then
+  (if check && core_check then
      match Ccheck.check_groups ~strict:true src out with
      | Some (l, m) -> error l m
      | None -> ());
