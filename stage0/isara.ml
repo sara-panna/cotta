@@ -17,7 +17,7 @@ let run_file ?(sexp = false) ~show_core path =
     let defs = Front.compile src in
     if show_core then
       print_endline
-        (String.concat "\n\n"
+        ((if sexp then "" else "(*# core #*)\n\n") ^ String.concat "\n\n"
            (List.map (fun g -> if sexp then Core.group_to_string g else Show.group_to_sara g) defs))
     else
       let env = Core.run defs in

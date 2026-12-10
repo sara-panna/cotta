@@ -37,6 +37,9 @@ let lex (src : string) : (token * int) array =
     !i + k <= n && String.sub src !i k = s
   in
   let push t = out := (t, !line) :: !out in
+  (* (*# core #*): コンパイラが書いた Core の印。コードより前にだけ置ける。
+     この印があると、コンパイラの付けた名前(%in など)を読める *)
+  let core = ref false in
   (* i バイト目の字(UTF-8)を読む: (コードポイント, バイト数, 正しい UTF-8 か) *)
   let decode i =
     let d = String.get_utf_8_uchar src i in
@@ -46,6 +49,19 @@ let lex (src : string) : (token * int) array =
     let c = src.[!i] in
     if c = '\n' then (incr line; incr i)
     else if c = ' ' || c = '\t' || c = '\r' then incr i
+    else if starts "(*#" then begin
+      let l0 = !line and j0 = !i + 3 in
+      while !i < n && not (starts "#*)") do
+        if src.[!i] = '\n' then incr line;
+        incr i
+      done;
+      if !i >= n then error l0 "(*# が #*) で閉じていません";
+      let word = String.trim (String.sub src j0 (!i - j0)) in
+      i := !i + 3;
+      if !out <> [] then error l0 "印(core など)は、ファイルの先頭(コードより前)に置きます";
+      if word = "core" then core := true
+      else error l0 ("知らない印です: " ^ word)
+    end
     else if starts "(*" then begin
       i := !i + 2;
       while !i < n && not (starts "*)") do
@@ -75,6 +91,20 @@ let lex (src : string) : (token * int) array =
       push (NAME (String.sub src !i (!j - !i)));
       i := !j
     end
+    else if !core && c = '%' && !i + 1 < n
+            && (let cp, _, ok = decode (!i + 1) in ok && Unicode_ident.is_start cp) then begin
+      (* (*# core #*) のあるファイルでは、% で始まる名前(コンパイラの付けた名前)を読む *)
+      let j = ref (!i + 1) in
+      let go = ref true in
+      while !go && !j < n do
+        let cp, len, ok = decode !j in
+        if ok && Unicode_ident.is_continue cp then j := !j + len else go := false
+      done;
+      push (NAME (String.sub src !i (!j - !i)));
+      i := !j
+    end
+    else if c = '%' && not !core then
+      error !line "% で始まる名前は、コンパイラが付けた名前です。ファイルの先頭に core の印があるときだけ書けます"
     else if c >= '0' && c <= '9' then begin
       let j = ref !i in
       while !j < n && ((src.[!j] >= '0' && src.[!j] <= '9') || src.[!j] = '_') do
