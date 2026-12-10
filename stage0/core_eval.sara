@@ -11,7 +11,7 @@
    この版は、Overflow(整数のあふれ)をまだ見ていない *)
 
 type Core := CVar Str +| CLet (Str | Core | Core) +| CApp (Core | Core)
-           +| CTuple Core* +| CInj (Int | Core) +| CSwitch (Core | Core*)
+           +| CTuple Core* +| CInj (Int | Core) +| CSwitch (Core | (Int | Str | Core)*)
            +| CProj (Int | Core) +| CLam (Str | Core) +| CRec (Str | Str | Core)
            +| CInt Int +| CStr Str
            +| CArith (Arith | Core | Core) +| CCmp (Cmp | Core | Core);
@@ -46,21 +46,25 @@ outOfRange := () -> Fault.OutOfRange -> inD;
 divByZero := () -> Fault.DivByZero -> inD;
 
 (* 環境を延ばす *)
+extend : Str => Value => Env => Env;
 extend x v := _ -> (x | v | _) -> Env.EnvBind;
 
 (* 環境を引く *)
+lookup? : Str => Env => u'Value +| d'Fault;
 rec lookup? name := _ -> {
   EnvBind(k | v | t) |-> { (k = name)? -> v -> inU ; else -> t -> lookup? name } ;
   EnvNil |-> name -> Fault.Unbound -> inD
 };
 
 (* i 番目(1 始まり) *)
+nthIn? : Int => A* => u'A +| d'Fault;
 rec nthIn? i := _ -> (:)? -> {
   Up(h | t) |-> { (i = 1)? -> h -> inU ; else -> t -> nthIn? (i - 1) } ;
   Down |-> outOfRange
 };
 
 (* Switch の枝を、タグで探す。枝は (タグ | 束縛する名前 | 本体)。見つかれば (名前 | 本体) *)
+findArm? : Int => (Int | Str | Core)* => u'(Str | Core) +| d'Fault;
 rec findArm? tag := _ -> (:)? -> {
   Up(a | rest) |-> a -> (t | b | body) |-> { (t = tag)? -> (b | body) -> inU ; else -> rest -> findArm? tag } ;
   Down |-> tag -> Fault.NoArm -> inD
@@ -71,11 +75,13 @@ yes := (1 | unitValue) -> Value.VInj;
 no := (2 | unitValue) -> Value.VInj;
 
 (* 値から Int / Str を取り出す。型が違えば Down *)
+asInt? : Value => u'Int +| d'Fault;
 asInt? := _ -> {
   VInt(n) |-> n -> inU ;
   VStr |-> notInteger ; VTuple |-> notInteger ;
   VInj |-> notInteger ; VFun |-> notInteger ; VRec |-> notInteger
 };
+asStr? : Value => u'Str +| d'Fault;
 asStr? := _ -> {
   VStr(s) |-> s -> inU ;
   VInt |-> notString ; VTuple |-> notString ;
@@ -83,6 +89,7 @@ asStr? := _ -> {
 };
 
 (* 整数の計算。(m | n) を受けて、演算 op を行う *)
+calc? : Arith => Int => Int => u'Value +| d'Fault;
 calc? op m := _ -> (n) |-> op -> {
   Add |-> m + n -> Value.VInt -> inU ;
   Sub |-> m - n -> Value.VInt -> inU ;
@@ -91,27 +98,40 @@ calc? op m := _ -> (n) |-> op -> {
   Mod |-> { (n = 0)? -> divByZero ; else -> m mod n -> Value.VInt -> inU }
 };
 
+thenInt? : Arith => Value => Int => u'Value +| d'Fault;
 thenInt? op y := _ -> (m) |-> y -> asInt? ->? calc? op m;
 
+arith? : Arith => (Value | Value) => u'Value +| d'Fault;
 arith? op := _ -> (x | y) |-> x -> asInt? ->? thenInt? op y;
 
 (* 比較。Int どうし、Str どうしだけ比べられる *)
-order op m := _ -> (n) |-> op -> {
+orderInt : Cmp => Int => Int => Value;
+orderInt op m := _ -> (n) |-> op -> {
+  Eq |-> { (m = n)? -> yes ; else -> no } ;
+  Lt |-> { (m < n)? -> yes ; else -> no }
+};
+orderStr : Cmp => Str => Str => Value;
+orderStr op m := _ -> (n) |-> op -> {
   Eq |-> { (m = n)? -> yes ; else -> no } ;
   Lt |-> { (m < n)? -> yes ; else -> no }
 };
 
+compare? : Cmp => (Value | Value) => u'Value +| d'Fault;
 compare? op := _ -> (x | y) |-> x -> {
-  VInt(m) |-> y -> asInt? ->? order op m ;
-  VStr(s) |-> y -> asStr? ->? order op s ;
+  VInt(m) |-> y -> asInt? ->? orderInt op m ;
+  VStr(s) |-> y -> asStr? ->? orderStr op s ;
   VTuple |-> mismatch ; VInj |-> mismatch ; VFun |-> mismatch ; VRec |-> mismatch
 };
 
 (* 値の組み立て(失敗しないので ? なし。->? の後ろに置くと、結果が Up で包まれる) *)
+cons : A => A* => A*;
 cons h := _ -> (h | _) -> (:);
+tagged : Int => Value => Value;
 tagged t := _ -> (t | _) -> Value.VInj;
+pairWith : A => B => (A | B);
 pairWith x := _ -> (x | _);
 
+proj? : Int => Value => u'Value +| d'Fault;
 proj? i := _ -> {
   VTuple(xs) |-> xs -> nthIn? i ;
   VInt |-> notTuple ; VStr |-> notTuple ;
@@ -126,7 +146,7 @@ and consRest? : Core* => Env => Value => u'Value* +| d'Fault
 and bindThen? : Str => Core => Env => Value => u'Value +| d'Fault
 and applyTo? : Core => Env => Value => u'Value +| d'Fault
 and apply? : Value => Value => u'Value +| d'Fault
-and chooseArm? : Core* => Env => Value => u'Value +| d'Fault
+and chooseArm? : (Int | Str | Core)* => Env => Value => u'Value +| d'Fault
 and enterArm? : Env => Value => (Str | Core) => u'Value +| d'Fault
 and withRight? : Core => Env => Value => u'(Value | Value) +| d'Fault;
 
@@ -168,15 +188,25 @@ withRight? b env := _ -> (x) |-> b -> eval? env ->? pairWith x;
 
 (* ---- 試し: Core の木を手で組む ---- *)
 
+cvar : Str => Core;
 cvar x := x -> Core.CVar;
+cint : Int => Core;
 cint n := n -> Core.CInt;
+cstr : Str => Core;
 cstr s := s -> Core.CStr;
+capp : Core => Core => Core;
 capp f a := (f | a) -> Core.CApp;
+clet : Str => Core => Core => Core;
 clet x v k := (x | v | k) -> Core.CLet;
+crec : Str => Str => Core => Core;
 crec f x b := (f | x | b) -> Core.CRec;
+cswitch : Core => (Int | Str | Core)* => Core;
 cswitch s arms := (s | arms) -> Core.CSwitch;
+carith : Arith => Core => Core => Core;
 carith op a b := (op | a | b) -> Core.CArith;
+ccmp : Cmp => Core => Core => Core;
 ccmp op a b := (op | a | b) -> Core.CCmp;
+arm : Int => Str => Core => (Int | Str | Core);
 arm tag b body := (tag | b | body);
 
 (* 演算は、構成子を値にしたもの(構成子そのままだと関数になる) *)

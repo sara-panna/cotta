@@ -1145,12 +1145,10 @@ let compile ?(check = true) ?(pending_ok = false) (src : string) : Core.group li
             g.defs })
     defs
   in
-  (* (*# core #*) のファイルは、Core の木をシグネチャで確かめる(Ccheck)。
-     ふつうのファイルでも SARA_CCHECK=1 なら確かめる(試し) *)
-  (* SARA_CCHECK=strict なら、ふつうのファイルも Core と同じ厳しさで(試し) *)
-  let strict = !core_file || Sys.getenv_opt "SARA_CCHECK" = Some "strict" in
-  (if check && (strict || Sys.getenv_opt "SARA_CCHECK" = Some "1") then
-     match Ccheck.check_groups ~strict src out with
+  (* Core は型の検査を必要とする(sara-lang の core-and-execution-model.md「Core の型」)。
+     どのプログラムも、Core にしたあとで、わからないものを通さずに確かめる *)
+  (if check then
+     match Ccheck.check_groups ~strict:true src out with
      | Some (l, m) -> error l m
      | None -> ());
   out

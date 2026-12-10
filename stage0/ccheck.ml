@@ -200,6 +200,7 @@ let rec synth sc e : ty =
       in
       let sums = List.sort_uniq compare (List.map (fun (a : arm) -> a.sum) arms) in
       (match sums, prune ts with
+       | [ _ ], TLane _ -> lane_fits ts (mk_lane ress)   (* 下のレーンの並びの一部を分ける(残りは else) *)
        | [ _ ], _ -> List.iter (fun r -> unify_or_error ts r) (match ress with r :: _ -> [ r ] | [] -> [])
        | _, TVar _ -> unify ts (mk_lane ress)
        | _ -> lane_fits ts (mk_lane ress));
@@ -220,8 +221,11 @@ let rec synth sc e : ty =
             let bind =
               match g.test, g.args with
               | (Eq | Lt), [ a; b ] ->
-                  let ta = synth sc a in
-                  unify_or_error ta (synth sc b);
+                  let ta = synth sc a and tb = synth sc b in
+                  (try unify ta tb
+                   with Mismatch _ ->
+                     let ctx = new_names () in
+                     raise (Error (Printf.sprintf "型の違う値は比べられません: %s と %s" (show ctx ta) (show ctx tb))));
                   (match g.test, prune ta with
                    | _, TVar _ -> ignore (unknown sc "比べる値の型が決まりません")
                    | Eq, t when has_fun t -> raise (Error "関数は比べられません")
@@ -257,19 +261,17 @@ and check sc e want =
   | Lam (x, b), TFun (p, r) -> check { sc with locals = (x, p) :: sc.locals } b r
   | _ -> fits want (synth sc e)
 
-(* 定義の行(エラーの場所)。ソースの中で「名前 :=」の行を探す *)
+(* 定義の行(エラーの場所)。ソースの中で「[rec] 名前 引数… :=」の行を探す *)
 let line_of_def src name =
   let lines = String.split_on_char '\n' src in
+  let words l = List.filter (( <> ) "") (String.split_on_char ' ' (String.trim l)) in
   let rec go i = function
     | [] -> 1
     | l :: rest ->
-        let t = String.trim l in
-        let starts p = String.length t >= String.length p && String.sub t 0 (String.length p) = p in
-        if starts (name ^ " :=") || starts ("rec " ^ name ^ " :=") || starts (name ^ " ") && starts name
-           && (try let i = String.index t ':' in i + 1 < String.length t && t.[i + 1] = '=' with Not_found -> false)
-           && List.hd (String.split_on_char ' ' t) = name
-        then i
-        else go (i + 1) rest
+        let ws = match words l with "rec" :: ws -> ws | ws -> ws in
+        (match ws with
+         | n :: more when n = name && List.mem ":=" more -> i
+         | _ -> go (i + 1) rest)
   in
   go 1 lines
 

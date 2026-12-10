@@ -8,10 +8,10 @@ type 形 A := Circle A +| Square A;
 rec 名前 : 色 => Str;
 名前 := _ -> { Red |-> "赤" ; Green |-> "緑" ; Blue |-> "青" };
 
-rec 面積 : 形 => Int;
+rec 面積 : 形 Int => Int;
 面積 := _ -> { Circle(r) |-> r * r * 3 ; Square(s) |-> s * s };
 
 main := ( () -> 色.Red -> 名前 | () -> 緑 -> 名前 | () -> 色.Blue -> 名前
         | 5 -> 形.Circle -> 面積 | 5 -> 形.Square -> 面積
         | () -> 色.Green | 7 -> 形.Circle | 2 -> 二択.Up | 2 -> 二択.Down
-        | (1 | <>) -> 形.Circle | <(1 | <>) -> 形.Circle, 3 -> 形.Square> );
+        | (1 | <>) -> 形.Circle | <(1 | <>) -> 形.Circle, (3 | <4>) -> 形.Square> );

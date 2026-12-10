@@ -5,14 +5,19 @@
 type ParseErr := ParseErr Str;
 type EvalErr := DivZero +| Unbound Str;
 
+parse? : Str => u'Str +| d'ParseErr;
 parse? := _ -> { ("" = _)? -> "空です" -> ParseErr.ParseErr -> inD ; else -> _ -> inU };
+eval? : Str => u'Str +| d'EvalErr;
 eval? := _ -> { ("x" = _)? -> "x" -> EvalErr.Unbound -> inD ; ("0" = _)? -> () -> EvalErr.DivZero -> inD ; else -> _ -> inU };
+run : Str => u'Str +| d'ParseErr +| d'EvalErr;
 run := _ -> parse? ->? eval?;
 
 (* レーンだけで受ける *)
+short : Str => Str;
 short := _ -> run -> { Up(out) |-> out ; Down |-> "失敗しました" };
 
 (* 印をそのまま腕の札に *)
+full : Str => Str;
 full := _ -> run -> {
   Up(out)       |-> out ;
   d'ParseErr(p) |-> p ;
@@ -21,12 +26,14 @@ full := _ -> run -> {
 };
 
 (* Down で受けて、腕の中でもう一度 { } を開く *)
+open : Str => Str;
 open := _ -> run -> {
   Up(out) |-> out ;
   Down    |-> _ -> { ParseErr(p) |-> p ; Unbound(n) |-> n ; DivZero |-> "零" }
 };
 
 (* else は最後。札をはがさず、値そのものを受ける *)
+rest : Str => Str;
 rest := _ -> run -> {
   Up(out)       |-> out ;
   d'ParseErr(p) |-> p ;

@@ -1,4 +1,5 @@
 (* リストの反転 *)
+rev : A* => A* => A*;
 rec rev acc := _ -> (:)? -> {
   Up#List(h | t) |-> t -> rev ((h | acc) -> (:)) ;
   Down#Empty     |-> acc

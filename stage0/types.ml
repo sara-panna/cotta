@@ -63,6 +63,12 @@ let rec unify a b =
     | TSum (x1, y1), TSum (x2, y2) -> unify x1 x2; unify y1 y2
     | TTup xs, TTup ys when List.length xs = List.length ys -> List.iter2 (fun (_, x) (_, y) -> unify x y) xs ys
     | TLane xs, TLane ys when List.length xs = List.length ys -> List.iter2 unify xs ys   (* どちらも同じ順に並べてある *)
+    | TLane xs, (TCon (n, _) as t) | (TCon (n, _) as t), TLane xs ->
+        (* 下のレーンの並びと、その中の 1 つの型。並びに同じ名前の型があれば合う(Down に 1 つの型だけを持つ値を、
+           並びを受けるところへ渡すとき) *)
+        (match List.find_opt (fun x -> match prune x with TCon (m, _) -> m = n | _ -> false) xs with
+         | Some x -> unify x t
+         | None -> raise (Mismatch (a, b)))
     | _ -> raise (Mismatch (a, b))
 
 (* シグネチャの型変数を、新しい型変数に付け替える *)

@@ -1,8 +1,10 @@
 (* リストの和(末尾再帰)と反転 *)
+sum : Int => Int* => Int;
 rec sum acc := _ -> (:)? -> {
   Up(h | t) |-> t -> sum (h + acc) ;
   Down |-> acc
 };
+rev : A* => A* => A*;
 rec rev acc := _ -> (:)? -> {
   Up(h | t) |-> t -> rev ((h | acc) -> (:)) ;
   Down |-> acc

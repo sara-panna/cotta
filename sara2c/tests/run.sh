@@ -72,7 +72,7 @@ done
 # 往復のテスト。--core で書き出した Core を、そのまま sara として実行して、元と同じ結果になること
 # (Core は sara の一部分)。ROUNDTRIP_SKIP は、まだ通らないもの(stage0/TODO.md)。
 # いまは、Core が型の検査を必要とする(シグネチャのない関数は通らない)ことになり、ソースの側の決めごとを待っているもの
-ROUNDTRIP_SKIP="branch_else branch_else_unknown_flow core_eval eq_struct err_eq_fun err_guard_overlap err_open err_open_known err_stack err_uncons err_wrong_sum group_spread guard lists names_unicode nontail partial_match recv recv_bare std_expand std_independent sum top_down try_arrow type_decl"
+ROUNDTRIP_SKIP=""
 for f in sara2c/tests/*.sara; do
   name=$(basename "$f" .sara)
   case " $ROUNDTRIP_SKIP " in *" $name "*) continue ;; esac

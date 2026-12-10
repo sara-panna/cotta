@@ -3,6 +3,7 @@
 type 向き := Up +| Down;
 rec 向き名 : 向き => Str;
 向き名 := _ -> { Up |-> "上向き" ; Down |-> "下向き" };
+half? : Int => u'Int +| d'Str;
 half? := _ -> { (_ mod 2 = 0)? -> _ / 2 -> 二択.Up ; else -> "奇数" -> 二択.Down };
 main := ( () -> 向き.Up -> 向き名 | () -> 向き.Down -> 向き名
         | <1, 2, 3> | <>

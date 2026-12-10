@@ -1,9 +1,14 @@
 (* リストは和ではなく横の積。(:)? で聞いたときだけ Up (先頭 | 残り) か Down () になる。
    C では配列の一部を指す見方なので、共有したまま足す・取る・比べるが、写しても書き換えても同じ結果になること *)
+build : Int* => Int => Int*;
 rec build acc := _ -> (n) |-> { (n = 0)? -> acc ; else -> (n - 1) -> build ((n | acc) -> (:)) };
+rev : A* => A* => A*;
 rec rev acc := _ -> (:)? -> { Up(h | t) |-> t -> rev ((h | acc) -> (:)) ; Down |-> acc };
+len : Int => A* => Int;
 rec len acc := _ -> (:)? -> { Up(_ | t) |-> t -> len (acc + 1) ; Down |-> acc };
+sum : Int => Int* => Int;
 rec sum acc := _ -> (:)? -> { Up(h | t) |-> t -> sum (acc + h) ; Down |-> acc };
+pairUp : A => u'(A | B*) +| d'();
 pairUp := _ -> (_ | <>) -> inU;
 xs := <1, 2, 3>;
 big := 100000 -> build <>;
