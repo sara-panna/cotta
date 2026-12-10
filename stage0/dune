@@ -14,7 +14,7 @@
 (library
  (name sara_core)
  (wrapped false)
- (modules core front unicode_ident prelude stdsrc opt repl hilite)
+ (modules core front unicode_ident prelude stdsrc opt types repl hilite)
  (libraries unix))
 
 (executable

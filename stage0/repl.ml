@@ -200,8 +200,10 @@ let rec type_of (v : Core.value) : string =
   | Core.VFun _ -> "関数"
   | Core.VInject _ ->
     (match items [] v with
-     | Some [] -> "List"
-     | Some (h :: _) -> "List " ^ type_of h
+     | Some [] -> "A*"
+     | Some (h :: _) ->
+       let e = type_of h in
+       if String.contains e ' ' && e.[0] <> '(' then "(" ^ e ^ ")*" else e ^ "*"
      | None -> "")
 
 (* 定義の頭から、関数が何をもらうかを読む。
@@ -396,21 +398,46 @@ let mk_row text out = { text; out; ghost = "" }
 let rows (s : session) (input : string) : row list =
   let sts = stages input in
   let infos = fn_infos s.defs in
+  (* 署名から決まる型(Types)。標準の署名と、いまの定義の署名を使う *)
+  let tenv = Types.add_source (Lazy.force Types.std_env) s.defs in
+  let statics = Array.of_list (Types.pipeline tenv sts) in
   let stop = ref false in
   let prev_ty = ref None in
   let eval_ty t = match eval s t with Value (_, ty) -> ty | _ -> "" in
   List.mapi
     (fun i st ->
       let text = if i = 0 then "  " ^ collapse st else "    -> " ^ collapse st in
-      let hint () = if st = "" then "" else fn_hint_with eval_ty infos st ~flow_ty:(if i = 0 then None else !prev_ty) in
-      if !stop || st = "" then { text; out = Skipped; ghost = (if st = "" then "" else fn_hint_with (fun _ -> "") infos st ~flow_ty:None) }
+      let static = statics.(i) in
+      let static_ghost =
+        match static.Types.error, static.Types.fn_type with
+        | Some e, _ -> "! " ^ e
+        | None, Some t -> ": " ^ t
+        | None, None -> ""
+      in
+      (* 署名がなければ、定義の頭の名前と、流れた値の型から作るヒントを使う *)
+      let runtime_hint ~types =
+        if st = "" then ""
+        else fn_hint_with (if types then eval_ty else fun _ -> "") infos st ~flow_ty:(if types && i > 0 then !prev_ty else None)
+      in
+      if !stop || st = "" then
+        { text; out = Skipped; ghost = (if static_ghost <> "" then static_ghost else runtime_hint ~types:false) }
       else begin
         let prefix = String.concat " -> " (List.filteri (fun j _ -> j <= i) sts) in
         let out = eval s prefix in
         (match out with Err _ | Slow -> stop := true | _ -> ());
         (* ヒントは、この段の値で prev_ty を書き換える前に作る *)
-        let ghost = match out with Value _ -> hint () | _ -> fn_hint_with (fun _ -> "") infos st ~flow_ty:None in
+        let ghost =
+          if static_ghost <> "" then static_ghost
+          else match out with Value _ -> runtime_hint ~types:true | _ -> runtime_hint ~types:false
+        in
         (match out with Value (_, ty) -> prev_ty := (if ty = "" then None else Some ty) | _ -> prev_ty := None);
+        (* 値の型は、署名から決まっていればそれ。なければ、流れた値の形 *)
+        let out =
+          match out, static.Types.out_type with
+          | Value (v, _), Some t when static.Types.closed -> Value (v, t)
+          | Value (v, _), _ when static.Types.error <> None -> Value (v, "")
+          | o, _ -> o
+        in
         { text; out; ghost }
       end)
     sts
@@ -466,7 +493,8 @@ let render ?(color = false) ?paint ?(cols = 0) (rs : row list) : string list =
         | Slow -> ("… 時間がかかっています", p.error, "")
         | Skipped -> ("", Fun.id, "")
       in
-      let shown_head = p.expr r.text ^ (if r.ghost = "" then "" else "  " ^ p.hint r.ghost) in
+      let paint_ghost g = if String.length g >= 2 && String.sub g 0 2 = "! " then p.error g else p.hint g in
+      let shown_head = p.expr r.text ^ (if r.ghost = "" then "" else "  " ^ paint_ghost r.ghost) in
       if tail = "" then shown_head
       else begin
         let head_w = w + 3 in

@@ -1,0 +1,632 @@
+(* 型の解決。sara-lang の docs/types-and-stdlib.md と language-spec.md の型の言葉に従う。
+
+   できること(第1段・第2段):
+   1. 型の言葉: 署名 `name : A* => A* => A*;` と `type` の宣言を読み、型変数を付け替えて単一化する。
+   2. パイプラインの各段の型: `x -> f a b -> g` で、f の署名に引数と流れる値を当てはめて、
+      各段の関数の型と、出てくる値の型を決める。型が合わなければ、その段に出す。
+
+   まだできないこと: 分岐・和・`?`・`.ident` の期待型による解決、`Down` の型を連ねる規則、
+   署名のない定義の推論、中置の演算子。そういう式は「わからない」(型変数)として通す。
+   つまり、ここで出す型エラーは、署名を頼りに言えるものだけ。 *)
+
+(* ---- 型 ---- *)
+
+type ty =
+  | TVar of tv ref
+  | TGen of string                       (* 署名の中の型変数(A, B, …)。使うたびに付け替える *)
+  | TCon of string * ty list             (* Int, Str, Range Int, Opt A *)
+  | TList of ty                          (* A* *)
+  | TFun of ty * ty                      (* A => B *)
+  | TTup of (string option * ty) list    (* (A | B)、( kept: B* | dropped: C* ) *)
+  | TSum of ty * ty                      (* A +| B *)
+  | TUnit                                (* () *)
+
+and tv = Unbound of int | Link of ty
+
+let counter = ref 0
+let fresh () = incr counter; TVar (ref (Unbound !counter))
+
+let rec prune t =
+  match t with
+  | TVar ({ contents = Link u } as r) -> let u' = prune u in r := Link u'; u'
+  | _ -> t
+
+let rec occurs r t =
+  match prune t with
+  | TVar r' -> r == r'
+  | TCon (_, ts) -> List.exists (occurs r) ts
+  | TList a -> occurs r a
+  | TFun (a, b) | TSum (a, b) -> occurs r a || occurs r b
+  | TTup l -> List.exists (fun (_, t) -> occurs r t) l
+  | TGen _ | TUnit -> false
+
+exception Mismatch of ty * ty
+
+(* 数の型は、リテラルの幅が期待型で決まるので、たがいに合うものとして通す *)
+let numeric = [ "Int"; "Float"; "Num"; "Byte"; "I8"; "I16"; "I32"; "I64"; "U8"; "U16"; "U32"; "U64" ]
+
+let rec unify a b =
+  let a = prune a and b = prune b in
+  if a == b then ()
+  else
+    match a, b with
+    | TVar r, t | t, TVar r -> if occurs r t then raise (Mismatch (a, b)) else r := Link t
+    | TUnit, TUnit -> ()
+    | TCon (n, xs), TCon (m, ys) ->
+      if n = m && List.length xs = List.length ys then List.iter2 unify xs ys
+      else if List.mem n numeric && List.mem m numeric then ()
+      else raise (Mismatch (a, b))
+    | TList x, TList y -> unify x y
+    | TFun (x1, y1), TFun (x2, y2) -> unify x1 x2; unify y1 y2
+    | TSum (x1, y1), TSum (x2, y2) -> unify x1 x2; unify y1 y2
+    | TTup xs, TTup ys when List.length xs = List.length ys -> List.iter2 (fun (_, x) (_, y) -> unify x y) xs ys
+    | _ -> raise (Mismatch (a, b))
+
+(* 署名の型変数を、新しい型変数に付け替える *)
+let instantiate (t : ty) : ty =
+  let tbl = Hashtbl.create 8 in
+  let rec go t =
+    match t with
+    | TGen n ->
+      (match Hashtbl.find_opt tbl n with
+       | Some v -> v
+       | None -> let v = fresh () in Hashtbl.add tbl n v; v)
+    | TVar _ | TUnit -> t
+    | TCon (n, xs) -> TCon (n, List.map go xs)
+    | TList a -> TList (go a)
+    | TFun (a, b) -> TFun (go a, go b)
+    | TSum (a, b) -> TSum (go a, go b)
+    | TTup l -> TTup (List.map (fun (n, t) -> (n, go t)) l)
+  in
+  go t
+
+let rec has_free t =
+  match prune t with
+  | TVar _ | TGen _ -> true
+  | TCon (_, ts) -> List.exists has_free ts
+  | TList a -> has_free a
+  | TFun (a, b) | TSum (a, b) -> has_free a || has_free b
+  | TTup l -> List.exists (fun (_, t) -> has_free t) l
+  | TUnit -> false
+
+(* ---- 表示 ---- *)
+
+(* 型変数に A, B, … の名前を付ける。1つの行の中で、名前がそろうように使い回す *)
+type names = { mutable seen : (int * string) list }
+
+let new_names () = { seen = [] }
+
+let var_name ctx id =
+  match List.assoc_opt id ctx.seen with
+  | Some s -> s
+  | None ->
+    let n = List.length ctx.seen in
+    let s = String.make 1 (Char.chr (65 + (n mod 26))) ^ (if n >= 26 then string_of_int (n / 26) else "") in
+    ctx.seen <- ctx.seen @ [ (id, s) ];
+    s
+
+(* prec: 0 = どこでも / 1 = => の左(=> は括弧) / 2 = 型の引数・* の前(=>、+|、引数つきの型は括弧) *)
+let rec show ctx ?(prec = 0) t =
+  let paren b s = if b then "(" ^ s ^ ")" else s in
+  match prune t with
+  | TVar { contents = Unbound id } -> var_name ctx id
+  | TVar _ -> "?"
+  | TGen n -> n
+  | TUnit -> "()"
+  | TCon (n, []) -> n
+  | TCon (n, xs) -> paren (prec >= 2) (n ^ " " ^ String.concat " " (List.map (show ctx ~prec:2) xs))
+  | TList a -> show ctx ~prec:2 a ^ "*"
+  | TFun (a, b) -> paren (prec >= 1) (show ctx ~prec:1 a ^ " => " ^ show ctx ~prec:0 b)
+  | TSum (a, b) -> paren (prec >= 2) (show ctx ~prec:1 a ^ " +| " ^ show ctx ~prec:1 b)
+  | TTup l ->
+    "("
+    ^ String.concat " | "
+        (List.map (fun (n, t) -> (match n with Some l -> l ^ ": " | None -> "") ^ show ctx ~prec:1 t) l)
+    ^ ")"
+
+(* ---- 字句 ---- *)
+
+type kind = Word | Num | Str | Chr | Punct
+type tok = { k : kind; s : string; a : int; b : int }
+
+let is_symbol_cp cp =
+  (cp >= 0x2000 && cp <= 0x206F) || (cp >= 0x2190 && cp <= 0x22FF) || (cp >= 0x25A0 && cp <= 0x25FF)
+  || (cp >= 0x2900 && cp <= 0x297F) || (cp >= 0x2B00 && cp <= 0x2BFF) || (cp >= 0x3000 && cp <= 0x303F)
+  || (cp >= 0xFF00 && cp <= 0xFF20) || (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65)
+  || cp = 0xD7 || cp = 0xF7
+
+let utf8_len c = if c < 0x80 then 1 else if c < 0xE0 then 2 else if c < 0xF0 then 3 else 4
+
+(* 名前に使える文字なら、その文字のバイト数。そうでなければ 0 *)
+let word_char_len src i =
+  let n = String.length src in
+  if i >= n then 0
+  else
+    let c = src.[i] in
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '_' || c = '\'' then 1
+    else if Char.code c >= 0x80 then begin
+      let l = min (utf8_len (Char.code c)) (n - i) in
+      let cp = Uchar.to_int (Uchar.utf_decode_uchar (String.get_utf_8_uchar src i)) in
+      if is_symbol_cp cp then 0 else l
+    end
+    else 0
+
+let word_start_len src i =
+  let n = String.length src in
+  if i >= n then 0
+  else
+    let c = src.[i] in
+    if (c >= '0' && c <= '9') || c = '\'' then 0 else word_char_len src i
+
+let multi_puncts = [ "|->"; "=>"; "+|"; "->"; ":="; "<>"; "..="; "..<"; "<="; ">="; "!="; "==" ]
+
+let tokenize (src : string) : tok array =
+  let n = String.length src in
+  let out = ref [] in
+  let i = ref 0 in
+  let at s = let l = String.length s in !i + l <= n && String.sub src !i l = s in
+  let push k a b s = out := { k; s; a; b } :: !out in
+  while !i < n do
+    let c = src.[!i] in
+    let st = !i in
+    if c = ' ' || c = '\n' || c = '\t' || c = '\r' then incr i
+    else if at "(*" then begin
+      let d = ref 1 in
+      i := !i + 2;
+      while !i < n && !d > 0 do
+        if at "(*" then (incr d; i := !i + 2) else if at "*)" then (decr d; i := !i + 2) else incr i
+      done
+    end
+    else if c = '"' then begin
+      incr i;
+      while !i < n && src.[!i] <> '"' do (if src.[!i] = '\\' then incr i); incr i done;
+      i := min n (!i + 1);
+      push Str st !i (String.sub src st (!i - st))
+    end
+    else if c = '\'' && !i + 2 < n
+            && (src.[!i + 1] = '\\'
+                || (let l = utf8_len (Char.code src.[!i + 1]) in !i + 1 + l < n && src.[!i + 1 + l] = '\'')) then begin
+      (* 文字 'a' *)
+      incr i;
+      if src.[!i] = '\\' then (incr i; i := !i + utf8_len (Char.code src.[!i]))
+      else i := !i + utf8_len (Char.code src.[!i]);
+      i := min n (!i + 1);
+      push Chr st !i (String.sub src st (!i - st))
+    end
+    else if c >= '0' && c <= '9' then begin
+      while !i < n && (word_char_len src !i > 0 || (src.[!i] = '.' && !i + 1 < n && src.[!i + 1] >= '0' && src.[!i + 1] <= '9')) do
+        i := !i + (let l = word_char_len src !i in if l = 0 then 1 else l)
+      done;
+      push Num st !i (String.sub src st (!i - st))
+    end
+    else if word_start_len src !i > 0 then begin
+      let continue = ref true in
+      while !continue && !i < n do
+        let l = word_char_len src !i in
+        if l > 0 then i := !i + l
+        else if src.[!i] = '.' && word_start_len src (!i + 1) > 0 && not (!i + 1 < n && src.[!i + 1] = '.') then incr i
+        else continue := false
+      done;
+      if !i < n && src.[!i] = '?' then incr i;
+      push Word st !i (String.sub src st (!i - st))
+    end
+    else if at "→" then (i := !i + String.length "→"; push Punct st !i "->")
+    else begin
+      match List.find_opt at multi_puncts with
+      | Some p -> i := !i + String.length p; push Punct st !i p
+      | None ->
+        let l = if Char.code c >= 0x80 then min (utf8_len (Char.code c)) (n - !i) else 1 in
+        i := !i + l;
+        push Punct st !i (String.sub src st l)
+    end
+  done;
+  Array.of_list (List.rev !out)
+
+(* ---- 型の式を読む ---- *)
+
+exception Parse of string
+
+type pst = { toks : tok array; mutable pos : int; is_var : string -> bool }
+
+let peek st = if st.pos < Array.length st.toks then Some st.toks.(st.pos) else None
+let advance st = st.pos <- st.pos + 1
+let is_p st s = match peek st with Some { k = Punct; s = x; _ } -> x = s | _ -> false
+
+(* 型変数: 署名では、大文字1字(と数字)。type の宣言では、宣言の引数 *)
+let sig_var w =
+  let n = String.length w in
+  n >= 1 && n <= 2 && w.[0] >= 'A' && w.[0] <= 'Z' && (n = 1 || (w.[1] >= '0' && w.[1] <= '9'))
+
+let rec ty_fun st =
+  let a = ty_sum st in
+  if is_p st "=>" then (advance st; TFun (a, ty_fun st)) else a
+
+and ty_sum st =
+  let a = ty_app st in
+  if is_p st "+|" then (advance st; TSum (a, ty_sum st)) else a
+
+and ty_app st =
+  let head = ty_post st in
+  match head with
+  | TCon (n, []) ->
+    let args = ref [] in
+    while (match peek st with Some { k = Word; _ } -> true | Some { k = Punct; s = "("; _ } -> true | _ -> false) do
+      args := ty_post st :: !args
+    done;
+    if !args = [] then head else TCon (n, List.rev !args)
+  | _ -> head
+
+and ty_post st =
+  let a = ref (ty_atom st) in
+  while is_p st "*" do advance st; a := TList !a done;
+  !a
+
+and ty_atom st =
+  match peek st with
+  | Some { k = Word; s = w; _ } -> advance st; if st.is_var w then TGen w else TCon (w, [])
+  | Some { k = Punct; s = "("; _ } ->
+    advance st;
+    if is_p st ")" then (advance st; TUnit)
+    else begin
+      let items = ref [] in
+      let fin = ref false in
+      while not !fin do
+        let label =
+          match peek st, (if st.pos + 1 < Array.length st.toks then Some st.toks.(st.pos + 1) else None) with
+          | Some { k = Word; s = l; _ }, Some { k = Punct; s = ":"; _ } -> advance st; advance st; Some l
+          | _ -> None
+        in
+        let t = ty_fun st in
+        items := (label, t) :: !items;
+        if is_p st "|" then advance st else fin := true
+      done;
+      if not (is_p st ")") then raise (Parse "閉じ括弧がありません");
+      advance st;
+      match List.rev !items with
+      | [ (None, t) ] -> t
+      | l -> TTup l
+    end
+  | _ -> raise (Parse "型が読めません")
+
+(* ---- 環境: 署名と構成子 ---- *)
+
+type env = { sigs : (string * ty) list; ctors : (string * ty) list }
+
+let empty = { sigs = []; ctors = [] }
+
+(* 一番外側の ; で文に分ける。(始まり, 終わり) の添字 *)
+let statements (toks : tok array) : (int * int) list =
+  let out = ref [] and depth = ref 0 and st = ref 0 in
+  Array.iteri
+    (fun i t ->
+      if t.k = Punct then
+        match t.s with
+        | "(" | "[" | "{" -> incr depth
+        | ")" | "]" | "}" -> decr depth
+        | ";" when !depth <= 0 -> out := (!st, i) :: !out; st := i + 1
+        | _ -> ())
+    toks;
+  if !st < Array.length toks then out := (!st, Array.length toks) :: !out;
+  List.rev !out
+
+let sub_toks toks lo hi = Array.sub toks lo (max 0 (hi - lo))
+
+let is_word s t = t.k = Word && t.s = s
+
+(* 一番外側にある、記号 s の位置 *)
+let top_positions (toks : tok array) (s : string) : int list =
+  let depth = ref 0 and out = ref [] in
+  Array.iteri
+    (fun i t ->
+      if t.k = Punct then
+        match t.s with
+        | "(" | "[" | "{" -> incr depth
+        | ")" | "]" | "}" -> decr depth
+        | x when x = s && !depth = 0 -> out := i :: !out
+        | _ -> ())
+    toks;
+  List.rev !out
+
+let read_decl env (toks : tok array) : env =
+  (* type 名前 引数… := 本体 *)
+  match Array.to_list toks with
+  | { s = "type"; k = Word; _ } :: { k = Word; s = name; _ } :: rest ->
+    let rec split_params acc = function
+      | { k = Word; s = p; _ } :: tl -> split_params (p :: acc) tl
+      | { k = Punct; s = ":="; _ } :: tl -> (List.rev acc, tl)
+      | _ -> raise (Parse "type の宣言が読めません")
+    in
+    let params, body = split_params [] rest in
+    let body = Array.of_list body in
+    if Array.length body = 0 || (body.(0).k = Punct && body.(0).s = "(") then env  (* 束の別名は、名前だけの型として扱う *)
+    else begin
+      let result = TCon (name, List.map (fun p -> TGen p) params) in
+      let is_var w = List.mem w params in
+      let seps = top_positions body "+|" in
+      let bounds =
+        let rec go lo = function
+          | [] -> [ (lo, Array.length body) ]
+          | p :: tl -> (lo, p) :: go (p + 1) tl
+        in
+        go 0 seps
+      in
+      let ctors =
+        List.filter_map
+          (fun (lo, hi) ->
+            let alt = sub_toks body lo hi in
+            if Array.length alt = 0 then None
+            else
+              match alt.(0) with
+              | { k = Word; s = c; _ } ->
+                let st = { toks = alt; pos = 1; is_var } in
+                let payload = ref [] in
+                while st.pos < Array.length alt do payload := ty_post st :: !payload done;
+                let t =
+                  match List.rev !payload with
+                  | [] -> result
+                  | [ p ] -> TFun (p, result)
+                  | ps -> TFun (TTup (List.map (fun p -> (None, p)) ps), result)
+                in
+                Some [ (c, t); (name ^ "." ^ c, t) ]
+              | _ -> None)
+          bounds
+      in
+      { env with ctors = List.concat ctors @ env.ctors }
+    end
+  | _ -> env
+
+let read_sig env (toks : tok array) : env =
+  (* 名前 : 型   (名前は、(++) のような演算子の形でもよい。rec が付いていてもよい) *)
+  let toks =
+    match Array.to_list toks with
+    | { k = Word; s = ("rec" | "mod"); _ } :: tl -> Array.of_list tl
+    | _ -> toks
+  in
+  match top_positions toks ":" with
+  | c :: _ when c >= 1 ->
+    let head = sub_toks toks 0 c in
+    let name =
+      if Array.length head = 1 && head.(0).k = Word then Some head.(0).s
+      else if Array.length head >= 3 && head.(0).s = "(" && head.(Array.length head - 1).s = ")" then
+        Some ("(" ^ String.concat "" (List.map (fun t -> t.s) (Array.to_list (sub_toks head 1 (Array.length head - 1)))) ^ ")")
+      else None
+    in
+    (match name with
+     | None -> env
+     | Some n ->
+       let st = { toks = sub_toks toks (c + 1) (Array.length toks); pos = 0; is_var = sig_var } in
+       let t = ty_fun st in
+       if st.pos < Array.length st.toks then raise (Parse "型のあとに余りがあります");
+       { env with sigs = (n, t) :: List.remove_assoc n env.sigs })
+  | _ -> env
+
+(* ソースの文字列から、署名と type の宣言を読み足す。読めない文は飛ばす *)
+let add_source (env : env) (src : string) : env =
+  let toks = tokenize src in
+  List.fold_left
+    (fun env (lo, hi) ->
+      let st = sub_toks toks lo hi in
+      if Array.length st = 0 then env
+      else
+        try
+          if is_word "type" st.(0) then read_decl env st
+          else if Array.exists (fun t -> t.k = Punct && t.s = ":=") st && top_positions st ":" = [] then env
+          else read_sig env st
+        with Parse _ -> env)
+    env (statements toks)
+
+(* 標準の署名。types-and-stdlib.md の表から写したもの。実装はまだ stage0 にないものもある *)
+let std_source =
+  {|
+type 二択 A B := Up A +| Down B;
+type Opt A := Present A +| Absent;
+type Res A E := Ok A +| Err E;
+type Index := FromStart Int +| FromEnd Int +| Invalid;
+type Bound A := Closed A +| Open A;
+
+(++)  : (A* | A*) => A*;
+(mod) : (Num | Num) => Num;
+partition : (A => B +| C) => A* => ( kept: B* | dropped: C* );
+keep   : (A => B +| C) => A* => B*;
+drop   : (A => B +| C) => A* => C*;
+oneOf? : A* => A => A +| A;
+all?   : (A => A +| A)* => A => A +| A;
+any?   : (A => A +| A)* => A => A +| A;
+
+Index.start : Index;
+Index.end   : Index;
+Index.of    : Int => Index;
+in?    : Range Int => Int => Int +| Int;
+at?    : Index => A* => A +| ();
+slice? : Range Index => A* => A* +| ();
+
+concat        : Str* => Str;
+join          : Str => Str* => Str;
+lenBytes      : Str => Int;
+sliceSpan?    : (Str | Span) => Str +| ();
+unconsScalar? : Str => (Char | Str) +| ();
+uncons?       : Str => (Str | Str) +| ();
+bytes         : Str => Byte*;
+scalars       : Str => Char*;
+graphemes     : Str => Str*;
+nfc           : Str => Str;
+nfd           : Str => Str;
+|}
+
+let std_env = lazy (add_source empty std_source)
+
+let lookup env name : ty option =
+  match List.assoc_opt name env.sigs with
+  | Some t -> Some (instantiate t)
+  | None -> (match List.assoc_opt name env.ctors with Some t -> Some (instantiate t) | None -> None)
+
+(* ---- 式の型(パイプラインの段) ---- *)
+
+type result = { fn : ty option; out : ty; err : string option }
+
+(* 式の中の、閉じた1まとまり(原子)に切る。中置の演算子などがあれば None(型はわからないとする) *)
+let atoms_of (src : string) (toks : tok array) (from : int) : string list option =
+  let n = Array.length toks in
+  let slice a b = String.sub src toks.(a).a (toks.(b).b - toks.(a).a) in
+  let rec group i opener closer =
+    (* toks.(i) が opener。対応する closer の位置を返す *)
+    let d = ref 0 and j = ref i and found = ref (-1) in
+    while !found < 0 && !j < n do
+      let t = toks.(!j) in
+      if t.k = Punct && t.s = opener then incr d
+      else if t.k = Punct && t.s = closer then (decr d; if !d = 0 then found := !j);
+      incr j
+    done;
+    !found
+  and go i acc =
+    if i >= n then Some (List.rev acc)
+    else
+      let t = toks.(i) in
+      match t.k with
+      | Word | Num | Str | Chr -> go (i + 1) (slice i i :: acc)
+      | Punct ->
+        (match t.s with
+         | "(" | "[" | "{" ->
+           let closer = (match t.s with "(" -> ")" | "[" -> "]" | _ -> "}") in
+           let j = group i t.s closer in
+           if j < 0 then None else go (j + 1) (slice i j :: acc)
+         | "<>" -> go (i + 1) (slice i i :: acc)
+         | "<" ->
+           let j = group i "<" ">" in
+           if j < 0 then None else go (j + 1) (slice i j :: acc)
+         | _ -> None)
+  in
+  go from []
+
+let keywords = [ "rec"; "and"; "mod"; "where"; "else"; "type" ]
+
+(* 段(パイプラインの1つの式)の型。flow は流れてくる値の型(最初の段では None) *)
+let rec typed (env : env) (text : string) ~(flow : ty option) : result =
+  let toks = tokenize text in
+  let unknown () = { fn = None; out = fresh (); err = None } in
+  if Array.length toks = 0 then unknown ()
+  else
+    try
+      let head = toks.(0) in
+      let named = if head.k = Word && not (List.mem head.s keywords) then lookup env head.s else None in
+      match atoms_of text toks (if named <> None then 1 else 0) with
+      | None -> unknown ()
+      | Some atoms ->
+        (match named with
+         | Some t0 ->
+           (* 関数: 引数を順に当てて、最後に流れてくる値を当てる *)
+           let t = ref t0 in
+           let apply_arg (at : ty) =
+             match prune !t with
+             | TFun (p, r) -> unify p at; t := r
+             | TVar _ -> let r = fresh () in unify !t (TFun (at, r)); t := r
+             | _ -> raise Exit
+           in
+           (try
+              List.iter (fun a -> apply_arg (atom env a)) atoms;
+              (match flow with Some f -> apply_arg f | None -> ())
+            with
+            | Exit ->
+              raise (Mismatch (!t, TFun (fresh (), fresh ()))));
+           { fn = Some t0; out = !t; err = None }
+         | None ->
+           (match atoms with
+            | [ a ] when flow = None -> { fn = None; out = atom env a; err = None }
+            | _ -> unknown ()))
+    with Mismatch (a, b) ->
+      let ctx = new_names () in
+      let sa = show ctx a and sb = show ctx b in
+      { fn = None; out = fresh ();
+        err = Some (Printf.sprintf "型が合いません: %s と %s" sa sb) }
+
+(* 原子(リテラル、名前、括弧、リスト)の型 *)
+and atom env (text : string) : ty =
+  let toks = tokenize text in
+  if Array.length toks = 0 then fresh ()
+  else
+    let t = toks.(0) in
+    match t.k with
+    | Num -> if String.contains text '.' then TCon ("Float", []) else TCon ("Int", [])
+    | Str -> TCon ("Str", [])
+    | Chr -> TCon ("Char", [])
+    | Word -> (match lookup env t.s with Some ty -> ty | None -> fresh ())
+    | Punct ->
+      let inner () = String.trim (String.sub text 1 (String.length text - 2)) in
+      (match t.s with
+       | "<>" -> TList (fresh ())
+       | "<" ->
+         let items = split_text (inner ()) "," in
+         let el = fresh () in
+         List.iter (fun s -> unify el (expr env s)) items;
+         TList el
+       | "(" ->
+         let s = inner () in
+         if s = "" then TUnit
+         else begin
+           let parts = split_text s "|" in
+           if List.length parts > 1 then
+             TTup
+               (List.map
+                  (fun p ->
+                    let pt = tokenize p in
+                    if Array.length pt >= 2 && pt.(0).k = Word && pt.(1).k = Punct && pt.(1).s = ":" then
+                      (Some pt.(0).s, expr env (String.sub p pt.(1).b (String.length p - pt.(1).b)))
+                    else (None, expr env p))
+                  parts)
+           else expr env s
+         end
+       | _ -> fresh ())
+
+(* 文字列を、一番外側の記号 sep で切る(括弧の中は切らない) *)
+and split_text (s : string) (sep : string) : string list =
+  let toks = tokenize s in
+  let pos = top_positions toks sep in
+  let rec go lo = function
+    | [] -> [ String.sub s lo (String.length s - lo) ]
+    | p :: tl -> String.sub s lo (toks.(p).a - lo) :: go toks.(p).b tl
+  in
+  List.map String.trim (go 0 pos)
+
+(* 括弧の中などの式の型。-> があればパイプラインとして、最後の段の型 *)
+and expr env (text : string) : ty =
+  let stages = split_text text "->" in
+  match stages with
+  | [] -> fresh ()
+  | _ ->
+    let flow = ref None in
+    let last = ref (fresh ()) in
+    List.iteri
+      (fun i st ->
+        let r = typed env st ~flow:(if i = 0 then None else Some (match !flow with Some f -> f | None -> fresh ())) in
+        (* 括弧の中の型エラーは、ここでは報告しない(外の段の型として、わからない扱いにする) *)
+        flow := Some r.out; last := r.out)
+      stages;
+    !last
+
+(* ---- 外から使う ---- *)
+
+type stage_info = {
+  fn_type : string option;   (* この段の関数の型(署名から) *)
+  out_type : string option;  (* 段が出す値の型 *)
+  closed : bool;             (* out_type に型変数が残っていない *)
+  error : string option;     (* 型が合わないとき、その理由 *)
+}
+
+let no_info = { fn_type = None; out_type = None; closed = false; error = None }
+
+(* 段の式の並びを、上から順に型に当てはめる *)
+let pipeline (env : env) (stages : string list) : stage_info list =
+  let flow = ref None in
+  List.mapi
+    (fun i st ->
+      if String.trim st = "" then (flow := None; no_info)
+      else begin
+        let f = if i = 0 then None else Some (match !flow with Some f -> f | None -> fresh ()) in
+        let r = typed env st ~flow:f in
+        flow := (if r.err <> None then None else Some r.out);
+        let ctx = new_names () in
+        let fn_type = match r.fn with Some t -> Some (show ctx t) | None -> None in
+        let out_type = if r.err <> None then None else Some (show ctx r.out) in
+        { fn_type; out_type; closed = (r.err = None && not (has_free r.out)); error = r.err }
+      end)
+    stages
