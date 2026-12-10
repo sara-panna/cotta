@@ -1,0 +1,127 @@
+(* Core のインタプリタを、sara で書いたもの。
+   stage0/core.ml の eval(約 100 行)と同じことを、Core の木を sara のデータとして持って行う。
+   セルフホストの芯。構文はまだ動くので、ここはコンパイラではなく、書き心地を見るための試金石。
+
+   Core の木は、sara の和として持つ。名前は C(Core)と V(Value)で始める。
+   環境は <(名前 | 値)> のリスト。見つかった最初のものが効く。
+   この版は、正しい Core だけを受ける。未定義の名前などは VErr になるだけで、先へは進めない。
+   (Core.eval の Runtime_error にあたる所を、二択のレールで運ぶのは次の版) *)
+
+type Core := CVar Str +| CLet (Str | Core | Core) +| CApp (Core | Core) +| CUnit
+           +| CTuple Core* +| CInj (Int | Core) +| CSwitch (Core | Core*)
+           +| CProj (Int | Core) +| CLam (Str | Core) +| CRec (Str | Str | Core)
+           +| CInt Int +| CStr Str +| CPrim (Str | Core*);
+
+type Value := VInt Int +| VStr Str +| VUnit +| VTuple Value* +| VInj (Int | Value)
+            +| VFun (Str | Core | Value*) +| VRec (Str | Str | Core | Value*) +| VErr Str;
+
+(* ---- 小さい部品 ---- *)
+
+(* 環境を引く。最初に見つかったものが効く *)
+rec lookup name := _ -> (:)? -> {
+  Up(kv | t) |-> kv -> (k | v) |-> { (k = name)? -> v ; else -> t -> lookup name } ;
+  Down |-> name -> Value.VErr
+};
+
+(* 環境を延ばす *)
+extend x v := _ -> ((x | v) | _) -> (:);
+
+(* n 番目(1 始まり) *)
+rec nth i := _ -> (:)? -> {
+  Up(h | t) |-> { (i = 1)? -> h ; else -> t -> nth (i - 1) } ;
+  Down |-> "射影できません" -> Value.VErr
+};
+
+(* Switch の枝を、タグで探す。枝は (タグ | 束縛する名前 | 本体) *)
+rec findArm tag := _ -> (:)? -> {
+  Up(a | rest) |-> a -> (t | b | body) |-> { (t = tag)? -> (b | body) ; else -> rest -> findArm tag } ;
+  Down |-> 0
+};
+
+(* 値の中身を比べる用に、Int と Str のどちらでも取り出す *)
+raw := _ -> { VInt(x) |-> x ; VStr(s) |-> s ; VUnit |-> 0 ; VErr(m) |-> m ;
+  VTuple |-> 0 ; VInj |-> 0 ; VFun |-> 0 ; VRec |-> 0 };
+
+(* 比較の結果。成り立つなら Up (タグ 1)、成り立たなければ Down (タグ 2) *)
+yes := (1 | ()) -> Value.VInj;
+no := (2 | ()) -> Value.VInj;
+
+bad := "型が合いません" -> Value.VErr;
+
+(* ---- 本体 ---- *)
+
+rec eval : Value* => Core => Value;
+rec evalAll : Value* => Core* => Value*;
+rec apply : Value => Value => Value;
+rec prim : Str => Value* => Value;
+
+rec eval env := _ -> {
+  CVar(x) |-> env -> lookup x ;
+  CLet(x | v | k) |-> v -> eval env -> (r) |-> k -> eval (env -> extend x r) ;
+  CApp(f | a) |-> ( f -> eval env | a -> eval env ) -> (fv | av) |-> av -> apply fv ;
+  CUnit |-> Value.VUnit ;
+  CTuple(xs) |-> xs -> evalAll env -> Value.VTuple ;
+  CInj(t | p) |-> (t | p -> eval env) -> Value.VInj ;
+  CSwitch(s | arms) |-> s -> eval env -> {
+    VInj(t | p) |-> arms -> findArm t -> (b | body) |-> body -> eval (env -> extend b p) ;
+    VErr(m) |-> m -> Value.VErr ;
+    VInt |-> bad ; VStr |-> bad ; VUnit |-> bad ; VTuple |-> bad ; VFun |-> bad ; VRec |-> bad
+  } ;
+  CProj(i | e) |-> e -> eval env -> { VTuple(xs) |-> xs -> nth i ; VErr(m) |-> m -> Value.VErr ;
+    VInt |-> bad ; VStr |-> bad ; VUnit |-> bad ; VInj |-> bad ; VFun |-> bad ; VRec |-> bad } ;
+  CLam(x | b) |-> (x | b | env) -> Value.VFun ;
+  CRec(self | x | b) |-> (self | x | b | env) -> Value.VRec ;
+  CInt(n) |-> n -> Value.VInt ;
+  CStr(s) |-> s -> Value.VStr ;
+  CPrim(p | args) |-> args -> evalAll env -> prim p
+}
+and evalAll env := _ -> (:)? -> {
+  Up(h | t) |-> ( h -> eval env | t -> evalAll env ) -> (:) ;
+  Down |-> <>
+}
+and apply f := _ -> (a) |-> f -> {
+  VFun(x | b | e) |-> b -> eval (e -> extend x a) ;
+  VRec(s | x | b | e) |-> b -> eval (e -> extend s f -> extend x a) ;
+  VErr(m) |-> m -> Value.VErr ;
+  VInt |-> bad ; VStr |-> bad ; VUnit |-> bad ; VTuple |-> bad ; VInj |-> bad
+}
+and prim name := _ -> (:)? -> {
+  Up(a | rest) |-> rest -> (:)? -> {
+    Up(b | _) |-> ( a -> raw | b -> raw ) -> (x | y) |-> name -> {
+      (_ = "add")? -> ( x + y -> Value.VInt ) ;
+      (_ = "sub")? -> ( x - y -> Value.VInt ) ;
+      (_ = "mul")? -> ( x * y -> Value.VInt ) ;
+      (_ = "div")? -> ( x / y -> Value.VInt ) ;
+      (_ = "mod")? -> ( x mod y -> Value.VInt ) ;
+      (_ = "eq")? -> { (x = y)? -> yes ; else -> no } ;
+      (_ = "lt")? -> { (x < y)? -> yes ; else -> no } ;
+      else -> name -> Value.VErr
+    } ;
+    Down |-> "演算の引数が足りません" -> Value.VErr
+  } ;
+  Down |-> "演算の引数が足りません" -> Value.VErr
+};
+
+(* ---- 試し: Core の木を手で組む ---- *)
+
+cvar x := x -> Core.CVar;
+cint n := n -> Core.CInt;
+capp f a := (f | a) -> Core.CApp;
+clet x v k := (x | v | k) -> Core.CLet;
+crec f x b := (f | x | b) -> Core.CRec;
+cswitch s arms := (s | arms) -> Core.CSwitch;
+cprim p a b := (p | <a, b>) -> Core.CPrim;
+arm tag b body := (tag | b | body);
+
+(* let x = 3 + 4 in x * x *)
+square := clet "x" (cprim "add" (cint 3) (cint 4)) (cprim "mul" (cvar "x") (cvar "x"));
+
+(* rec f n := n = 0 なら 0、そうでなければ n + f (n - 1) *)
+zeroArm := arm 1 "u" (cint 0);
+stepArm := arm 2 "u" (cprim "add" (cvar "n") (capp (cvar "f") (cprim "sub" (cvar "n") (cint 1))));
+sumArms := <zeroArm, stepArm>;
+sumto := crec "f" "n" (cswitch (cprim "eq" (cvar "n") (cint 0)) sumArms);
+
+main := ( square -> eval <>
+        | (capp sumto (cint 10)) -> eval <>
+        | (capp sumto (cint 100)) -> eval <> );

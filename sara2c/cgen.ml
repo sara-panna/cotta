@@ -273,10 +273,12 @@ and member_labels g (arms : arm list) : arm -> string =
     if ident_ok a.name && not (taken u) then u else Printf.sprintf "MEMBER_%d" a.tag
   in
   let label (a : arm) = "PN_" ^ base a in
+  (* 枝の並び順は分岐ごとに違ってよいので、タグ順にそろえて宣言を作る(同じ型は同じ文字列になる) *)
+  let sorted = List.sort (fun (a : arm) (b : arm) -> compare a.tag b.tag) arms in
   let decl =
     Printf.sprintf "enum PN_AUTOGEN_%s : uint32_t { %s };\n"
-      (String.concat "_" (List.map base arms))
-      (String.concat ", " (List.map (fun (a : arm) -> Printf.sprintf "%s = %d" (label a) a.tag) arms))
+      (String.concat "_" (List.map base sorted))
+      (String.concat ", " (List.map (fun (a : arm) -> Printf.sprintf "%s = %d" (label a) a.tag) sorted))
   in
   (* type で宣言した和は、使う場所ごとに同じ enum が出るので、1回だけ出す *)
   if not (Hashtbl.mem seen_enums decl) then begin
