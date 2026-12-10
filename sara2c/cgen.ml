@@ -18,7 +18,7 @@ let error msg = raise (Cgen_error msg)
 
 let rec fv = function
   | Var x -> S.singleton x
-  | Const _ | Unit -> S.empty
+  | Const _ -> S.empty
   | Let (x, v, k) -> S.union (fv v) (S.remove x (fv k))
   | App (a, b) -> S.union (fv a) (fv b)
   | Tuple xs | Prim (_, xs) -> List.fold_left (fun s e -> S.union s (fv e)) S.empty xs
@@ -180,7 +180,6 @@ let rec expr g fc env (e : core) : string =
       emit fc "pn_val %s = pn_dup(%s);" t (lookup g env x);
       t
   | Const c -> const g c
-  | Unit -> "pn_unit"
   | Let (x, v, k) ->
       let tv = expr g fc env v in
       let env' = { vars = M.add x tv env.vars; owned = tv :: env.owned } in
@@ -193,18 +192,15 @@ let rec expr g fc env (e : core) : string =
       let t = fresh g "t" in
       emit fc "pn_val %s = pn_apply(%s, %s);" t tf ta;
       t
-  | Tuple [] ->
-      let t = fresh g "t" in
-      emit fc "pn_val %s = pn_tuple(0, nullptr);" t;
-      t
+  | Tuple [] -> "pn_unit"   (* () は不滅の 0 個の組を 1 つだけ持つ *)
   | Tuple xs ->
       let ts = List.map (expr g fc env) xs in
       let t = fresh g "t" in
       emit fc "pn_val %s = pn_tuple(%d, (pn_val[]){ %s });" t (List.length ts)
         (String.concat ", " ts);
       t
-  | Inject (s, tag, Unit) when s = sum1 && tag = tag1 -> "pn_tag1_unit"
-  | Inject (s, tag, Unit) when s = sum1 && tag = tag2 -> "pn_tag2_unit"
+  | Inject (s, tag, Tuple []) when s = sum1 && tag = tag1 -> "pn_tag1_unit"
+  | Inject (s, tag, Tuple []) when s = sum1 && tag = tag2 -> "pn_tag2_unit"
   | Inject (s, tag, p) ->
       let tp = expr g fc env p in
       let t = fresh g "t" in

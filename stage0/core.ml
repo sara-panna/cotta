@@ -25,8 +25,7 @@ type core =
   | Var of string
   | Let of string * core * core            (* 名前, 値, 続き *)
   | App of core * core
-  | Unit
-  | Tuple of core list
+  | Tuple of core list                     (* () は 0 個の組 Tuple []。何もないことを 1 つの値にしたもの *)
   | Inject of int * int * core             (* 和の番号(表示用の札), タグ(その和の中の位置), 中身 *)
   | Switch of core * arm list
   | Proj of int * core
@@ -77,7 +76,6 @@ let rec to_sexp = function
   | Var x -> node "var" [ Atom x ]
   | Let (x, v, k) -> node "let" [ Atom x; to_sexp v; to_sexp k ]
   | App (f, a) -> node "app" [ to_sexp f; to_sexp a ]
-  | Unit -> node "unit" []
   | Tuple xs -> node "tuple" (List.map to_sexp xs)
   | Inject (_, t, p) -> node "inject" [ num t; to_sexp p ]
   | Switch (s, arms) -> node "switch" (to_sexp s :: List.map arm_to_sexp arms)
@@ -125,8 +123,7 @@ module Env = Map.Make (String)
 type value =
   | VInt of int64
   | VStr of string
-  | VUnit
-  | VTuple of value array
+  | VTuple of value array                  (* () は 0 個の組 *)
   | VInject of int * int * value           (* 和の番号, タグ, 中身 *)
   | VFun of string option * string * core * value Env.t
       (* 自分の名前(rec のとき), 引数, 本体, 定義時の環境 *)
@@ -135,7 +132,11 @@ exception Runtime_error of string
 
 let fail msg = raise (Runtime_error msg)
 
-let truth b = VInject (sum1, (if b then tag1 else tag2), VUnit)
+(* () は 0 個の組。Core の中に「ない」の書き方は 1 つだけ *)
+let unit = Tuple []
+let vunit = VTuple [||]
+
+let truth b = VInject (sum1, (if b then tag1 else tag2), vunit)
 
 let overflow () = fail "整数があふれました"
 
@@ -174,7 +175,6 @@ let rec equal a b =
   | VFun _, _ | _, VFun _ -> fail "関数は比べられません"
   | VInt x, VInt y -> Int64.equal x y
   | VStr x, VStr y -> String.equal x y
-  | VUnit, VUnit -> true
   | VTuple xs, VTuple ys ->
       let n = Array.length xs in
       n = Array.length ys
@@ -227,7 +227,6 @@ let exec (start : start) : value =
          | None -> fail ("未定義の名前: " ^ x))
     | Let (x, v, k) -> push (KLet (x, k, env)); go env v
     | App (f, a) -> push (KArg (a, env)); go env f
-    | Unit -> ret VUnit
     | Tuple [] -> ret (VTuple [||])
     | Tuple (x :: xs) -> push (KTuple ([], xs, env)); go env x
     | Inject (s, t, p) -> push (KInject (s, t)); go env p
@@ -289,13 +288,12 @@ let run (defs : def list) =
 let rec show v =
   let rec items acc = function
     | VInject (s, tag, VTuple [| h; t |]) when s = sum1 && tag = tag1 -> items (h :: acc) t
-    | VInject (s, tag, VUnit) when s = sum1 && tag = tag2 -> Some (List.rev acc)
+    | VInject (s, tag, VTuple [||]) when s = sum1 && tag = tag2 -> Some (List.rev acc)
     | _ -> None
   in
   match v with
   | VInt n -> Int64.to_string n
   | VStr s -> quote s
-  | VUnit -> "()"
   | VTuple xs ->
       "(" ^ String.concat " | " (Array.to_list (Array.map show xs)) ^ ")"
   | VFun _ -> "<関数>"

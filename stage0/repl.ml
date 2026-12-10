@@ -207,13 +207,12 @@ let guard (limit : float) (f : unit -> outcome) : outcome =
 let rec type_of (v : Core.value) : string =
   let rec items acc = function
     | Core.VInject (s, tag, Core.VTuple [| h; t |]) when s = Core.sum1 && tag = Core.tag1 -> items (h :: acc) t
-    | Core.VInject (s, tag, Core.VUnit) when s = Core.sum1 && tag = Core.tag2 -> Some (List.rev acc)
+    | Core.VInject (s, tag, Core.VTuple [||]) when s = Core.sum1 && tag = Core.tag2 -> Some (List.rev acc)
     | _ -> None
   in
   match v with
   | Core.VInt _ -> "Int"
   | Core.VStr _ -> "Str"
-  | Core.VUnit -> "()"
   | Core.VTuple xs -> "(" ^ String.concat " | " (Array.to_list (Array.map type_of xs)) ^ ")"
   | Core.VFun _ -> "関数"
   | Core.VInject _ ->

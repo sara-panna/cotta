@@ -7,7 +7,7 @@
    片付けるのは、展開で作った束縛(名前が %o で始まるもの)だけ。利用者が書いたコードは変えない。
    - App (Lam (x, b), a)  →  Let (x, a, b)
    - Let (x, v, b)  で、x が 0 回: 捨てる(v が副作用なしのとき)
-   - Let (x, v, b)  で、v が Var / Unit: 使う場所へ入れる
+   - Let (x, v, b)  で、v が Var か () (0 個の組): 使う場所へ入れる
    - Let (x, v, b)  で、x が 1 回: v が副作用なしなら、使う場所へ入れる。
      副作用があるときは、評価の順序が変わらない位置(最初に評価される位置)のときだけ入れる
    どれも、名前の捕捉が起きないときだけ(展開した定義の束縛は、全部新しい名前にしてある)。 *)
@@ -24,7 +24,7 @@ let std_defs : (string * core) list ref = ref []
 
 let rec fv = function
   | Var x -> S.singleton x
-  | Const _ | Unit -> S.empty
+  | Const _ -> S.empty
   | Let (x, v, k) -> S.union (fv v) (S.remove x (fv k))
   | App (a, b) -> S.union (fv a) (fv b)
   | Tuple xs | Prim (_, xs) -> List.fold_left (fun s e -> S.union s (fv e)) S.empty xs
@@ -36,7 +36,7 @@ let rec fv = function
   | Rec (f, x, b) -> S.remove f (S.remove x (fv b))
 
 let rec bound = function
-  | Var _ | Const _ | Unit -> S.empty
+  | Var _ | Const _ -> S.empty
   | Let (x, v, k) -> S.add x (S.union (bound v) (bound k))
   | App (a, b) -> S.union (bound a) (bound b)
   | Tuple xs | Prim (_, xs) -> List.fold_left (fun s e -> S.union s (bound e)) S.empty xs
@@ -52,7 +52,7 @@ let rec rename env e =
   let r = rename env in
   match e with
   | Var x -> (match List.assoc_opt x env with Some y -> Var y | None -> e)
-  | Const _ | Unit -> e
+  | Const _ -> e
   | Let (x, v, k) ->
       let y = fresh x in
       Let (y, r v, rename ((x, y) :: env) k)
@@ -81,7 +81,7 @@ let occ x e =
   let n = ref 0 and under = ref false in
   let rec go inside = function
     | Var y -> if y = x then (incr n; if inside then under := true)
-    | Const _ | Unit -> ()
+    | Const _ -> ()
     | Let (_, v, k) -> go inside v; go inside k
     | App (a, b) -> go inside a; go inside b
     | Tuple xs | Prim (_, xs) -> List.iter (go inside) xs
@@ -95,7 +95,7 @@ let occ x e =
 
 let rec subst x v = function
   | Var y when y = x -> v
-  | (Var _ | Const _ | Unit) as e -> e
+  | (Var _ | Const _) as e -> e
   | Let (y, a, k) -> Let (y, subst x v a, subst x v k)
   | App (a, b) -> App (subst x v a, subst x v b)
   | Tuple xs -> Tuple (List.map (subst x v) xs)
@@ -109,7 +109,7 @@ let rec subst x v = function
 
 (* 副作用も失敗もなく、評価の順序に関わらない式 *)
 let rec pure = function
-  | Var _ | Unit | Const _ | Lam _ | Rec _ -> true
+  | Var _ | Const _ | Lam _ | Rec _ -> true
   | Tuple xs -> List.for_all pure xs
   | Inject (_, _, p) -> pure p
   | _ -> false
@@ -157,7 +157,7 @@ let step e =
   | Let (x, v, b) when is_o x ->
       let n, under = occ x b in
       let safe = S.is_empty (S.inter (fv v) (bound b)) && not (S.mem x (bound b)) in
-      let atom = (match v with Var _ | Unit -> true | _ -> false) in
+      let atom = (match v with Var _ | Tuple [] -> true | _ -> false) in
       if n = 0 && pure v then b
       else if safe && n >= 1 && atom then subst x v b
       else if safe && n = 1 && (not under) && pure v then subst x v b
@@ -169,7 +169,7 @@ let step e =
 let rec once e =
   let e =
     match e with
-    | Var _ | Const _ | Unit -> e
+    | Var _ | Const _ -> e
     | Let (x, v, k) -> Let (x, once v, once k)
     | App (a, b) -> App (once a, once b)
     | Tuple xs -> Tuple (List.map once xs)
@@ -193,7 +193,7 @@ let simplify e =
 
 let rec mentions_std = function
   | Var g -> if std_value g <> None then Some g else None
-  | Const _ | Unit -> None
+  | Const _ -> None
   | Let (_, v, k) | App (v, k) -> (match mentions_std v with Some g -> Some g | None -> mentions_std k)
   | Tuple xs | Prim (_, xs) -> List.find_map mentions_std xs
   | Inject (_, _, p) | Proj (_, p) | Lam (_, p) | Rec (_, _, p) -> mentions_std p

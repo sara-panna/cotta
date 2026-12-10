@@ -55,7 +55,8 @@ enum : uint8_t { PN_SUM_1 = 1 };  /* 最初の和(標準の二択)。リスト�
 /* 和の構成子のタグは、位置(1 始まり)。値は core.ml の tag1 / tag2 と同じ。名前(Up など)は、生成するコードが付ける */
 enum : uint8_t { PN_TAG_INVALID = 0, PN_TAG_1 = 1, PN_TAG_2 = 2 };
 
-enum pn_kind : uint8_t { PN_INT, PN_STR, PN_UNIT, PN_TUPLE, PN_INJECT, PN_FUN };
+/* () は 0 個の組(PN_TUPLE で n = 0)。「ない」専用の種類は持たない */
+enum pn_kind : uint8_t { PN_INT, PN_STR, PN_TUPLE, PN_INJECT, PN_FUN };
 
 struct pn_obj {
   uint32_t rc;
@@ -297,7 +298,6 @@ PN_API bool pn_equal(pn_val a, pn_val b) {
     switch (a->kind) {
       case PN_INT: return a->u.i == b->u.i;
       case PN_STR: return pn_str_cmp(a, b) == 0;
-      case PN_UNIT: return true;
       case PN_TUPLE:
         if (a->n != b->n) return false;
         if (a->n == 0) return true;
@@ -360,7 +360,7 @@ PN_API void pn_show_str(FILE *o, pn_val v) {
 PN_API bool pn_is_list(pn_val v) {
   for (;;) {
     if (v->kind != PN_INJECT || v->sum != PN_SUM_1) return false;
-    if (v->tag == PN_TAG_2) return v->f[0]->kind == PN_UNIT;
+    if (v->tag == PN_TAG_2) return v->f[0]->kind == PN_TUPLE && v->f[0]->n == 0;
     if (v->tag != PN_TAG_1) return false;
     pn_val p = v->f[0];
     if (p->kind != PN_TUPLE || p->n != 2) return false;
@@ -372,7 +372,6 @@ PN_API void pn_show(FILE *o, pn_val v) {
   switch (v->kind) {
     case PN_INT: fprintf(o, "%" PRId64, v->u.i); break;
     case PN_STR: pn_show_str(o, v); break;
-    case PN_UNIT: fputs("()", o); break;
     case PN_FUN: fputs("<関数>", o); break;
     case PN_TUPLE:
       fputc('(', o);
@@ -433,7 +432,7 @@ PN_API void pn_init(void) {
   sigemptyset(&sa.sa_mask);
   sigaction(SIGSEGV, &sa, nullptr);
 #endif
-  pn_unit = pn_immortal(pn_alloc(PN_UNIT, 0));
+  pn_unit = pn_immortal(pn_tuple(0, nullptr));
   pn_tag1_unit = pn_immortal(pn_inject(PN_SUM_1, PN_TAG_1, pn_unit));
   pn_tag2_unit = pn_immortal(pn_inject(PN_SUM_1, PN_TAG_2, pn_unit));
 }

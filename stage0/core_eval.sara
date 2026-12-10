@@ -10,7 +10,7 @@
    - 環境は専用の型 Env(EnvBind(名前 | 値 | 残り))。
    この版は、Overflow(整数のあふれ)をまだ見ていない *)
 
-type Core := CVar Str +| CLet (Str | Core | Core) +| CApp (Core | Core) +| CUnit
+type Core := CVar Str +| CLet (Str | Core | Core) +| CApp (Core | Core)
            +| CTuple Core* +| CInj (Int | Core) +| CSwitch (Core | Core*)
            +| CProj (Int | Core) +| CLam (Str | Core) +| CRec (Str | Str | Core)
            +| CInt Int +| CStr Str
@@ -19,7 +19,7 @@ type Core := CVar Str +| CLet (Str | Core | Core) +| CApp (Core | Core) +| CUnit
 type Arith := Add +| Sub +| Mul +| Div +| Mod;
 type Cmp := Eq +| Lt;
 
-type Value := VInt Int +| VStr Str +| VUnit +| VTuple Value* +| VInj (Int | Value)
+type Value := VInt Int +| VStr Str +| VTuple Value* +| VInj (Int | Value)
             +| VFun (Str | Core | Env) +| VRec (Str | Str | Core | Env);
 
 (* 環境。名前に値を結ぶ札を、新しいものから順に重ねる。見つかった最初のものが効く *)
@@ -32,7 +32,8 @@ type Fault := Unbound Str +| NotFunction +| NotTagged +| NotTuple +| NoArm Int
 (* ---- 小さい部品 ---- *)
 
 empty := () -> Env.EnvNil;
-unitValue := () -> Value.VUnit;
+(* () は 0 個の組。「ない」専用の構成子は持たない *)
+unitValue := <> -> Value.VTuple;
 
 (* 失敗(Down)の値。どの枝にも流れてくる値は使わない *)
 notInteger := () -> Fault.NotInteger -> inD;
@@ -66,18 +67,18 @@ rec findArm? tag := _ -> (:)? -> {
 };
 
 (* 比較の結果。成り立つなら Up (タグ 1)、成り立たなければ Down (タグ 2) *)
-yes := (1 | ()) -> Value.VInj;
-no := (2 | ()) -> Value.VInj;
+yes := (1 | unitValue) -> Value.VInj;
+no := (2 | unitValue) -> Value.VInj;
 
 (* 値から Int / Str を取り出す。型が違えば Down *)
 asInt? := _ -> {
   VInt(n) |-> n -> inU ;
-  VStr |-> notInteger ; VUnit |-> notInteger ; VTuple |-> notInteger ;
+  VStr |-> notInteger ; VTuple |-> notInteger ;
   VInj |-> notInteger ; VFun |-> notInteger ; VRec |-> notInteger
 };
 asStr? := _ -> {
   VStr(s) |-> s -> inU ;
-  VInt |-> notString ; VUnit |-> notString ; VTuple |-> notString ;
+  VInt |-> notString ; VTuple |-> notString ;
   VInj |-> notString ; VFun |-> notString ; VRec |-> notString
 };
 
@@ -103,7 +104,7 @@ order op m := _ -> (n) |-> op -> {
 compare? op := _ -> (x | y) |-> x -> {
   VInt(m) |-> y -> asInt? ->? order op m ;
   VStr(s) |-> y -> asStr? ->? order op s ;
-  VUnit |-> mismatch ; VTuple |-> mismatch ; VInj |-> mismatch ; VFun |-> mismatch ; VRec |-> mismatch
+  VTuple |-> mismatch ; VInj |-> mismatch ; VFun |-> mismatch ; VRec |-> mismatch
 };
 
 (* 値の組み立て(失敗しないので ? なし。->? の後ろに置くと、結果が Up で包まれる) *)
@@ -113,7 +114,7 @@ pairWith x := _ -> (x | _);
 
 proj? i := _ -> {
   VTuple(xs) |-> xs -> nthIn? i ;
-  VInt |-> notTuple ; VStr |-> notTuple ; VUnit |-> notTuple ;
+  VInt |-> notTuple ; VStr |-> notTuple ;
   VInj |-> notTuple ; VFun |-> notTuple ; VRec |-> notTuple
 };
 
@@ -133,7 +134,6 @@ rec eval? env := _ -> {
   CVar(x) |-> env -> lookup? x ;
   CLet(x | v | k) |-> v -> eval? env ->? bindThen? x k env ;
   CApp(f | a) |-> f -> eval? env ->? applyTo? a env ;
-  CUnit |-> unitValue -> inU ;
   CTuple(xs) |-> xs -> evalAll? env ->? Value.VTuple ;
   CInj(t | p) |-> p -> eval? env ->? tagged t ;
   CSwitch(s | arms) |-> s -> eval? env ->? chooseArm? arms env ;
@@ -155,12 +155,12 @@ and applyTo? a env := _ -> (fv) |-> a -> eval? env ->? apply? fv
 and apply? f := _ -> (a) |-> f -> {
   VFun(x | b | e) |-> b -> eval? (e -> extend x a) ;
   VRec(s | x | b | e) |-> b -> eval? (e -> extend s f -> extend x a) ;
-  VInt |-> notFunction ; VStr |-> notFunction ; VUnit |-> notFunction ;
+  VInt |-> notFunction ; VStr |-> notFunction ;
   VTuple |-> notFunction ; VInj |-> notFunction
 }
 and chooseArm? arms env := _ -> {
   VInj(t | p) |-> arms -> findArm? t ->? enterArm? env p ;
-  VInt |-> notTagged ; VStr |-> notTagged ; VUnit |-> notTagged ;
+  VInt |-> notTagged ; VStr |-> notTagged ;
   VTuple |-> notTagged ; VFun |-> notTagged ; VRec |-> notTagged
 }
 and enterArm? env p := _ -> (b | body) |-> body -> eval? (env -> extend b p)

@@ -598,7 +598,6 @@ and lower_t scope input line = function
         error l (x ^ " はまだ定義されていません");
       Var x
   | Lit c -> Const c
-  | Pair [] -> Unit
   | Pair es -> Tuple (List.map (lower scope input line) es)
   | ListLit es ->
       (* 先頭から順に評価する(std'cons 先頭 (残り) の入れ子) *)

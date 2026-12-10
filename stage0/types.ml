@@ -19,7 +19,7 @@ type ty =
   | TFun of ty * ty                      (* A => B *)
   | TTup of (string option * ty) list    (* (A | B)、( kept: B* | dropped: C* ) *)
   | TSum of ty * ty                      (* A +| B *)
-  | TUnit                                (* () *)
+  (* () は 0 個の組 TTup []。「ない」専用の型は持たない(Core の Tuple [] と同じ) *)
 
 and tv = Unbound of int | Link of ty
 
@@ -38,7 +38,7 @@ let rec occurs r t =
   | TList a -> occurs r a
   | TFun (a, b) | TSum (a, b) -> occurs r a || occurs r b
   | TTup l -> List.exists (fun (_, t) -> occurs r t) l
-  | TGen _ | TUnit -> false
+  | TGen _ -> false
 
 exception Mismatch of ty * ty
 
@@ -51,7 +51,6 @@ let rec unify a b =
   else
     match a, b with
     | TVar r, t | t, TVar r -> if occurs r t then raise (Mismatch (a, b)) else r := Link t
-    | TUnit, TUnit -> ()
     | TCon (n, xs), TCon (m, ys) ->
       if n = m && List.length xs = List.length ys then List.iter2 unify xs ys
       else if List.mem n numeric && List.mem m numeric then ()
@@ -71,7 +70,7 @@ let instantiate (t : ty) : ty =
       (match Hashtbl.find_opt tbl n with
        | Some v -> v
        | None -> let v = fresh () in Hashtbl.add tbl n v; v)
-    | TVar _ | TUnit -> t
+    | TVar _ -> t
     | TCon (n, xs) -> TCon (n, List.map go xs)
     | TList a -> TList (go a)
     | TFun (a, b) -> TFun (go a, go b)
@@ -87,7 +86,6 @@ let rec has_free t =
   | TList a -> has_free a
   | TFun (a, b) | TSum (a, b) -> has_free a || has_free b
   | TTup l -> List.exists (fun (_, t) -> has_free t) l
-  | TUnit -> false
 
 (* ---- 表示 ---- *)
 
@@ -112,7 +110,6 @@ let rec show ctx ?(prec = 0) t =
   | TVar { contents = Unbound id } -> var_name ctx id
   | TVar _ -> "?"
   | TGen n -> n
-  | TUnit -> "()"
   | TCon (n, []) -> n
   | TCon (n, xs) -> paren (prec >= 2) (n ^ " " ^ String.concat " " (List.map (show ctx ~prec:2) xs))
   | TList a -> show ctx ~prec:2 a ^ "*"
@@ -312,7 +309,7 @@ and ty_atom st =
   | Some { k = Word; s = w; _ } -> advance st; if st.is_var w then TGen w else TCon (w, [])
   | Some { k = Punct; s = "("; _ } ->
     advance st;
-    if is_p st ")" then (advance st; TUnit)
+    if is_p st ")" then (advance st; TTup [])
     else begin
       let items = ref [] in
       let fin = ref false in
@@ -698,7 +695,7 @@ and pattern env (s : ty) (pat : string) : ty * (string * ty) list =
          | Some t ->
            (match prune t with
             | TFun (p, res) -> unify s res; p
-            | res -> unify s res; TUnit)
+            | res -> unify s res; TTup [])
          | None -> fresh ())
     in
     (* 名前の束縛: ( … ) の中 *)
@@ -764,7 +761,7 @@ and atom env (text : string) : ty =
          TList el
        | "(" ->
          let s = inner () in
-         if s = "" then TUnit
+         if s = "" then TTup []
          else begin
            let parts = split_text s "|" in
            if List.length parts > 1 then
