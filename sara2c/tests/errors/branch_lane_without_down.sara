@@ -1,0 +1,6 @@
+(* 期待: コンパイルエラー: 5行目: ParseErr は下のレーンの中身です。Down(ParseErr …) か d'ParseErr と書きます *)
+type ParseErr := ParseErr Str;
+main := "a" -> ParseErr.ParseErr -> inD -> {
+  Up(o) |-> o ;
+  ParseErr(p) |-> p
+};

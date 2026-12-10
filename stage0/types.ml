@@ -18,7 +18,8 @@ type ty =
   | TList of ty                          (* A* *)
   | TFun of ty * ty                      (* A => B *)
   | TTup of (string option * ty) list    (* (A | B)、( kept: B* | dropped: C* ) *)
-  | TSum of ty * ty                      (* A +| B *)
+  | TSum of ty * ty                      (* u'A +| d'B。上のレーンと下のレーン *)
+  | TLane of ty list                     (* 下のレーンに 2 つ以上の型が並んだもの(d'P +| d'E)。順番はなく、同じ型は 1 つ *)
   (* () は 0 個の組 TTup []。「ない」専用の型は持たない(Core の Tuple [] と同じ) *)
 
 and tv = Unbound of int | Link of ty
@@ -38,6 +39,7 @@ let rec occurs r t =
   | TList a -> occurs r a
   | TFun (a, b) | TSum (a, b) -> occurs r a || occurs r b
   | TTup l -> List.exists (fun (_, t) -> occurs r t) l
+  | TLane l -> List.exists (occurs r) l
   | TGen _ -> false
 
 exception Mismatch of ty * ty
@@ -60,6 +62,7 @@ let rec unify a b =
     | TFun (x1, y1), TFun (x2, y2) -> unify x1 x2; unify y1 y2
     | TSum (x1, y1), TSum (x2, y2) -> unify x1 x2; unify y1 y2
     | TTup xs, TTup ys when List.length xs = List.length ys -> List.iter2 (fun (_, x) (_, y) -> unify x y) xs ys
+    | TLane xs, TLane ys when List.length xs = List.length ys -> List.iter2 unify xs ys   (* どちらも同じ順に並べてある *)
     | _ -> raise (Mismatch (a, b))
 
 (* シグネチャの型変数を、新しい型変数に付け替える *)
@@ -77,6 +80,7 @@ let instantiate (t : ty) : ty =
     | TFun (a, b) -> TFun (go a, go b)
     | TSum (a, b) -> TSum (go a, go b)
     | TTup l -> TTup (List.map (fun (n, t) -> (n, go t)) l)
+    | TLane l -> TLane (List.map go l)
   in
   go t
 
@@ -87,6 +91,28 @@ let rec has_free t =
   | TList a -> has_free a
   | TFun (a, b) | TSum (a, b) -> has_free a || has_free b
   | TTup l -> List.exists (fun (_, t) -> has_free t) l
+  | TLane l -> List.exists has_free l
+
+(* 下のレーンの集まり。並べる順は型の名前で決める(書いた順に依らない)。同じ型は 1 つにまとめる *)
+let rec lane_key t =
+  match prune t with
+  | TCon (n, xs) -> n ^ String.concat "" (List.map (fun x -> " " ^ lane_key x) xs)
+  | TList a -> lane_key a ^ "*"
+  | TTup l -> "(" ^ String.concat "|" (List.map (fun (_, t) -> lane_key t) l) ^ ")"
+  | TFun (a, b) -> lane_key a ^ "=>" ^ lane_key b
+  | TGen n -> n
+  | TVar _ -> "?"
+  | TSum (a, b) -> lane_key a ^ "+|" ^ lane_key b
+  | TLane l -> String.concat "+|" (List.map lane_key l)
+
+let lane_of t = match prune t with TLane l -> l | t' -> [ t' ]
+
+let mk_lane (l : ty list) : ty =
+  let l = List.concat_map lane_of l in
+  let rec dedup = function [] -> [] | t :: tl -> t :: dedup (List.filter (fun u -> lane_key u <> lane_key t) tl) in
+  match List.sort (fun a b -> compare (lane_key a) (lane_key b)) (dedup l) with
+  | [ t ] -> t
+  | l -> TLane l
 
 (* ---- 表示 ---- *)
 
@@ -123,8 +149,8 @@ let rec show ctx ?(prec = 0) t =
       | TList x when (match prune x with TCon (_, []) | TGen _ | TVar _ | TTup _ -> true | _ -> false) -> m ^ show ctx ~prec:2 t
       | _ -> m ^ "(" ^ show ctx t ^ ")"
     in
-    let rec downs t = match prune t with TSum (x, y) -> x :: downs y | t' -> [ t' ] in
-    paren (prec >= 2) (String.concat " +| " (mark "u'" a :: List.map (mark "d'") (downs b)))
+    paren (prec >= 2) (String.concat " +| " (mark "u'" a :: List.map (mark "d'") (lane_of b)))
+  | TLane l -> paren (prec >= 1) (String.concat " +| " (List.map (show ctx ~prec:1) l))
   | TTup l ->
     "("
     ^ String.concat " | "
@@ -252,7 +278,7 @@ let rec ty_fun st =
    2 レールの型では、選択肢の全部に印を付ける。上は 1 つ。印のない和(レーンのない和)は、
    型の式には書かない(type の宣言で名前を付ける)。
    同じレーンの同じ型は 1 つにまとまる(d'Str +| d'Str は d'Str)。上と下はまとまらない(u'() +| d'() は 2 つの値)。
-   下に選択肢が 2 つ以上あるときは、今は右へ入れ子の二択として持つ(名前の集まりはまだ持てない) *)
+   下に選択肢が 2 つ以上あるときは、順番のない集まり TLane として持つ *)
 and ty_sum st =
   let rec ops acc =
     let a = ty_app st in
@@ -262,11 +288,6 @@ and ty_sum st =
     | TCon (("Up" | "上"), [ x ]) -> `Up x
     | TCon (("Down" | "下"), [ x ]) -> `Down x
     | t -> `Plain t
-  in
-  let rec fold = function
-    | [] -> raise (Parse "+| の片側が空です")
-    | [ t ] -> t
-    | t :: tl -> TSum (t, fold tl)
   in
   let rec dedup = function
     | [] -> []
@@ -281,7 +302,7 @@ and ty_sum st =
     let downs = dedup (List.filter_map (fun t -> match side t with `Down x -> Some x | _ -> None) l) in
     (match ups, downs with
      | [ _ ], [] -> raise (Parse "下(d')の選択肢がありません")
-     | [ u ], _ -> TSum (u, fold downs)
+     | [ u ], _ -> TSum (u, mk_lane downs)
      | [], _ -> raise (Parse "上(u')の選択肢がありません")
      | _ -> raise (Parse "上(u')が 2 つあります"))
 
@@ -614,6 +635,7 @@ let rec same (a : ty) (b : ty) : bool =
   | TCon (n, xs), TCon (m, ys) -> n = m && List.length xs = List.length ys && List.for_all2 same xs ys
   | TList x, TList y -> same x y
   | TFun (a, b), TFun (c, d) | TSum (a, b), TSum (c, d) -> same a c && same b d
+  | TLane l, TLane l' -> List.length l = List.length l' && List.for_all2 same l l'
   | TTup l, TTup l' ->
     List.length l = List.length l' && List.for_all2 (fun (n, x) (m, y) -> n = m && same x y) l l'
   | _ -> false
@@ -622,15 +644,9 @@ let rec same (a : ty) (b : ty) : bool =
    和は名前の集まりなので、もう入っている型は足さない(E +| E は E)。
    どちらかがわからない(型変数)ときは、連ねた結果もわからないとする *)
 let down_add (e : ty) (f : ty) : ty =
-  let rec alts t = match prune t with TSum (a, b) -> a :: alts b | t' -> [ t' ] in
-  let rec add t =
-    match prune t with
-    | TSum (a, b) -> TSum (a, add b)
-    | t' -> TSum (t', f)
-  in
   match prune e, prune f with
   | TVar _, _ | _, TVar _ -> fresh ()
-  | _ -> if List.exists (same f) (alts e) then e else add e
+  | _ -> mk_lane [ e; f ]
 
 (* _ か ①〜⑳ を含むか(括弧の中も見る。Front の uses_input と同じく、段の中の _ は流れてきた値) *)
 let has_hole (toks : tok array) : bool =
@@ -789,6 +805,42 @@ and branch env text toks ~flow : result =
     { fn = None; out = res; err = None }
   end
   else begin
+  (* 別の和の構成子が並ぶ枝は、下のレーンの集まりを分けている。先に集まりの型を決める *)
+  let pats =
+    List.filter_map
+      (fun arm -> let at = tokenize arm in
+        match top_positions at "|->" with p :: _ -> Some (String.trim (String.sub arm 0 at.(p).a)) | [] -> None)
+      arms
+  in
+  let lane_ctors lower =
+    List.filter_map
+      (fun pat ->
+        let pt = tokenize pat in
+        if Array.length pt = 0 then None
+        else
+          let w0 = pt.(0).s in
+          let inner_head () =
+            if Array.length pt >= 3 && pt.(1).s = "(" then Some pt.(2).s else None
+          in
+          let c =
+            match lane_prefix w0, lower with
+            | Some (false, rest), true -> Some rest
+            | None, true when w0 = "Down" || w0 = "下" -> inner_head ()
+            | None, false when not (List.mem w0 [ "Up"; "上"; "Down"; "下"; "else" ]) -> Some w0
+            | _ -> None
+          in
+          Option.bind c (ctor_res env))
+      pats
+  in
+  let distinct l = List.length (List.sort_uniq compare (List.map lane_key l)) >= 2 in
+  (let l = lane_ctors true in
+   if distinct l then
+     (match prune s with
+      | TSum (_, r) -> (try unify r (mk_lane l) with Mismatch _ -> ())
+      | TVar _ -> unify s (TSum (fresh (), mk_lane l))
+      | _ -> ()));
+  (let l = lane_ctors false in
+   if distinct l then (try unify s (mk_lane l) with Mismatch _ -> ()));
   List.iter
     (fun arm ->
       let at = tokenize arm in
@@ -814,7 +866,29 @@ and branch env text toks ~flow : result =
   { fn = Some (TFun (s, res)); out = res; err = None }
   end
 
-(* 枝の左辺(Up、Down#メモ、Cons(head: h | tail: t) など)。タグを1枚はがした中身の型と、束縛する名前を返す *)
+(* u'X / d'X: (上なら true, X) *)
+and lane_prefix w =
+  if String.length w > 2 && (String.sub w 0 2 = "u'" || String.sub w 0 2 = "d'") then
+    Some (w.[0] = 'u', String.sub w 2 (String.length w - 2))
+  else None
+
+(* 構成子の和の型 *)
+and ctor_res env c =
+  match lookup env c with
+  | Some t -> (match prune t with TFun (_, res) -> Some res | res -> Some res)
+  | None -> None
+
+(* 構成子の和 res を、値の型 s に当てはめる。s が下のレーンの集まりなら、その中の同じ名前の型 *)
+and fit s res =
+  match prune s, prune res with
+  | TLane l, TCon (n, _) ->
+    (match List.find_opt (fun t -> match prune t with TCon (m, _) -> m = n | _ -> false) l with
+     | Some t -> unify t res
+     | None -> raise (Mismatch (s, res)))
+  | _ -> unify s res
+
+(* 枝の左辺(Up、Down#メモ、Cons(head: h | tail: t)、d'ParseErr(p)、Down(ParseErr(p))、else など)。
+   タグをはがした中身の型と、束縛する名前を返す。else は札をはがさず、値そのもの *)
 and pattern env (s : ty) (pat : string) : ty * (string * ty) list =
   let toks = tokenize pat in
   if Array.length toks = 0 then (fresh (), [])
@@ -825,6 +899,13 @@ and pattern env (s : ty) (pat : string) : ty * (string * ty) list =
       | TSum (l, r) -> (l, r)
       | _ -> let l = fresh () and r = fresh () in unify s (TSum (l, r)); (l, r)
     in
+    match lane_prefix w0 with
+    | _ when w0 = "else" -> (s, [])
+    | Some (up, rest) ->
+      (* d'ParseErr(p) は Down(ParseErr(p)) *)
+      let lane = if up then fst (sides ()) else snd (sides ()) in
+      pattern env lane (rest ^ String.sub pat toks.(0).b (String.length pat - toks.(0).b))
+    | None ->
     let payload =
       match w0 with
       | _ when List.mem w0 env.amb -> fresh ()
@@ -834,10 +915,24 @@ and pattern env (s : ty) (pat : string) : ty * (string * ty) list =
         (match lookup env c with
          | Some t ->
            (match prune t with
-            | TFun (p, res) -> unify s res; p
-            | res -> unify s res; TTup [])
+            | TFun (p, res) -> fit s res; p
+            | res -> fit s res; TTup [])
          | None -> fresh ())
     in
+    (* 入れ子のパターン Down(ParseErr(p)): ( の中が構成子で始まるなら、中身をもう一度分ける *)
+    let nested =
+      if Array.length toks >= 3 && toks.(1).s = "(" then
+        let c = toks.(2).s in
+        let close = match_close toks 1 in
+        if close = Array.length toks - 1
+           && (lane_prefix c <> None || List.mem c [ "Up"; "上"; "Down"; "下" ] || List.mem_assoc c env.ctors)
+        then Some (String.sub pat toks.(2).a (toks.(close).a - toks.(2).a))
+        else None
+      else None
+    in
+    match nested with
+    | Some inner -> pattern env payload inner
+    | None ->
     (* 名前の束縛: ( … ) の中 *)
     let binds =
       let opens = ref (-1) in

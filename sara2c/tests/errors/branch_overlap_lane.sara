@@ -1,0 +1,8 @@
+(* 期待: コンパイルエラー: 6行目: Down の枝と Down(ParseErr …) の枝が重なっています。Down で受けるか、中身の枝を全部書きます *)
+(* 枝には順番がないので、重なる枝は書けない(左から順に試すのではない) *)
+type ParseErr := ParseErr Str;
+main := "a" -> ParseErr.ParseErr -> inD -> {
+  Up(o) |-> o ;
+  d'ParseErr(p) |-> p ;
+  Down |-> "失敗"
+};

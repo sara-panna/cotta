@@ -26,10 +26,10 @@ let rec fv = function
   | Tuple xs | Prim (_, xs) -> List.fold_left (fun s e -> S.union s (fv e)) S.empty xs
   | Inject (_, _, p) -> fv p
   | Proj (_, t) -> fv t
-  | Switch (s, arms) ->
+  | Switch (s, arms, e) ->
       List.fold_left
         (fun acc a -> S.union acc (S.remove a.bind (fv a.body)))
-        (fv s) arms
+        (fv s) (Opt.all_arms arms e)
   | Open (xs, t, k) -> S.union (fv t) (S.diff (fv k) (S.of_list xs))
   | Lam (x, b) -> S.remove x (fv b)
   | List xs -> List.fold_left (fun s e -> S.union s (fv e)) S.empty xs
@@ -256,7 +256,7 @@ let rec expr g fc env (e : core) : string =
       t
   | Prim (p, _) -> error ("演算の引数の数が合いません: " ^ prim_name p)
   | Lam (x, b) -> closure g fc env ~param:x ~body:b
-  | Switch (s, arms) -> switch g fc env ~tail:false s arms
+  | Switch (s, arms, e) -> switch g fc env ~tail:false s arms e
   | Guard (arms, e) -> guard g fc env ~tail:false arms e
   | List [] -> "pn_nil"   (* 空のリストは不滅の 1 つ *)
   | List xs ->
@@ -305,7 +305,7 @@ and tail_expr g fc env (e : core) : unit =
   | Open (xs, t, k) ->
       let env', _ = open_tuple g fc env xs t k in
       tail_expr g fc env' k
-  | Switch (s, arms) -> ignore (switch g fc env ~tail:true s arms)
+  | Switch (s, arms, e) -> ignore (switch g fc env ~tail:true s arms e)
   | Guard (arms, e) -> ignore (guard g fc env ~tail:true arms e)
   | _ ->
       let r = expr g fc env e in
@@ -361,7 +361,44 @@ and member_labels g (arms : arm list) : arm -> string =
    Up / Down の枝は、C では 上 / 下 と書く(生成するコードの先頭で PN_UP / PN_DOWN の別名にする)。
    宣言した和の枝は、名前から作った enum(PN_色_RED など)で書く。
    定数を左に置く(どの行も聞いているのは tag だから、上か下かを目で拾いやすい) *)
-and switch g fc env ~tail s arms : string = switch_general g fc env ~tail s arms
+and switch g fc env ~tail s arms e : string =
+  match arms, e with
+  | a :: rest, None when List.for_all (fun (b : arm) -> b.sum = a.sum) rest -> switch_general g fc env ~tail s arms
+  | _ -> switch_mixed g fc env ~tail s arms e
+
+(* 別の和の構成子が並ぶ分岐(下のレーンの型を分ける)と、else のある分岐。
+   (和の番号, タグ)を 1 つずつ確かめる。else は、札をはがさず値そのものを受ける *)
+and switch_mixed g fc env ~tail s arms e : string =
+  let all = Opt.all_arms arms e in
+  let ts = expr g fc (later env (arms_fv all)) s in
+  emit fc "(void)pn_tag(%s);" ts;
+  let r = fresh g "r" in
+  if not tail then emit fc "pn_val %s = nullptr;" r;
+  let finish env' mine body =
+    if tail then tail_expr g fc env' body
+    else begin
+      let v = expr g fc env' body in
+      List.iter (fun b -> emit fc "pn_drop(%s);" b) mine;
+      emit fc "%s = %s;" r v
+    end
+  in
+  let indented f = fc.ind <- fc.ind + 1; f (); fc.ind <- fc.ind - 1 in
+  List.iteri
+    (fun i (a : arm) ->
+      emit fc "%s (pn_is(%s, %d, %d)) {" (if i = 0 then "if" else "} else if") ts a.sum a.tag;
+      indented (fun () ->
+          let b = fresh g "b" in
+          emit fc "pn_val %s = pn_dup(pn_payload(%s));" b ts;
+          emit fc "pn_drop(%s);" ts;
+          finish { env with vars = M.add a.bind b env.vars; owned = b :: env.owned } [ b ] a.body))
+    arms;
+  (match arms with [] -> emit fc "{" | _ -> emit fc "} else {");
+  indented (fun () ->
+      match e with
+      | Some f -> finish { env with vars = M.add f.ebind ts env.vars; owned = ts :: env.owned } [ ts ] f.ebody
+      | None -> emit fc "pn_fail(\"合う枝がありません\");");
+  emit fc "}";
+  if tail then (emit fc "unreachable();"; "") else r
 
 (* テストで腕を 1 本選ぶ。値(Up / Down)は作らずに、C の比較と空かどうかで分ける。
    全部の腕の引数を書いた順に作ってから、テストを全部調べる。2 つ以上成り立てば止まる。

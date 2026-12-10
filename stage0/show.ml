@@ -90,7 +90,7 @@ let rec uses x = function
   | Tuple xs | List xs | Prim (_, xs) -> List.exists (uses x) xs
   | Inject (_, _, p) | Proj (_, p) -> uses x p
   | Open (ys, t, k) -> uses x t || ((not (List.mem x ys)) && uses x k)
-  | Switch (s, arms) -> uses x s || List.exists (fun a -> a.bind <> x && uses x a.body) arms
+  | Switch (s, arms, e) -> uses x s || List.exists (fun a -> a.bind <> x && uses x a.body) (Opt.all_arms arms e)
   | Lam (y, b) -> y <> x && uses x b
   | Guard (arms, e) ->
       uses x e || List.exists (fun g -> List.exists (uses x) g.args || (g.gbind <> x && uses x g.gbody)) arms
@@ -110,7 +110,7 @@ let rec chain e =
   | Inject (s, t, p) -> let h, st = chain p in (h, st @ [ SName (ctor s t) ])
   | Proj (_, Var _) -> (e, [])
   | Proj (i, t) -> let h, st = chain t in (h, st @ [ SProj i ])
-  | Switch (s, arms) -> let h, st = chain s in (h, st @ [ SSwitch arms ])
+  | Switch (s, arms, e) -> let h, st = chain s in (h, st @ [ SSwitch (Opt.all_arms arms e) ])
   | Guard ([ { test = Uncons; args = [ x ]; gbind; gbody } ], e) ->
       (* (:)? の腕で Up / Down に包むだけなら (:)?、すぐ分けるなら (:)? -> { Up(p) |-> … ; Down |-> … } と見せる *)
       let h, st = chain x in
@@ -136,8 +136,8 @@ let rec count x = function
   | Tuple xs | List xs | Prim (_, xs) -> List.fold_left (fun n e -> n + count x e) 0 xs
   | Inject (_, _, p) | Proj (_, p) -> count x p
   | Open (ys, t, k) -> count x t + if List.mem x ys then 0 else count x k
-  | Switch (s, arms) ->
-      List.fold_left (fun n a -> n + if a.bind = x then 0 else count x a.body) (count x s) arms
+  | Switch (s, arms, e) ->
+      List.fold_left (fun n a -> n + if a.bind = x then 0 else count x a.body) (count x s) (Opt.all_arms arms e)
   | Lam (y, b) -> if y = x then 0 else count x b
   | Guard (arms, e) ->
       List.fold_left
@@ -146,7 +146,8 @@ let rec count x = function
 
 (* 枝の受けた名前が、本体の流れの頭に 1 回だけ出るなら、sara と同じく _ と書ける *)
 let pat a =
-  let c = ctor a.sum a.tag in
+  (* else は札をはがさず、値そのものを受ける(tag が -1。Opt.all_arms) *)
+  let c = if a.tag = -1 then "else" else ctor a.sum a.tag in
   if not (uses a.bind a.body) then c
   else if
     String.length a.bind > 1 && a.bind.[0] = '%'
@@ -164,8 +165,8 @@ let opens_at x = function
 
 let arm_view a =
   match opens_at a.bind a.body with
-  | Some (xs, k) -> (ctor a.sum a.tag ^ names xs, k)
-  | None -> (pat a, a.body)
+  | Some (xs, k) when a.tag <> -1 -> (ctor a.sum a.tag ^ names xs, k)
+  | _ -> (pat a, a.body)
 
 let lam_view x b =
   match opens_at x b with
@@ -180,7 +181,7 @@ let rec has_let = function
   | Tuple xs | List xs | Prim (_, xs) -> List.exists has_let xs
   | Inject (_, _, p) | Proj (_, p) -> has_let p
   | Lam (x, b) -> has_let (snd (lam_view x b))
-  | Switch (s, arms) -> has_let s || List.exists (fun a -> has_let (snd (arm_view a))) arms
+  | Switch (s, arms, e) -> has_let s || List.exists (fun a -> has_let (snd (arm_view a))) (Opt.all_arms arms e)
   | Guard (arms, e) -> has_let e || List.exists (fun g -> List.exists has_let g.args || has_let g.gbody) arms
 
 (* ---- 1 行に書く ---- *)

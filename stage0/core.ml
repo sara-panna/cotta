@@ -14,6 +14,9 @@
      タグは、和の中の構成子の位置で、1 始まり(Up = 1, Down = 2)。
      構成子の正体は(和の番号, タグ)の組。枝も和の番号を持ち、両方が合う枝を選ぶ
      (色.Red と 形.Circle はどちらもタグ 1 だが、取り違えない)。
+     枝には順番がなく、(和の番号, タグ)が重ならない。1 つの分岐に、別の和の構成子が並んでもよい
+     (下のレーンに型が 2 つ以上並ぶとき。d'ParseErr(p) と d'EvalErr(e) を分ける内の分岐)。
+     else は「ほかのどれでもない」を受ける。札をはがさず、値そのものを受ける。
      左上を原点にして、右へ、下へ増える。0 はどのタグでもない。
    - 再帰は式の中に置かない。プログラム(定義の組の列)の性質で、定義どうしが名前で呼び合う(下の group) *)
 
@@ -35,7 +38,7 @@ type core =
   | Tuple of core list                     (* () は 0 個の組 Tuple []。何もないことを 1 つの値にしたもの *)
   | List of core list                      (* <a, b>。横の積(有限で、全部が一度にある)。和ではない *)
   | Inject of int * int * core             (* 和の番号(表示用の札), タグ(その和の中の位置), 中身 *)
-  | Switch of core * arm list
+  | Switch of core * arm list * fallback option   (* 枝と else *)
   | Proj of int * core
   | Open of string list * core * core      (* 名前の列, 束, 続き。t -> (x | y) |-> k。成分の数が名前の数と違えば止まる *)
   | Lam of string * core                   (* 引数, 本体 *)
@@ -46,6 +49,9 @@ type core =
 (* name は構成子の名前(Up、Down、Red など)。読み手向けの札で、評価には使わない *)
 and arm = { sum : int; tag : int; name : string; bind : string; body : core }
 (* sum: 和の番号(Inject と同じ) *)
+
+(* Switch の else: 分けた値そのものを bind に受ける *)
+and fallback = { ebind : string; ebody : core }
 
 (* Guard の腕: テストと、その引数、テストが成り立ったときに受け取るものの名前、本体 *)
 and garm = { test : test; args : core list; gbind : string; gbody : core }
@@ -97,7 +103,10 @@ let rec to_sexp = function
   | Tuple xs -> node "tuple" (List.map to_sexp xs)
   | List xs -> node "list" (List.map to_sexp xs)
   | Inject (s, t, p) -> node "inject" [ num s; num t; Atom (Prelude.name_of s t); to_sexp p ]   (* 枝と同じく 和 タグ 名前 *)
-  | Switch (s, arms) -> node "switch" (to_sexp s :: List.map arm_to_sexp arms)
+  | Switch (s, arms, e) ->
+      node "switch"
+        ((to_sexp s :: List.map arm_to_sexp arms)
+        @ match e with Some { ebind; ebody } -> [ node "else" [ Atom ebind; to_sexp ebody ] ] | None -> [])
   | Proj (i, t) -> node "proj" [ num i; to_sexp t ]
   | Open (xs, t, k) -> node "open" [ Node (List.map (fun x -> Atom x) xs); to_sexp t; to_sexp k ]
   | Lam (x, b) -> node "lam" [ Atom x; to_sexp b ]
@@ -274,7 +283,7 @@ type frame =
   | KTuple of value list * core list * value Env.t         (* 評価済み(逆順)と、残り *)
   | KList of value list * core list * value Env.t
   | KInject of int * int
-  | KSwitch of arm list * value Env.t
+  | KSwitch of arm list * fallback option * value Env.t
   | KProj of int
   | KOpen of string list * core * value Env.t             (* 束を開いて名前を付け、続きを評価する *)
   | KPrim of prim * value list * core list * value Env.t   (* 評価済みの引数(逆順)と、残り *)
@@ -308,7 +317,7 @@ let exec (start : start) : value =
     | List [] -> ret (VList [])
     | List (x :: xs) -> push (KList ([], xs, env)); go env x
     | Inject (s, t, p) -> push (KInject (s, t)); go env p
-    | Switch (s, arms) -> push (KSwitch (arms, env)); go env s
+    | Switch (s, arms, e) -> push (KSwitch (arms, e, env)); go env s
     | Proj (i, t) -> push (KProj i); go env t
     | Open (xs, t, k) -> push (KOpen (xs, k, env)); go env t
     | Lam (x, b) -> ret (VFun (x, b, env))
@@ -339,12 +348,13 @@ let exec (start : start) : value =
          | KList (done_, [], _) -> ret (VList (List.rev (v :: done_)))
          | KList (done_, x :: xs, env) -> push (KList (v :: done_, xs, env)); go env x
          | KInject (s, t) -> ret (VInject (s, t, v))
-         | KSwitch (arms, env) ->
+         | KSwitch (arms, e, env) ->
              (match v with
               | VInject (s, t, payload) ->
-                  (match List.find_opt (fun a -> a.tag = t) arms with
-                   | Some a when a.sum = s -> go (Env.add a.bind payload env) a.body
-                   | _ -> fail "合う枝がありません")
+                  (match List.find_opt (fun a -> a.sum = s && a.tag = t) arms, e with
+                   | Some a, _ -> go (Env.add a.bind payload env) a.body
+                   | None, Some { ebind; ebody } -> go (Env.add ebind v env) ebody
+                   | None, None -> fail "合う枝がありません")
               | _ -> fail "タグのない値は分岐できません")
          | KProj i ->
              (match v with

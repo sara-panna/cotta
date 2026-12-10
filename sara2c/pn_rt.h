@@ -218,6 +218,9 @@ PN_API inline void pn_check_sum(pn_val v, uint8_t sum) {
   if (v->sum != sum) pn_fail("合う枝がありません");
 }
 
+/* 値 v(借用)が、和 sum の構成子 tag か。別の和の構成子が並ぶ分岐と、else のある分岐で使う */
+PN_API inline bool pn_is(pn_val v, uint8_t sum, uint8_t tag) { return v->sum == sum && v->tag == tag; }
+
 /* 借用。タグを持つ値 v が drop される前に dup すること */
 PN_API inline pn_val pn_payload(pn_val v) { return v->f[0]; }
 

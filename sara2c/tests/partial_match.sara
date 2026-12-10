@@ -1,0 +1,38 @@
+(* 部分的パターンマッチング。パターンは途中で止めてよい(Down で、下のレーンをまとめて受ける)。
+   d'ParseErr(p) は Down(ParseErr(p)) の短い書き方で、p は構成子 ParseErr の中身。
+   下のレーンには別の型の構成子が並ぶ。構成子の正体は(和の番号, タグ)なので、そのまま見分けられる *)
+type ParseErr := ParseErr Str;
+type EvalErr := DivZero +| Unbound Str;
+
+parse? := _ -> { ("" = _)? -> "空です" -> ParseErr.ParseErr -> inD ; else -> _ -> inU };
+eval? := _ -> { ("x" = _)? -> "x" -> EvalErr.Unbound -> inD ; ("0" = _)? -> () -> EvalErr.DivZero -> inD ; else -> _ -> inU };
+run := _ -> parse? ->? eval?;
+
+(* レーンだけで受ける *)
+short := _ -> run -> { Up(out) |-> out ; Down |-> "失敗しました" };
+
+(* 印をそのまま腕の札に *)
+full := _ -> run -> {
+  Up(out)       |-> out ;
+  d'ParseErr(p) |-> p ;
+  d'Unbound(n)  |-> n ;
+  d'DivZero     |-> "0 で割りました"
+};
+
+(* Down で受けて、腕の中でもう一度 { } を開く *)
+open := _ -> run -> {
+  Up(out) |-> out ;
+  Down    |-> _ -> { ParseErr(p) |-> p ; Unbound(n) |-> n ; DivZero |-> "零" }
+};
+
+(* else は最後。札をはがさず、値そのものを受ける *)
+rest := _ -> run -> {
+  Up(out)       |-> out ;
+  d'ParseErr(p) |-> p ;
+  else          |-> "そのほか"
+};
+
+main := ( "1" -> short | "" -> short
+        | "1" -> full | "" -> full | "x" -> full | "0" -> full
+        | "" -> open | "x" -> open | "0" -> open
+        | "" -> rest | "x" -> rest | "1" -> rest );

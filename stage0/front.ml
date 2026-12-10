@@ -136,10 +136,14 @@ type expr =
   | Ctor of string option * string * int
       (* 構成子。色.Red は Some 色(型を明示)、.Red は None(シグネチャなどの期待型で決める)。行 *)
   | Try of expr * int                (* ->? の段。成功側(Up)だけを進める。パイプの段としてだけ書ける *)
-  | Branch of (string * int * branch_arm) list   (* 構成子の名前, 行, 枝。名前は lower で表を引く *)
+  | Branch of (bpat * expr) list * (expr * int) option
+      (* 枝(パターン, 本体)の列と、最後の else |-> 本体。名前は lower で表を引く *)
   | Guard of (expr * expr * int) list * expr   (* (条件, 式, 行) の列と else *)
 
-and branch_arm = { names : string list; body : expr }
+(* 枝のパターン。構成子の名前(色.Red のように型を明示してもよい)と、その中身のパターン。
+   Up(h | t) の名前は、パース時に本体の Recv(名前を受ける段)に書き換えるので、ここには残らない。
+   Down(ParseErr(p))(糖衣 d'ParseErr(p))の内側は sub に入れ子で持つ。パターンは途中で止めてよい(Down) *)
+and bpat = { pname : string; pline : int; sub : bpat option }
 
 type definition = {
   dname : string;
@@ -213,8 +217,9 @@ let rec pipeline st =
       let two_way =
         peek st = SYM "{"
         && (match peek2 st, peek3 st with
-            | NAME n, (SYM "|->" | SYM "#") -> n <> "else"
-            | NAME n, SYM "(" -> Prelude.find_pattern n <> None
+            | NAME n, SYM "#" -> n <> "else"
+            | NAME _, SYM "|->" -> true   (* 分岐の else は |->、ガードの else は -> *)
+            | NAME n, SYM "(" -> Prelude.find_pattern n <> None || lane_prefix n <> None
             | NAME n, SYM "." -> List.mem n (Prelude.sums ())   (* 色.Red |-> … *)
             | _ -> false)
       in
@@ -388,39 +393,66 @@ and recv st =
   expect st "|->";
   Recv (names, pipeline st, l)
 
+(* u'X と d'X は、上 / 下 のレーンの X(Up(X …) / Down(X …))。型の u'T と同じ形 *)
+and lane_prefix n =
+  if String.length n > 2 && (String.sub n 0 2 = "u'" || String.sub n 0 2 = "d'") then
+    Some ((if n.[0] = 'u' then Prelude.name_of sum1 tag1 else Prelude.name_of sum1 tag2), String.sub n 2 (String.length n - 2))
+  else None
+
 and branch st =
-  let l = line st in
   expect st "{";
-  let arm () =
-    let al = line st in
-    let tag = name st in
-    (* 型を明示した枝: 色.Red *)
-    let tag = if List.mem tag (Prelude.sums ()) && accept st "." then tag ^ "." ^ name st else tag in
+  (* パターン 1 つ。中身の名前の列(葉で受ける名前)と一緒に返す *)
+  let rec pattern () =
+    let pl = line st in
+    let n = name st in
+    let n = if List.mem n (Prelude.sums ()) && accept st "." then n ^ "." ^ name st else n in
+    match lane_prefix n with
+    | Some (lane, inner) ->
+        let p, names = rest_of pl inner in
+        ({ pname = lane; pline = pl; sub = Some p }, names)
+    | None -> rest_of pl n
+  and rest_of pl n =
     if accept st "#" then ignore (name st);    (* 人向けのメモ *)
-    let names =
-      if accept st "(" then begin
-        let rec go acc =
-          let x = name st in
-          if accept st "|" then go (x :: acc)
-          else (expect st ")"; List.rev (x :: acc))
-        in
-        go []
-      end else []
-    in
-    expect st "|->";
-    let body = pipeline st in
-    (* 枝の名前 Up(h | t) |-> 本体 は、Up |-> _ -> (h | t) |-> 本体 の糖衣。
-       名前を受ける段(Recv)に書き換える。_ は、枝の中身 *)
-    let body = if names = [] then body else Pipe (Hole, [ (Recv (names, body, al), al) ]) in
-    (tag, al, { names = []; body })
+    if accept st "(" then begin
+      match peek st with
+      | NAME c when Prelude.candidates c <> [] || lane_prefix c <> None || List.mem c (Prelude.sums ()) ->
+          (* 入れ子のパターン Down(ParseErr(p)) *)
+          let p, names = pattern () in
+          expect st ")";
+          ({ pname = n; pline = pl; sub = Some p }, names)
+      | _ ->
+          let rec go acc =
+            let x = name st in
+            if accept st "|" then go (x :: acc) else (expect st ")"; List.rev (x :: acc))
+          in
+          ({ pname = n; pline = pl; sub = None }, go [])
+    end
+    else ({ pname = n; pline = pl; sub = None }, [])
   in
   let rec arms acc =
-    let a = arm () in
-    if accept st ";" && peek st <> SYM "}" then arms (a :: acc)
-    else (expect st "}"; List.rev (a :: acc))
+    let al = line st in
+    if peek st = NAME "else" then begin
+      (* else |-> は「ほかのどれでもない」を受ける。札をはがさず、値そのものが _ に流れる。一番最後に置く *)
+      advance st;
+      expect st "|->";
+      let body = pipeline st in
+      if accept st ";" && peek st <> SYM "}" then error al "else は一番最後に置きます";
+      expect st "}";
+      (List.rev acc, Some (body, al))
+    end else begin
+      let p, names = pattern () in
+      expect st "|->";
+      let body = pipeline st in
+      (* 枝の名前 Up(h | t) |-> 本体 は、Up |-> _ -> (h | t) |-> 本体 の糖衣。
+         名前を受ける段(Recv)に書き換える。_ は、枝の中身 *)
+      let body = if names = [] then body else Pipe (Hole, [ (Recv (names, body, al), al) ]) in
+      let acc = (p, body) :: acc in
+      if accept st ";" && peek st <> SYM "}" then arms acc
+      else (expect st "}"; (List.rev acc, None))
+    end
   in
-  ignore l;
-  Branch (arms [])
+  let a, e = arms [] in
+  Branch (a, e)
 
 let definition st =
   let l = line st in
@@ -744,76 +776,14 @@ and stage scope x line = function
       in
       let f = with_exp None (fun () -> lower scope None l s) in
       std_call (if flat then "try_flat" else "try_lift") [ Var x; Lam (Opt.fresh "u", f) ]
-  | Branch arms ->
-      (* 枝の名前(Up(h | t))は、パース時に Recv(名前を受ける段)に書き換えてあるので、ここでは本体だけ *)
-      let arm sum tag name ({ body; _ } : branch_arm) =
-        let payload = fresh "b" in
-        { sum; tag; name; bind = payload; body = lower scope (Some payload) line body }
-      in
-      (* 枝の名前を表で引く。同じ和の構成子が、1つずつ全部そろっていること *)
-      let cands =
-        List.map
-          (fun (n, l, a) ->
-            match String.index_opt n '.' with
-            | Some i ->
-                (* 型を明示した枝(色.Red): その型の構成子だけ *)
-                let s = String.sub n 0 i and c = String.sub n (i + 1) (String.length n - i - 1) in
-                (match Prelude.ctor_in s c with
-                 | Some ct -> (c, l, a, [ ct ])
-                 | None -> error l (s ^ " に " ^ c ^ " はありません"))
-            | None ->
-                (match Prelude.candidates n with
-                 | [] -> error l (n ^ " は構成子ではありません")
-                 | cs -> (n, l, a, cs)))
-          arms
-      in
-      (* 全部の枝の名前を持つ型を探す。1つに決まらなければエラー
-         (Red だけの分岐のように、枝の名前から型が決まらないとき、黙って選ばない) *)
-      let common =
-        List.fold_left
-          (fun acc (n, l, _, cs) ->
-            let ss = Prelude.sum_list cs in
-            let acc' = match acc with None -> ss | Some a -> List.filter (fun s -> List.mem s ss) a in
-            if acc' = [] then error l (n ^ " は、ほかの枝と別の型の構成子です");
-            Some acc')
-          None cands
-        |> Option.value ~default:[]
-      in
-      let flowing = !flow in
-      let sum =
-        match flowing, common with
-        | Some f, _ when not (List.mem f common) ->
-            let n = (match cands with (n, _, _, _) :: _ -> n | [] -> "") in
-            error line
-              (n ^ " などの枝は、流れてくる値の型 " ^ f ^ " の構成子ではありません(シグネチャの引数の型は " ^ f ^ ")")
-        | Some f, _ -> f
-        | None, [ s ] -> s
-        | None, ss ->
-            let n = (match cands with (n, _, _, _) :: _ -> n | [] -> "") in
-            error line
-              (n ^ " などの枝が、複数の型(" ^ String.concat " / " ss ^ ")に当てはまります。"
-               ^ List.hd ss ^ "." ^ n ^ " のように型を明示するか、シグネチャで引数の型を書きます")
-      in
-      let resolved =
-        List.map
-          (fun (_, l, a, cs) ->
-            (List.find (fun (c : Prelude.ctor) -> c.csum = sum) cs, l, a))
-          cands
-      in
-      List.iteri
-        (fun i ((c : Prelude.ctor), l, _) ->
-          List.iteri
-            (fun j ((c2 : Prelude.ctor), _, _) ->
-              if j < i && c2.ctag = c.ctag then
-                error l (c.cname ^ " の枝が2つあります"))
-            resolved)
-        resolved;
-      List.iter
-        (fun (m : Prelude.ctor) ->
-          if not (List.exists (fun ((c : Prelude.ctor), _, _) -> c.ctag = m.ctag) resolved) then
-            error line (m.cname ^ " の枝がありません"))
-        (Prelude.members sum);
-      Switch (Var x, List.map (fun ((c : Prelude.ctor), _, a) -> arm c.csumid c.ctag c.cname a) resolved)
+  | Branch (arms, els) ->
+      (* else は、どの深さで余っても、外の値そのもの(x)を受ける。何か所からでも呼べるよう、関数にしておく *)
+      (match els with
+       | None -> branch_switch scope x line arms None ~top:true
+       | Some (body, l) ->
+           let k = fresh "else" in
+           let kv = lower scope (Some x) l body in
+           Let (k, Lam (fresh "u", kv), branch_switch scope x line arms (Some (App (Var k, Tuple []))) ~top:true))
   | Cond (test, l) ->
       if not (uses_input test) then error l ("条件の中で _ を使っていません。x -> (_ = 0)? のように調べる値を流すか、"
                  ^ "{ (x = 0)? -> ... ; else -> ... } のガードを使ってください");
@@ -822,6 +792,124 @@ and stage scope x line = function
   | Lit _ | ListLit _ | Pair _ | Op _ | Cmp _ | Guard _ ->
       error line "流れてきた値を捨てています"
   | s -> App (lower scope None line s, Var x)
+
+(* 値 x を、枝のパターンで分ける。els は、余ったものを受ける式(else。なければ None)。
+   パターンは途中で止めてよい(Down で、下のレーンをまとめて受ける)。同じ構成子の枝で、
+   止めたもの(Down)と入れ子(Down(ParseErr(p)))を一緒に書くのは重なり。入れ子の枝は、構成子ごとに集めて中身をもう一度分ける。
+   枝には順番がない。別の和の構成子が並んでもよい(下のレーンに型が 2 つ以上並ぶとき)。
+   top: パイプの段に書いた分岐(流れてくる値の型 flow を使う) *)
+and branch_switch scope x line (arms : (bpat * expr) list) (els : core option) ~top : core =
+  let cands =
+    List.map
+      (fun ((p : bpat), body) ->
+        let n = p.pname and l = p.pline in
+        match String.index_opt n '.' with
+        | Some i ->
+            (* 型を明示した枝(色.Red): その型の構成子だけ *)
+            let sm = String.sub n 0 i and c = String.sub n (i + 1) (String.length n - i - 1) in
+            (match Prelude.ctor_in sm c with
+             | Some ct -> (c, l, (p, body), [ ct ])
+             | None -> error l (sm ^ " に " ^ c ^ " はありません"))
+        | None ->
+            (match Prelude.candidates n with
+             | [] -> error l (n ^ " は構成子ではありません")
+             | cs -> (n, l, (p, body), cs)))
+      arms
+  in
+  let first = match cands with (n, _, _, _) :: _ -> n | [] -> "" in
+  (* 全部の枝の名前を持つ型。なければ、枝ごとに決める(別の和の構成子が並ぶ) *)
+  let common =
+    List.fold_left
+      (fun acc (_, _, _, cs) ->
+        let ss = Prelude.sum_list cs in
+        match acc with None -> Some ss | Some a -> Some (List.filter (fun s -> List.mem s ss) a))
+      None cands
+    |> Option.value ~default:[]
+  in
+  let flowing = if top then !flow else None in
+  let pick_in sm = List.map (fun (_, l, a, cs) -> (List.find (fun (c : Prelude.ctor) -> c.csum = sm) cs, l, a)) cands in
+  let resolved =
+    match flowing, common with
+    | Some f, _ when not (List.mem f common) ->
+        error line
+          (first ^ " などの枝は、流れてくる値の型 " ^ f ^ " の構成子ではありません(シグネチャの引数の型は " ^ f ^ ")")
+    | Some f, _ -> pick_in f
+    | None, [ sm ] -> pick_in sm
+    | None, (_ :: _ as ss) ->
+        error line
+          (first ^ " などの枝が、複数の型(" ^ String.concat " / " ss ^ ")に当てはまります。"
+           ^ List.hd ss ^ "." ^ first ^ " のように型を明示するか、シグネチャで引数の型を書きます")
+    | None, [] ->
+        (* 別の和の構成子が並ぶ。裸の名前は、1 つの型にしかないときだけ *)
+        List.map
+          (fun (n, l, a, cs) ->
+            match cs with
+            | [ c ] -> (c, l, a)
+            | _ ->
+                error l
+                  (n ^ " は複数の型(" ^ String.concat " / " (Prelude.sum_list cs) ^ ")の構成子です。"
+                   ^ List.hd (Prelude.sum_list cs) ^ "." ^ n ^ " のように型を明示します"))
+          cands
+  in
+  (* Down を書かずに、上のレーンの枝と下のレーンの中身の構成子を並べるのは、Down を黙って捨てることになる *)
+  let sums_here = List.sort_uniq compare (List.map (fun ((c : Prelude.ctor), _, _) -> c.csumid) resolved) in
+  if List.length sums_here > 1 && List.mem sum1 sums_here then begin
+    let c, l, _ = List.find (fun ((c : Prelude.ctor), _, _) -> c.csumid <> sum1) resolved in
+    let down = Prelude.name_of sum1 tag2 in
+    error l (c.Prelude.cname ^ " は下のレーンの中身です。" ^ down ^ "(" ^ c.cname ^ " …) か d'" ^ c.cname ^ " と書きます")
+  end;
+  (* 構成子ごとに集める *)
+  let groups =
+    List.fold_left
+      (fun acc ((c : Prelude.ctor), l, a) ->
+        match List.assoc_opt (c.csumid, c.ctag) acc with
+        | Some _ -> List.map (fun (k, (c', l', xs)) -> if k = (c.csumid, c.ctag) then (k, (c', l', xs @ [ (l, a) ])) else (k, (c', l', xs))) acc
+        | None -> acc @ [ ((c.csumid, c.ctag), (c, l, [ (l, a) ])) ])
+      [] resolved
+  in
+  let core_arms =
+    List.map
+      (fun (_, ((c : Prelude.ctor), _, xs)) ->
+        let payload = fresh "b" in
+        let leaves = List.filter (fun (_, ((p : bpat), _)) -> p.sub = None) xs in
+        let nested = List.filter (fun (_, ((p : bpat), _)) -> p.sub <> None) xs in
+        let body =
+          match leaves, nested with
+          | [ (_, (_, body)) ], [] -> lower scope (Some payload) line body
+          | (_, _) :: (l, _) :: _, _ -> error l (c.cname ^ " の枝が2つあります")
+          | [ _ ], (l, ((p : bpat), _)) :: _ ->
+              let inner = Option.get p.sub in
+              error l (c.cname ^ " の枝と " ^ c.cname ^ "(" ^ inner.pname ^ " …) の枝が重なっています。"
+                       ^ c.cname ^ " で受けるか、中身の枝を全部書きます")
+          | [], _ ->
+              let sub = List.map (fun (_, ((p : bpat), body)) -> (Option.get p.sub, body)) nested in
+              branch_switch scope payload line sub els ~top:false
+        in
+        { sum = c.csumid; tag = c.ctag; name = c.cname; bind = payload; body })
+      groups
+  in
+  (* 網羅性: 出てきた和の構成子が全部そろっていること。else があれば、残りは else が受ける *)
+  if els = None then
+    List.iter
+      (fun sm ->
+        List.iter
+          (fun (m : Prelude.ctor) ->
+            if not (List.exists (fun (a : arm) -> a.sum = m.csumid && a.tag = m.ctag) core_arms) then
+              error line (m.cname ^ " の枝がありません"))
+          (Prelude.members sm))
+      (List.sort_uniq compare (List.map (fun ((c : Prelude.ctor), _, _) -> c.csum) resolved));
+  (* 和が 1 つで、その構成子が全部そろっていれば、else に来るものはない(下の段で余ったものは、下の段の else が受ける) *)
+  let complete =
+    match sums_here with
+    | [ _ ] ->
+        let sm = (match resolved with ((c : Prelude.ctor), _, _) :: _ -> c.csum | [] -> "") in
+        List.for_all
+          (fun (m : Prelude.ctor) -> List.exists (fun (a : arm) -> a.sum = m.csumid && a.tag = m.ctag) core_arms)
+          (Prelude.members sm)
+    | _ -> false
+  in
+  let els = if complete then None else els in
+  Switch (Var x, core_arms, Option.map (fun e -> { ebind = fresh "v"; ebody = e }) els)
 
 (* 定義の引数の列。右辺が _ で始まるなら、入力の引数を1つ足す *)
 let arguments d =
