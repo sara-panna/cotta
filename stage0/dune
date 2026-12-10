@@ -7,9 +7,9 @@
   (with-stdout-to
    stdsrc.ml
    (progn
-    (echo "let source = {pnstd|")
+    (echo "let source = {sarastd|")
     (cat prelude.sara)
-    (echo "|pnstd}\n")))))
+    (echo "|sarastd}\n")))))
 
 (library
  (name sara_core)
@@ -17,6 +17,6 @@
  (modules core front unicode_ident prelude stdsrc opt))
 
 (executable
- (name pn)
- (modules pn)
+ (name isara)
+ (modules isara)
  (libraries sara_core))

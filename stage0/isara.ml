@@ -1,12 +1,12 @@
-(* 使い方: pn ファイル.sara      main の値を表示する
-           pn --core ファイル.sara  展開した Core を S式で表示する *)
+(* 使い方: isara ファイル.sara      main の値を表示する
+           isara --core ファイル.sara  展開した Core を S式で表示する *)
 
 let () =
   let show_core, path =
     match Array.to_list Sys.argv with
     | [ _; "--core"; p ] -> (true, p)
     | [ _; p ] -> (false, p)
-    | _ -> prerr_endline "使い方: pn [--core] ファイル.sara"; exit 2
+    | _ -> prerr_endline "使い方: isara [--core] ファイル.sara"; exit 2
   in
   let src = In_channel.with_open_bin path In_channel.input_all in
   try

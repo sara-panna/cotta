@@ -8,7 +8,7 @@
 #   - err_stack.sara だけは、インタプリタ側が OCaml のスタックあふれでセグフォルトするので、
 #     期待する出力を直接書いてある。
 cd "$(dirname "$0")/../.." || exit 2
-PN=_build/default/stage0/pn.exe
+ISARA=_build/default/stage0/isara.exe
 S2C=_build/default/sara2c/sara2c.exe
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -20,7 +20,7 @@ for cc in ${CCS:-gcc clang}; do
     if [ "$name" = err_stack ]; then
       want_out=""; want_err="実行時エラー: スタックがあふれました"; want_code=1
     else
-      want_out=$("$PN" "$f" 2>"$TMP/ie"); want_code=$?; want_err=$(cat "$TMP/ie")
+      want_out=$("$ISARA" "$f" 2>"$TMP/ie"); want_code=$?; want_err=$(cat "$TMP/ie")
     fi
     if ! "$S2C" "$f" -o "$TMP/$name.c" 2>"$TMP/ce"; then
       echo "FAIL [$cc] $name: sara2c が失敗: $(cat "$TMP/ce")"; bad=$((bad+1)); continue
@@ -47,14 +47,14 @@ for cc in ${CCS:-gcc clang}; do
   done
 done
 # コンパイルエラーのテスト。errors/*.sara の 1 行目の (* 期待: メッセージ *) が、
-# インタプリタ(pn)と変換器(sara2c)のどちらの標準エラー出力とも一致して、終了コードが 1 であること。
+# インタプリタ(isara)と変換器(sara2c)のどちらの標準エラー出力とも一致して、終了コードが 1 であること。
 # メッセージはそのまま仕様の一部なので、行番号と文面まで一致を見る。
 for f in sara2c/tests/errors/*.sara; do
   name=errors/$(basename "$f" .sara)
   want=$(head -1 "$f" | sed -n 's/^(\* 期待: \(.*\) \*)$/\1/p')
   if [ -z "$want" ]; then echo "FAIL $name: 1 行目に (* 期待: … *) がありません"; bad=$((bad+1)); continue; fi
   good=1
-  "$PN" "$f" >"$TMP/eo" 2>"$TMP/ee"; code=$?
+  "$ISARA" "$f" >"$TMP/eo" 2>"$TMP/ee"; code=$?
   [ "$code" = 1 ] && [ ! -s "$TMP/eo" ] && [ "$(cat "$TMP/ee")" = "$want" ] || good=0
   "$S2C" "$f" -o "$TMP/e.c" >/dev/null 2>"$TMP/ce"; code2=$?
   [ "$code2" = 1 ] && [ "$(cat "$TMP/ce")" = "$want" ] && [ ! -e "$TMP/e.c" -o ! -s "$TMP/e.c" ] || good=0
@@ -63,7 +63,7 @@ for f in sara2c/tests/errors/*.sara; do
   else
     bad=$((bad+1)); echo "FAIL [compile-error] $name"
     echo "   期待: $want"
-    echo "   pn:     $(cat "$TMP/ee") (終了コード $code)"
+    echo "   isara:  $(cat "$TMP/ee") (終了コード $code)"
     echo "   sara2c: $(cat "$TMP/ce") (終了コード $code2)"
   fi
 done
