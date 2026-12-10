@@ -196,8 +196,8 @@ REPL とファイル実行ができる。これを、sara そのもので書き�
   - ガードの腕が Uncons と比べる式のまざったもの(`(xs -> uncons)? -> p |->`)は、まだ書き出しの形のまま。いまのテストには出てこない。
   - sara2c でも Core の出力を変換して、C の結果が同じになるかを確かめる。
 
-## さらり(saralib)
+## さらり(saralib-std)
 
-- 予定(2026-12-10): std、std.lang、Core の構文の検証など、sara に関することを .sara で書くライブラリ。名前は saralib(さらり)。
-  - いつ、どこに置くか(cotta の中か、別のリポジトリか)は、まだ決めていない。
-  - core eval と sara2core の正本を、さらりに置くかどうかも、まだ決めていない。
+- 決めた(2026-12-10): sara に関することを .sara で書くライブラリは sara-panna/saralib-std。`std/`、`std/lang/`、`core/` に分け、
+  使う向きは `std <- std.lang <- core` の一方向。`(*# core #*)` の `core` は、さらりの `core/` を指す(Racket の `#lang` の形)。
+  - まだ: `prelude.sara` と `core_eval.sara` をさらりの正本にするか。そのとき cotta はさらりを読むか、写しを持つか。
