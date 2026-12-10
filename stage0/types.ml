@@ -116,8 +116,15 @@ let rec show ctx ?(prec = 0) t =
   | TList a -> show ctx ~prec:2 a ^ "*"
   | TFun (a, b) -> paren (prec >= 1) (show ctx ~prec:1 a ^ " => " ^ show ctx ~prec:0 b)
   | TSum (a, b) ->
-    let left = match prune a with TSum _ | TFun _ -> "(" ^ show ctx a ^ ")" | _ -> show ctx ~prec:1 a in
-    paren (prec >= 2) (left ^ " +| " ^ show ctx ~prec:1 b)
+    (* u'A +| d'E1 +| d'E2。下の選択肢は、右へ入れ子の二択として持っているのを平らに見せる *)
+    let mark m t =
+      match prune t with
+      | TCon (_, []) | TGen _ | TVar _ | TTup _ -> m ^ show ctx ~prec:2 t
+      | TList x when (match prune x with TCon (_, []) | TGen _ | TVar _ | TTup _ -> true | _ -> false) -> m ^ show ctx ~prec:2 t
+      | _ -> m ^ "(" ^ show ctx t ^ ")"
+    in
+    let rec downs t = match prune t with TSum (x, y) -> x :: downs y | t' -> [ t' ] in
+    paren (prec >= 2) (String.concat " +| " (mark "u'" a :: List.map (mark "d'") (downs b)))
   | TTup l ->
     "("
     ^ String.concat " | "
@@ -241,10 +248,11 @@ let rec ty_fun st =
   let a = ty_sum st in
   if is_p st "=>" then (advance st; TFun (a, ty_fun st)) else a
 
-(* A +| B は、二択(Up が A、Down が B)。
-   Up / Down(上 / 下、糖衣 u' / d')の印が付いた選択肢は、書いた順に依らず、その側に置く。
-   印のない選択肢は、Up が決まっていなければ左から Up 側、残りは Down 側。
-   Down 側に選択肢が 2 つ以上あるときは、今は右へ入れ子の二択として持つ(名前の集まりはまだ持てない) *)
+(* +| は順番のない和。レーンは印だけから決まる: u'T(Up T)が上、d'T(Down T)が下。
+   2 レールの型では、選択肢の全部に印を付ける。上は 1 つ。印のない和(レーンのない和)は、
+   型の式には書かない(type の宣言で名前を付ける)。
+   同じレーンの同じ型は 1 つにまとまる(d'Str +| d'Str は d'Str)。上と下はまとまらない(u'() +| d'() は 2 つの値)。
+   下に選択肢が 2 つ以上あるときは、今は右へ入れ子の二択として持つ(名前の集まりはまだ持てない) *)
 and ty_sum st =
   let rec ops acc =
     let a = ty_app st in
@@ -260,17 +268,22 @@ and ty_sum st =
     | [ t ] -> t
     | t :: tl -> TSum (t, fold tl)
   in
+  let rec dedup = function
+    | [] -> []
+    | t :: tl -> t :: dedup (List.filter (fun u -> u <> t) tl)
+  in
   match ops [] with
   | [ t ] -> (match side t with `Plain t -> t | _ -> raise (Parse "Up / Down は +| の選択肢として書きます"))
   | l ->
-    let ups = List.filter_map (fun t -> match side t with `Up x -> Some x | _ -> None) l in
-    let downs = List.filter_map (fun t -> match side t with `Down x -> Some x | _ -> None) l in
-    let plain = List.filter_map (fun t -> match side t with `Plain x -> Some x | _ -> None) l in
+    if List.exists (fun t -> match side t with `Plain _ -> true | _ -> false) l then
+      raise (Parse "+| の選択肢には u' か d' の印を付けます(印のない和はレーンを持ちません。名前を付けるなら type で宣言します)");
+    let ups = dedup (List.filter_map (fun t -> match side t with `Up x -> Some x | _ -> None) l) in
+    let downs = dedup (List.filter_map (fun t -> match side t with `Down x -> Some x | _ -> None) l) in
     (match ups, downs with
-     | [], [] -> fold plain
-     | [ u ], _ -> TSum (u, fold (downs @ plain))
-     | [], _ -> TSum (fold plain, fold downs)
-     | _ -> raise (Parse "Up が 2 つあります"))
+     | [ _ ], [] -> raise (Parse "下(d')の選択肢がありません")
+     | [ u ], _ -> TSum (u, fold downs)
+     | [], _ -> raise (Parse "上(u')の選択肢がありません")
+     | _ -> raise (Parse "上(u')が 2 つあります"))
 
 (* 糖衣: u'T は Up T、d'T は Down T(X'Y は「X の Y」。std'nil と同じ読み) *)
 and ty_app st =
@@ -504,35 +517,35 @@ type Res A E := Ok A +| Err E;
 type Index := FromStart Int +| FromEnd Int +| Invalid;
 type Bound A := Closed A +| Open A;
 
-inU : A => A +| B;
-inD : B => A +| B;
-上  : A => A +| B;
-下  : B => A +| B;
+inU : A => u'A +| d'B;
+inD : B => u'A +| d'B;
+上  : A => u'A +| d'B;
+下  : B => u'A +| d'B;
 (:)  : (A | A*) => A*;
-(:)? : A* => (A | A*) +| ();
+(:)? : A* => u'(A | A*) +| d'();
 
 (++)  : (A* | A*) => A*;
 (mod) : (Num | Num) => Num;
-partition : (A => B +| C) => A* => ( kept: B* | dropped: C* );
-keep   : (A => B +| C) => A* => B*;
-drop   : (A => B +| C) => A* => C*;
-oneOf? : A* => A => A +| A;
-all?   : (A => A +| A)* => A => A +| A;
-any?   : (A => A +| A)* => A => A +| A;
+partition : (A => u'B +| d'C) => A* => ( kept: B* | dropped: C* );
+keep   : (A => u'B +| d'C) => A* => B*;
+drop   : (A => u'B +| d'C) => A* => C*;
+oneOf? : A* => A => u'A +| d'A;
+all?   : (A => u'A +| d'A)* => A => u'A +| d'A;
+any?   : (A => u'A +| d'A)* => A => u'A +| d'A;
 
 Index.start : Index;
 Index.end   : Index;
 Index.of    : Int => Index;
-in?    : Range Int => Int => Int +| Int;
-at?    : Index => A* => A +| ();
-slice? : Range Index => A* => A* +| ();
+in?    : Range Int => Int => u'Int +| d'Int;
+at?    : Index => A* => u'A +| d'();
+slice? : Range Index => A* => u'A* +| d'();
 
 concat        : Str* => Str;
 join          : Str => Str* => Str;
 lenBytes      : Str => Int;
-sliceSpan?    : (Str | Span) => Str +| ();
-unconsScalar? : Str => (Char | Str) +| ();
-uncons?       : Str => (Str | Str) +| ();
+sliceSpan?    : (Str | Span) => u'Str +| d'();
+unconsScalar? : Str => u'(Char | Str) +| d'();
+uncons?       : Str => u'(Str | Str) +| d'();
 bytes         : Str => Byte*;
 scalars       : Str => Char*;
 graphemes     : Str => Str*;
@@ -1052,8 +1065,26 @@ let definitions (toks : tok array) : (string * string list * int * int) list =
         end)
     (statements toks)
 
+(* ファイルのシグネチャと type の宣言のうち、読めないもの。(行, 理由) *)
+let decl_errors (src : string) (toks : tok array) : (int * string) list =
+  List.filter_map
+    (fun (lo, hi) ->
+      let st = sub_toks toks lo hi in
+      if Array.length st = 0 then None
+      else
+        try
+          if is_word "type" st.(0) then ignore (read_decl empty st)
+          else if Array.exists (fun t -> t.k = Punct && t.s = ":=") st && top_positions st ":" = [] then ()
+          else List.iter (fun part -> ignore (read_sig empty part)) (sig_parts st);
+          None
+        with Parse m -> Some (line_of src st.(0).a, "型が読めません: " ^ m))
+    (statements toks)
+
 let check_source (src : string) : (int * string) option =
   let toks = tokenize src in
+  match decl_errors src toks with
+  | e :: _ -> Some e
+  | [] ->
   let user = add_source empty src in
   let defs = definitions toks in
   let base = add_source (Lazy.force std_env) src in

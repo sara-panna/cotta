@@ -3,7 +3,7 @@
    セルフホストの芯。構文はまだ動くので、ここはコンパイラではなく、書き心地を見るための試金石。
 
    core.ml の写しにならないよう、sara らしく書き直した所:
-   - 失敗は、値の中に隠さず、二択の下(Down)に流す。評価の結果は  Value +| Fault。
+   - 失敗は、値の中に隠さず、二択の下(Down)に流す。評価の結果は  u'Value +| d'Fault。
      失敗しうる関数は、名前を ? で終える(eval? lookup? など)。つなぐのは ->?
    - 失敗の理由は文字列ではなく、型 Fault。
    - 演算は文字列ではなく、型 Arith と Cmp。
@@ -120,15 +120,15 @@ proj? i := _ -> {
 
 (* ---- 本体 ---- *)
 
-rec eval? : Env => Core => Value +| Fault
-and evalAll? : Env => Core* => Value* +| Fault
-and consRest? : Core* => Env => Value => Value* +| Fault
-and bindThen? : Str => Core => Env => Value => Value +| Fault
-and applyTo? : Core => Env => Value => Value +| Fault
-and apply? : Value => Value => Value +| Fault
-and chooseArm? : Core* => Env => Value => Value +| Fault
-and enterArm? : Env => Value => (Str | Core) => Value +| Fault
-and withRight? : Core => Env => Value => (Value | Value) +| Fault;
+rec eval? : Env => Core => u'Value +| d'Fault
+and evalAll? : Env => Core* => u'Value* +| d'Fault
+and consRest? : Core* => Env => Value => u'Value* +| d'Fault
+and bindThen? : Str => Core => Env => Value => u'Value +| d'Fault
+and applyTo? : Core => Env => Value => u'Value +| d'Fault
+and apply? : Value => Value => u'Value +| d'Fault
+and chooseArm? : Core* => Env => Value => u'Value +| d'Fault
+and enterArm? : Env => Value => (Str | Core) => u'Value +| d'Fault
+and withRight? : Core => Env => Value => u'(Value | Value) +| d'Fault;
 
 eval? env := _ -> {
   CVar(x) |-> env -> lookup? x ;
