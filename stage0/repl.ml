@@ -308,18 +308,46 @@ let fn_infos (src : string) : (string * fn_info) list =
   done;
   !table
 
-(* 段の式の、先頭の語が関数なら、何をもらうかのヒントを返す *)
-let fn_hint (infos : (string * fn_info) list) (stage : string) : string =
+(* 段の式の、先頭の語が関数なら、何をもらうかのヒントを返す。
+   flow_ty は、前の段から流れてくる値の型。引数の型は、引数の式をその場で評価して知る。
+   例: (acc: List | _: List Int)  *)
+let fn_hint_with (eval_ty : string -> string) (infos : (string * fn_info) list) (stage : string) ~(flow_ty : string option) : string =
   match top_tokens stage with
-  | (w, _, _) :: _ when is_name w ->
+  | (w, _, e) :: _ when is_name w ->
     (match List.assoc_opt w infos with
      | None -> ""
      | Some f ->
-       let names = f.params @ (if f.flow then [ "_" ] else []) in
-       let args = if f.params = [] then "" else "(" ^ String.concat " | " names ^ ")" in
-       (match f.sg with
-        | Some t -> (if args = "" then ": " ^ t else args ^ " : " ^ t)
-        | None -> args))
+       let sg = match f.sg with Some t -> ": " ^ t | None -> "" in
+       if f.params = [] then sg
+       else begin
+         let n = List.length f.params in
+         (* 流れてくる値を、flow の _ か、(_ がなければ)最後の引数が受ける *)
+         let explicit = if f.flow then f.params else List.filteri (fun i _ -> i < n - 1) f.params in
+         let flow_name = if f.flow then "_" else List.nth f.params (n - 1) in
+         let rest = String.trim (String.sub stage e (String.length stage - e)) in
+         let ne = List.length explicit in
+         let arg_texts =
+           if rest = "" then []
+           else if ne <= 1 then [ rest ]
+           else
+             let ts = top_tokens rest in
+             if List.length ts = ne then List.map (fun (_, a, b) -> String.sub rest a (b - a)) ts else []
+         in
+         let supplied = if ne >= 2 && arg_texts = [] && rest <> "" then ne else List.length arg_texts in
+         let label name ty = if ty = "" then name else name ^ ": " ^ ty in
+         let flow_t = match flow_ty with Some t -> t | None -> "" in
+         (* 引数が足りなければ、流れてくる値は足りない最初の引数に入る *)
+         let items =
+           List.mapi
+             (fun i p ->
+               if i < supplied then label p (match List.nth_opt arg_texts i with Some t -> eval_ty t | None -> "")
+               else if i = supplied && flow_ty <> None then label p flow_t
+               else p)
+             explicit
+           @ [ (if supplied < ne then flow_name else label flow_name flow_t) ]
+         in
+         "(" ^ String.concat " | " items ^ ")" ^ (if sg = "" then "" else " " ^ sg)
+       end)
   | _ -> ""
 
 (* 名前らしい並びに分ける(main を使っているかの目安) *)
@@ -369,15 +397,20 @@ let rows (s : session) (input : string) : row list =
   let sts = stages input in
   let infos = fn_infos s.defs in
   let stop = ref false in
+  let prev_ty = ref None in
+  let eval_ty t = match eval s t with Value (_, ty) -> ty | _ -> "" in
   List.mapi
     (fun i st ->
       let text = if i = 0 then "  " ^ collapse st else "    -> " ^ collapse st in
-      let ghost = if st = "" then "" else fn_hint infos st in
-      if !stop || st = "" then { text; out = Skipped; ghost }
+      let hint () = if st = "" then "" else fn_hint_with eval_ty infos st ~flow_ty:(if i = 0 then None else !prev_ty) in
+      if !stop || st = "" then { text; out = Skipped; ghost = (if st = "" then "" else fn_hint_with (fun _ -> "") infos st ~flow_ty:None) }
       else begin
         let prefix = String.concat " -> " (List.filteri (fun j _ -> j <= i) sts) in
         let out = eval s prefix in
         (match out with Err _ | Slow -> stop := true | _ -> ());
+        (* ヒントは、この段の値で prev_ty を書き換える前に作る *)
+        let ghost = match out with Value _ -> hint () | _ -> fn_hint_with (fun _ -> "") infos st ~flow_ty:None in
+        (match out with Value (_, ty) -> prev_ty := (if ty = "" then None else Some ty) | _ -> prev_ty := None);
         { text; out; ghost }
       end)
     sts
