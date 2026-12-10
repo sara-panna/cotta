@@ -30,6 +30,7 @@ let rec fv = function
         (fv s) arms
   | Open (xs, t, k) -> S.union (fv t) (S.diff (fv k) (S.of_list xs))
   | Lam (x, b) -> S.remove x (fv b)
+  | List _ -> error "リストは lower_lists で展開してあるはずです"
 
 (* ---- 生成の状態 ---- *)
 
@@ -225,6 +226,7 @@ let rec expr g fc env (e : core) : string =
   | Prim (p, _) -> error ("演算の引数の数が合いません: " ^ prim_name p)
   | Lam (x, b) -> closure g fc env ~param:x ~body:b
   | Switch (s, arms) -> switch g fc env ~tail:false s arms
+  | List _ -> error "リストは lower_lists で展開してあるはずです"
 
 (* 束を開いて、成分を 1 つずつ名前に持つ(数が違えば実行時に止まる) *)
 and open_tuple g fc env xs t =
@@ -421,7 +423,32 @@ and closure g fc env ~param ~body : string =
 
 (* ---- プログラム全体 ---- *)
 
+(* リストは、C ではまだ Up (先頭 | 残り) / Down () の形で持つ(実行側に配列のリストを入れるまでのつなぎ)。
+   (:)? は、そのまま通す。stage0 ではリストは和ではないので、Up / Down と取り違えるのは C の側だけ *)
+let rec lower_lists e =
+  let r = lower_lists in
+  match e with
+  | Var _ | Const _ -> e
+  | List xs ->
+      List.fold_right (fun x t -> Inject (sum1, tag1, Tuple [ r x; t ])) xs (Inject (sum1, tag2, Tuple []))
+  | Prim (Cons, [ h; t ]) -> Inject (sum1, tag1, Tuple [ r h; r t ])
+  | Prim (Uncons, [ x ]) -> r x
+  | Let (x, v, k) -> Let (x, r v, r k)
+  | App (a, b) -> App (r a, r b)
+  | Tuple xs -> Tuple (List.map r xs)
+  | Prim (p, xs) -> Prim (p, List.map r xs)
+  | Inject (s, t, p) -> Inject (s, t, r p)
+  | Proj (i, t) -> Proj (i, r t)
+  | Open (xs, t, k) -> Open (xs, r t, r k)
+  | Switch (s, arms) -> Switch (r s, List.map (fun (a : arm) -> { a with body = r a.body }) arms)
+  | Lam (x, b) -> Lam (x, r b)
+
 let generate ~(source : string) (groups : group list) : string =
+  let groups =
+    List.map
+      (fun gr -> { gr with defs = List.map (fun (d : def) -> { d with value = lower_lists d.value }) gr.defs })
+      groups
+  in
   Hashtbl.reset seen_enums;
   let g =
     {

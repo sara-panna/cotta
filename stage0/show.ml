@@ -77,6 +77,7 @@ let ctor s t =
 let op = function
   | Add -> "+" | Sub -> "-" | Mul -> "*" | Div -> "/" | Mod -> "mod"
   | Eq -> "=" | Lt -> "<"
+  | Cons -> "(:)" | Uncons -> "(:)?"
 
 (* ---- 式のかたち ---- *)
 
@@ -85,7 +86,7 @@ let rec uses x = function
   | Const _ -> false
   | Let (y, v, k) -> uses x v || (y <> x && uses x k)
   | App (a, b) -> uses x a || uses x b
-  | Tuple xs | Prim (_, xs) -> List.exists (uses x) xs
+  | Tuple xs | List xs | Prim (_, xs) -> List.exists (uses x) xs
   | Inject (_, _, p) | Proj (_, p) -> uses x p
   | Open (ys, t, k) -> uses x t || ((not (List.mem x ys)) && uses x k)
   | Switch (s, arms) -> uses x s || List.exists (fun a -> a.bind <> x && uses x a.body) arms
@@ -94,7 +95,7 @@ let rec uses x = function
 (* 流れの段。データ(頭)のあとに、することが並ぶ *)
 type stage =
   | SFn of core * core list       (* 関数と、先に渡す設定(f c は SFn (f, [c])) *)
-  | SInj of string
+  | SName of string                (* 構成子、(:)、(:)? *)
   | SProj of int
   | SSwitch of arm list
 
@@ -103,14 +104,16 @@ let rec spine f acc = match f with App (g, c) -> spine g (c :: acc) | g -> (g, a
 let rec chain e =
   match e with
   | App (f, a) -> let g, cs = spine f [] in let h, st = chain a in (h, st @ [ SFn (g, cs) ])
-  | Inject (s, t, p) -> let h, st = chain p in (h, st @ [ SInj (ctor s t) ])
+  | Inject (s, t, p) -> let h, st = chain p in (h, st @ [ SName (ctor s t) ])
   | Proj (_, Var _) -> (e, [])
   | Proj (i, t) -> let h, st = chain t in (h, st @ [ SProj i ])
   | Switch (s, arms) -> let h, st = chain s in (h, st @ [ SSwitch arms ])
+  | Prim (Uncons, [ x ]) -> let h, st = chain x in (h, st @ [ SName "(:)?" ])
+  | Prim (Cons, [ a; b ]) -> (Tuple [ a; b ], [ SName "(:)" ])
   | _ -> (e, [])
 
 let is_atom = function
-  | Var _ | Const _ | Tuple _ | Proj (_, Var _) | Lam _ -> true
+  | Var _ | Const _ | Tuple _ | List _ | Proj (_, Var _) | Lam _ -> true
   | _ -> false
 
 let rec count x = function
@@ -118,7 +121,7 @@ let rec count x = function
   | Const _ -> 0
   | Let (y, v, k) -> count x v + if y = x then 0 else count x k
   | App (a, b) -> count x a + count x b
-  | Tuple xs | Prim (_, xs) -> List.fold_left (fun n e -> n + count x e) 0 xs
+  | Tuple xs | List xs | Prim (_, xs) -> List.fold_left (fun n e -> n + count x e) 0 xs
   | Inject (_, _, p) | Proj (_, p) -> count x p
   | Open (ys, t, k) -> count x t + if List.mem x ys then 0 else count x k
   | Switch (s, arms) ->
@@ -158,7 +161,7 @@ let rec has_let = function
   | Let _ | Open _ -> true
   | Var _ | Const _ -> false
   | App (a, b) -> has_let a || has_let b
-  | Tuple xs | Prim (_, xs) -> List.exists has_let xs
+  | Tuple xs | List xs | Prim (_, xs) -> List.exists has_let xs
   | Inject (_, _, p) | Proj (_, p) -> has_let p
   | Lam (x, b) -> has_let (snd (lam_view x b))
   | Switch (s, arms) -> has_let s || List.exists (fun a -> has_let (snd (arm_view a))) arms
@@ -172,15 +175,17 @@ let rec flat e =
   | Const (Str s) -> quote s
   | Tuple [] -> "()"
   | Tuple xs -> "(" ^ String.concat " | " (List.map flat xs) ^ ")"
+  | List xs -> "<" ^ String.concat ", " (List.map flat xs) ^ ">"
   | Proj (i, Var x) -> nm x ^ "." ^ string_of_int i
+  | App _ | Inject _ | Proj _ | Switch _ | Prim ((Cons | Uncons), _) ->
+      let h, sts = chain e in
+      String.concat " -> " (flat_head h :: List.map flat_stage sts)
   | Prim (p, [ a; b ]) -> flat_atom a ^ " " ^ op p ^ " " ^ flat_atom b
   | Prim (p, xs) -> flat (Tuple xs) ^ " -> " ^ prim_name p
   | Lam (x, b) -> let p, b = lam_view x b in "fn [ " ^ p ^ " |-> " ^ flat b ^ " ]"
   | Let (x, v, k) -> flat_head v ^ " -> " ^ nm x ^ " |-> " ^ flat k
   | Open (xs, t, k) -> flat_head t ^ " -> " ^ names xs ^ " |-> " ^ flat k
-  | App _ | Inject _ | Proj _ | Switch _ ->
-      let h, sts = chain e in
-      String.concat " -> " (flat_head h :: List.map flat_stage sts)
+
 
 and flat_atom e = if is_atom e then flat e else "(" ^ flat e ^ ")"
 
@@ -189,7 +194,7 @@ and flat_head h = match h with Prim _ | Let _ | Open _ -> "(" ^ flat h ^ ")" | _
 and flat_stage = function
   | SFn (g, []) -> flat_atom g
   | SFn (g, cs) -> String.concat " " (List.map flat_atom (g :: cs))
-  | SInj n -> n
+  | SName n -> n
   | SProj i -> "_." ^ string_of_int i
   | SSwitch arms -> "{ " ^ String.concat " ; " (List.map flat_arm arms) ^ " }"
 
@@ -246,14 +251,21 @@ let rec block ~ind ~col e =
           join [ (if i = 0 then "( " else pad ind ^ "| ") ] l
         in
         List.concat (List.mapi lane xs) @ [ pad ind ^ ")" ]
+    | List xs ->
+        let ind = col in
+        let item i x =
+          let l = block ~ind:(ind + 2) ~col:(ind + 2) x in
+          join [ (if i = 0 then "< " else pad ind ^ ", ") ] l
+        in
+        List.concat (List.mapi item xs) @ [ pad ind ^ ">" ]
+    | App _ | Inject _ | Proj _ | Switch _ | Prim ((Cons | Uncons), _) ->
+        let h, sts = chain e in
+        let hl = head ~ind ~col h in
+        List.fold_left (fun ls st -> stage ~ind ~col ls st) hl sts
     | Prim (p, [ a; b ]) ->
         let al = operand ~ind ~col a in
         let al = add al (" " ^ op p ^ " ") in
         join al (operand ~ind ~col:(last_col ~col al) b)
-    | App _ | Inject _ | Proj _ | Switch _ ->
-        let h, sts = chain e in
-        let hl = head ~ind ~col h in
-        List.fold_left (fun ls st -> stage ~ind ~col ls st) hl sts
     | _ -> [ flat e ]
 
 (* v -> x |-> の次の行に続き *)

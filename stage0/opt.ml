@@ -29,7 +29,7 @@ let rec fv = function
   | Const _ -> S.empty
   | Let (x, v, k) -> S.union (fv v) (S.remove x (fv k))
   | App (a, b) -> S.union (fv a) (fv b)
-  | Tuple xs | Prim (_, xs) -> List.fold_left (fun s e -> S.union s (fv e)) S.empty xs
+  | Tuple xs | List xs | Prim (_, xs) -> List.fold_left (fun s e -> S.union s (fv e)) S.empty xs
   | Inject (_, _, p) -> fv p
   | Proj (_, t) -> fv t
   | Open (xs, t, k) -> S.union (fv t) (S.diff (fv k) (S.of_list xs))
@@ -41,7 +41,7 @@ let rec bound = function
   | Var _ | Const _ -> S.empty
   | Let (x, v, k) -> S.add x (S.union (bound v) (bound k))
   | App (a, b) -> S.union (bound a) (bound b)
-  | Tuple xs | Prim (_, xs) -> List.fold_left (fun s e -> S.union s (bound e)) S.empty xs
+  | Tuple xs | List xs | Prim (_, xs) -> List.fold_left (fun s e -> S.union s (bound e)) S.empty xs
   | Inject (_, _, p) -> bound p
   | Proj (_, t) -> bound t
   | Open (xs, t, k) -> S.union (S.of_list xs) (S.union (bound t) (bound k))
@@ -60,6 +60,7 @@ let rec rename env e =
       Let (y, r v, rename ((x, y) :: env) k)
   | App (a, b) -> App (r a, r b)
   | Tuple xs -> Tuple (List.map r xs)
+  | List xs -> List (List.map r xs)
   | Prim (p, xs) -> Prim (p, List.map r xs)
   | Inject (s, t, p) -> Inject (s, t, r p)
   | Proj (i, t) -> Proj (i, r t)
@@ -86,7 +87,7 @@ let occ x e =
     | Const _ -> ()
     | Let (_, v, k) -> go inside v; go inside k
     | App (a, b) -> go inside a; go inside b
-    | Tuple xs | Prim (_, xs) -> List.iter (go inside) xs
+    | Tuple xs | List xs | Prim (_, xs) -> List.iter (go inside) xs
     | Inject (_, _, p) -> go inside p
     | Proj (_, t) -> go inside t
     | Open (_, t, k) -> go inside t; go inside k
@@ -102,6 +103,7 @@ let rec subst x v = function
   | Let (y, a, k) -> Let (y, subst x v a, subst x v k)
   | App (a, b) -> App (subst x v a, subst x v b)
   | Tuple xs -> Tuple (List.map (subst x v) xs)
+  | List xs -> List (List.map (subst x v) xs)
   | Prim (p, xs) -> Prim (p, List.map (subst x v) xs)
   | Inject (s, t, p) -> Inject (s, t, subst x v p)
   | Proj (i, t) -> Proj (i, subst x v t)
@@ -113,7 +115,7 @@ let rec subst x v = function
 (* 副作用も失敗もなく、評価の順序に関わらない式 *)
 let rec pure = function
   | Var _ | Const _ | Lam _ -> true
-  | Tuple xs -> List.for_all pure xs
+  | Tuple xs | List xs -> List.for_all pure xs
   | Inject (_, _, p) -> pure p
   | _ -> false
 
@@ -135,6 +137,7 @@ let rec place x v e : core option =
   | Var y when y = x -> Some v
   | App (f, a) -> in_list [ f; a ] (function [ f'; a' ] -> App (f', a') | _ -> e)
   | Tuple xs -> in_list xs (fun xs' -> Tuple xs')
+  | List xs -> in_list xs (fun xs' -> List xs')
   | Prim (p, xs) -> in_list xs (fun xs' -> Prim (p, xs'))
   | Inject (s, t, p) -> Option.map (fun p' -> Inject (s, t, p')) (place x v p)
   | Proj (i, t) -> Option.map (fun t' -> Proj (i, t')) (place x v t)
@@ -167,7 +170,7 @@ let std_value g = List.assoc_opt g !std_defs
 let rec size = function
   | Var _ | Const _ -> 1
   | Let (_, v, k) | App (v, k) | Open (_, v, k) -> 1 + size v + size k
-  | Tuple xs | Prim (_, xs) -> List.fold_left (fun n e -> n + size e) 1 xs
+  | Tuple xs | List xs | Prim (_, xs) -> List.fold_left (fun n e -> n + size e) 1 xs
   | Inject (_, _, p) | Proj (_, p) | Lam (_, p) -> 1 + size p
   | Switch (s, arms) -> List.fold_left (fun n (a : arm) -> n + size a.body) (1 + size s) arms
 
@@ -256,6 +259,10 @@ let step e =
   (* 中身の分かっている束を開くなら、1 つずつの名前付けにする(数が違えば、止まるようにそのまま残す) *)
   | Open (xs, Tuple es, k) when List.length xs = List.length es ->
       List.fold_right2 (fun x e k -> Let (x, e, k)) xs es k
+  (* 中身の分かっているリストに聞く・足すなら、その場で答えを作る(評価の順は先頭から、変わらない) *)
+  | Prim (Uncons, [ List (h :: t) ]) -> Inject (sum1, tag1, Tuple [ h; List t ])
+  | Prim (Uncons, [ List [] ]) -> Inject (sum1, tag2, Tuple [])
+  | Prim (Cons, [ h; List t ]) -> List (h :: t)
   | Switch (Switch (s0, inner), outer) ->
       (match case_of_case s0 inner outer with Some e' -> e' | None -> e)
   | Switch (s, arms) when List.exists renamable arms -> Switch (s, List.map rename_arm arms)
@@ -279,6 +286,7 @@ let rec once e =
     | Let (x, v, k) -> Let (x, once v, once k)
     | App (a, b) -> App (once a, once b)
     | Tuple xs -> Tuple (List.map once xs)
+    | List xs -> List (List.map once xs)
     | Prim (p, xs) -> Prim (p, List.map once xs)
     | Inject (s, t, p) -> Inject (s, t, once p)
     | Proj (i, t) -> Proj (i, once t)
@@ -301,7 +309,7 @@ let rec mentions_std = function
   | Var g -> if std_value g <> None then Some g else None
   | Const _ -> None
   | Let (_, v, k) | App (v, k) | Open (_, v, k) -> (match mentions_std v with Some g -> Some g | None -> mentions_std k)
-  | Tuple xs | Prim (_, xs) -> List.find_map mentions_std xs
+  | Tuple xs | List xs | Prim (_, xs) -> List.find_map mentions_std xs
   | Inject (_, _, p) | Proj (_, p) | Lam (_, p) -> mentions_std p
   | Switch (s, arms) ->
       (match mentions_std s with

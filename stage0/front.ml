@@ -536,7 +536,6 @@ let rec uses_input = function
       || List.exists (fun (t, b, _) -> uses_input t || uses_input b) clauses
 
 (* 糖衣の展開は、標準(prelude.sara)の定義の呼び出しにする。展開は opt.ml *)
-let std_nil = Var "std'nil"
 let std_call name args = List.fold_left (fun f a -> App (f, a)) (Var ("std'" ^ name)) args
 
 module Names = Set.Make (String)
@@ -630,13 +629,14 @@ and lower_t scope input line = function
       Var x
   | Lit c -> Const c
   | Pair es -> Tuple (List.map (lower scope input line) es)
-  | ListLit es ->
-      (* 先頭から順に評価する(std'cons 先頭 (残り) の入れ子) *)
-      List.fold_right
-        (fun e t -> std_call "cons" [ lower scope input line e; t ])
-        es std_nil
-  | ConsFn -> Var "std'consfn"
-  | ConsTest -> Var "std'cons_test"
+  | ListLit es -> List (List.map (lower scope input line) es)   (* 先頭から順に評価する *)
+  | ConsFn ->
+      (* (:) は (先頭 | 残り) を受けて、先頭に足す *)
+      let x = fresh "x" and h = fresh "h" and t = fresh "t" in
+      Lam (x, Open ([ h; t ], Var x, Prim (Cons, [ Var h; Var t ])))
+  | ConsTest ->
+      let x = fresh "x" in
+      Lam (x, Prim (Uncons, [ Var x ]))
   | Cond (test, l) ->
       if not (uses_input test) then error l ("条件の中で _ を使っていません。x -> (_ = 0)? のように調べる値を流すか、"
                  ^ "{ (x = 0)? -> ... ; else -> ... } のガードを使ってください");

@@ -14,12 +14,8 @@ inD := 二択.Down;
    遅延したい枝は、() を受ける関数に包んで渡す。展開後に、元の枝に戻る。
    名前は std' で始まる(利用者は使えない)。 *)
 
-(* リスト: <a, b> は std'cons a (std'cons b std'nil)。リストは、1 番目(Up)が (先頭 | 残り)、2 番目(Down)が () *)
-std'nil := () -> 二択.Down;
-std'cons h t := (h | t) -> 二択.Up;
-(* (:) は、(先頭 | 残り) を受けるリストの構築。(:)? は、そのまま通す(リストはもともと Up か Down) *)
-std'consfn := _ -> 二択.Up;
-std'cons_test := _;
+(* リスト <a, b>、(:)、(:)? は Core の形(List と、演算の Cons / Uncons)。リストは和ではなく横の積で、
+   (:)? で聞いたときだけ 2 レール(Up (先頭 | 残り) か Down ())になる *)
 
 (* (条件)? は、条件の結果(Up か Down)で、流れてきた値に Up か Down を付ける *)
 std'cond t x := t -> { Up |-> x -> 二択.Up ; Down |-> x -> 二択.Down };

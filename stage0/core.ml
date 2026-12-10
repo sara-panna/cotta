@@ -20,12 +20,14 @@ type const =
 type prim =
   | Add | Sub | Mul | Div | Mod
   | Eq | Lt
+  | Cons | Uncons      (* (:) は先頭に 1 つ足す。(:)? は聞くセンサー: Up (先頭 | 残り) か Down () *)
 
 type core =
   | Var of string
   | Let of string * core * core            (* 名前, 値, 続き *)
   | App of core * core
   | Tuple of core list                     (* () は 0 個の組 Tuple []。何もないことを 1 つの値にしたもの *)
+  | List of core list                      (* <a, b>。横の積(有限で、全部が一度にある)。和ではない *)
   | Inject of int * int * core             (* 和の番号(表示用の札), タグ(その和の中の位置), 中身 *)
   | Switch of core * arm list
   | Proj of int * core
@@ -54,6 +56,7 @@ let tag2 = 2
 let prim_name = function
   | Add -> "add" | Sub -> "sub" | Mul -> "mul" | Div -> "div" | Mod -> "mod"
   | Eq -> "eq" | Lt -> "lt"
+  | Cons -> "cons" | Uncons -> "uncons"
 
 (* OCaml の %S は日本語を数字の列にしてしまうので、自分でエスケープする *)
 let quote s =
@@ -71,9 +74,9 @@ let quote s =
   Buffer.add_char b '"';
   Buffer.contents b
 
-type sexp = Atom of string | List of sexp list
+type sexp = Atom of string | Node of sexp list
 
-let node head args = List (Atom head :: args)
+let node head args = Node (Atom head :: args)
 let num n = Atom (string_of_int n)
 
 let rec to_sexp = function
@@ -81,10 +84,11 @@ let rec to_sexp = function
   | Let (x, v, k) -> node "let" [ Atom x; to_sexp v; to_sexp k ]
   | App (f, a) -> node "app" [ to_sexp f; to_sexp a ]
   | Tuple xs -> node "tuple" (List.map to_sexp xs)
+  | List xs -> node "list" (List.map to_sexp xs)
   | Inject (s, t, p) -> node "inject" [ num s; num t; Atom (Prelude.name_of s t); to_sexp p ]   (* 枝と同じく 和 タグ 名前 *)
   | Switch (s, arms) -> node "switch" (to_sexp s :: List.map arm_to_sexp arms)
   | Proj (i, t) -> node "proj" [ num i; to_sexp t ]
-  | Open (xs, t, k) -> node "open" [ List (List.map (fun x -> Atom x) xs); to_sexp t; to_sexp k ]
+  | Open (xs, t, k) -> node "open" [ Node (List.map (fun x -> Atom x) xs); to_sexp t; to_sexp k ]
   | Lam (x, b) -> node "lam" [ Atom x; to_sexp b ]
   | Const (Int n) -> node "const" [ Atom (Int64.to_string n) ]
   | Const (Str s) -> node "const" [ Atom (quote s) ]
@@ -92,17 +96,17 @@ let rec to_sexp = function
       node "prim" (Atom (prim_name p) :: List.map to_sexp args)
 
 and arm_to_sexp { sum; tag; name; bind; body } =
-  List [ num sum; num tag; Atom name; Atom bind; to_sexp body ]
+  Node [ num sum; num tag; Atom name; Atom bind; to_sexp body ]
 
 (* 短い式は1行、長い式は折り返して字下げする *)
 let rec flat = function
   | Atom a -> a
-  | List xs -> "(" ^ String.concat " " (List.map flat xs) ^ ")"
+  | Node xs -> "(" ^ String.concat " " (List.map flat xs) ^ ")"
 
 let rec pretty indent s =
   let line = flat s in
   match s with
-  | List xs when indent + String.length line > 72 ->
+  | Node xs when indent + String.length line > 72 ->
       (* 先頭に並ぶ語(def rev、lam xs など)は1行目に残す *)
       let rec split acc = function
         | Atom a :: rest -> split (a :: acc) rest
@@ -132,6 +136,7 @@ type value =
   | VInt of int64
   | VStr of string
   | VTuple of value array                  (* () は 0 個の組 *)
+  | VList of value list                    (* リスト。stage0 は意味を決める実装なので、OCaml のリストで持つ *)
   | VInject of int * int * value           (* 和の番号, タグ, 中身 *)
   | VFun of string * core * value Env.t
       (* 引数, 本体, 定義時の環境。定義(大域の名前)は環境に入れず、globals で引く *)
@@ -176,7 +181,7 @@ let arith p a b =
       else if p = Div then (if b > 0L then Int64.pred q else Int64.succ q)
       else if b > 0L then Int64.add r b
       else Int64.sub r b
-  | Eq | Lt -> fail "算術ではありません"
+  | Eq | Lt | Cons | Uncons -> fail "算術ではありません"
 
 (* 構造の等しさ。関数を含まないデータなら、どの型でも比べられる。
    型が違えば(別の和の構成子、Int と Str など)等しくない。関数に当たったら止まる(関数の等しさは決められない)。
@@ -193,6 +198,15 @@ let rec equal a b =
           || (let rec loop i = if i = n - 1 then equal xs.(i) ys.(i) else equal xs.(i) ys.(i) && loop (i + 1) in
               loop 0))
   | VInject (s, t, p), VInject (s', t', p') -> s = s' && t = t' && equal p p'
+  | VList xs, VList ys ->
+      let rec loop xs ys =
+        match xs, ys with
+        | [], [] -> true
+        | [ x ], [ y ] -> equal x y
+        | x :: xs, y :: ys -> equal x y && loop xs ys
+        | _ -> false
+      in
+      List.length xs = List.length ys && loop xs ys
   | _ -> false
 
 let prim p args =
@@ -201,6 +215,11 @@ let prim p args =
   | Lt, [ VInt a; VInt b ] -> truth (Int64.compare a b < 0)
   | Lt, [ VStr a; VStr b ] -> truth (String.compare a b < 0)
   | (Add | Sub | Mul | Div | Mod), [ VInt a; VInt b ] -> VInt (arith p a b)
+  | Cons, [ h; VList t ] -> VList (h :: t)
+  | Uncons, [ VList (h :: t) ] -> VInject (sum1, tag1, VTuple [| h; VList t |])
+  | Uncons, [ VList [] ] -> VInject (sum1, tag2, vunit)
+  | Cons, _ -> fail "(:) の残りがリストではありません"
+  | Uncons, _ -> fail "(:)? はリストにだけ聞けます"
   | _ -> fail ("演算の引数が合いません: " ^ prim_name p)
 
 (* 評価は、継続のスタックをヒープに持つ機械(CEK マシン)で行う。
@@ -216,6 +235,7 @@ type frame =
   | KArg of core * value Env.t                             (* 関数が返った。次は引数を評価する *)
   | KCall of value                                         (* 引数が返った。関数を呼ぶ *)
   | KTuple of value list * core list * value Env.t         (* 評価済み(逆順)と、残り *)
+  | KList of value list * core list * value Env.t
   | KInject of int * int
   | KSwitch of arm list * value Env.t
   | KProj of int
@@ -247,6 +267,8 @@ let exec (start : start) : value =
     | App (f, a) -> push (KArg (a, env)); go env f
     | Tuple [] -> ret (VTuple [||])
     | Tuple (x :: xs) -> push (KTuple ([], xs, env)); go env x
+    | List [] -> ret (VList [])
+    | List (x :: xs) -> push (KList ([], xs, env)); go env x
     | Inject (s, t, p) -> push (KInject (s, t)); go env p
     | Switch (s, arms) -> push (KSwitch (arms, env)); go env s
     | Proj (i, t) -> push (KProj i); go env t
@@ -268,6 +290,8 @@ let exec (start : start) : value =
          | KCall fv -> call fv v
          | KTuple (done_, [], _) -> ret (VTuple (Array.of_list (List.rev (v :: done_))))
          | KTuple (done_, x :: xs, env) -> push (KTuple (v :: done_, xs, env)); go env x
+         | KList (done_, [], _) -> ret (VList (List.rev (v :: done_)))
+         | KList (done_, x :: xs, env) -> push (KList (v :: done_, xs, env)); go env x
          | KInject (s, t) -> ret (VInject (s, t, v))
          | KSwitch (arms, env) ->
              (match v with
@@ -321,21 +345,14 @@ let run (groups : group list) =
     groups;
   Hashtbl.fold Env.add globals Env.empty
 
-(* Up (先頭, 残り) が Down () まで続くものは <...> と表示する *)
+(* リストは <...>。Up / Down の値は、形が似ていてもリストとは表示しない *)
 let rec show v =
-  let rec items acc = function
-    | VInject (s, tag, VTuple [| h; t |]) when s = sum1 && tag = tag1 -> items (h :: acc) t
-    | VInject (s, tag, VTuple [||]) when s = sum1 && tag = tag2 -> Some (List.rev acc)
-    | _ -> None
-  in
   match v with
   | VInt n -> Int64.to_string n
   | VStr s -> quote s
   | VTuple xs ->
       "(" ^ String.concat " | " (Array.to_list (Array.map show xs)) ^ ")"
+  | VList xs -> "<" ^ String.concat ", " (List.map show xs) ^ ">"
   | VFun _ -> "<関数>"
-  | VInject (s, t, p) ->
-      (match items [] v with
-       | Some xs -> "<" ^ String.concat ", " (List.map show xs) ^ ">"
-       | None -> Prelude.name_of s t ^ " " ^ show p)
+  | VInject (s, t, p) -> Prelude.name_of s t ^ " " ^ show p
 

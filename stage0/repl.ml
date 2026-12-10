@@ -211,23 +211,16 @@ let guard (limit : float) (f : unit -> outcome) : outcome =
 
 (* 値から型の見立てをつくる。型検査ではなく、いま流れている値の形を言うだけ *)
 let rec type_of (v : Core.value) : string =
-  let rec items acc = function
-    | Core.VInject (s, tag, Core.VTuple [| h; t |]) when s = Core.sum1 && tag = Core.tag1 -> items (h :: acc) t
-    | Core.VInject (s, tag, Core.VTuple [||]) when s = Core.sum1 && tag = Core.tag2 -> Some (List.rev acc)
-    | _ -> None
-  in
   match v with
   | Core.VInt _ -> "Int"
   | Core.VStr _ -> "Str"
   | Core.VTuple xs -> "(" ^ String.concat " | " (Array.to_list (Array.map type_of xs)) ^ ")"
   | Core.VFun _ -> "関数"
-  | Core.VInject _ ->
-    (match items [] v with
-     | Some [] -> "A*"
-     | Some (h :: _) ->
-       let e = type_of h in
-       if String.contains e ' ' && e.[0] <> '(' then "(" ^ e ^ ")*" else e ^ "*"
-     | None -> "")
+  | Core.VList [] -> "A*"
+  | Core.VList (h :: _) ->
+    let e = type_of h in
+    if String.contains e ' ' && e.[0] <> '(' then "(" ^ e ^ ")*" else e ^ "*"
+  | Core.VInject _ -> ""
 
 (* 定義の頭から、関数が何をもらうかを読む。
    rev acc := _ -> …  なら、引数 acc と、流れてくる値 _。 rec even : Int => Str; なら、宣言した型。 *)
