@@ -11,13 +11,36 @@ let read_file path = In_channel.with_open_bin path In_channel.input_all
 
 (* ---- ファイルを走らせる ---- *)
 
+(* 利用者の type / typealias 宣言を、書いたとおりに抜き出す(行の頭から ; まで)。
+   Core は和を番号で持つが、読み直すときに構成子の名前と番号を同じにするため、Core の前に置く *)
+let type_decls src =
+  let lines = String.split_on_char '\n' src in
+  let starts l = let t = String.trim l in
+    List.exists (fun k -> String.length t > String.length k && String.sub t 0 (String.length k) = k)
+      [ "type "; "typealias " ] in
+  let rec go acc cur = function
+    | [] -> List.rev acc
+    | l :: rest ->
+        (match cur with
+         | Some c ->
+             let c = c ^ "\n" ^ l in
+             if String.contains l ';' then go (c :: acc) None rest else go acc (Some c) rest
+         | None when starts l ->
+             if String.contains l ';' then go (l :: acc) None rest else go acc (Some l) rest
+         | None -> go acc None rest)
+  in
+  go [] None lines
+
 let run_file ?(sexp = false) ~show_core path =
   let src = read_file path in
   try
     let defs = Front.compile src in
     if show_core then
       print_endline
-        ((if sexp then "" else "(*# core #*)\n\n") ^ String.concat "\n\n"
+        ((if sexp then ""
+          else "(*# core #*)\n\n"
+               ^ (match type_decls src with [] -> "" | ts -> String.concat "\n" ts ^ "\n\n"))
+         ^ String.concat "\n\n"
            (List.map (fun g -> if sexp then Core.group_to_string g else Show.group_to_sara g) defs))
     else
       let env = Core.run defs in

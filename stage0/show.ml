@@ -7,7 +7,7 @@
      Switch (s, arms, e)   s -> { Up(x) |-> … ; Down |-> … ; else(v) |-> … }
      Guard (腕, e)         { (a = b)? -> … ; (xs -> uncons)? -> p |-> … ; else -> … }
      Open (xs, t, k)       t -> (x | y) |->   続きは次の行
-     Inject (和, タグ, p)  p -> Up
+     Inject (和, タグ, p)  p -> 二択.Up(値を作る構成子には、いつも型を付ける)
      Proj (i, t)           t.i / … -> _.i
      Lam (x, b)            fn [ x |-> b ]
      Tuple                 () / (a | b)
@@ -74,6 +74,13 @@ let ctor s t =
   | Some c when List.length sums > 1 -> c.csum ^ "." ^ n
   | _ -> n
 
+(* 値を作る構成子は、いつも型を付けて書く(二択.Down)。Core にはシグネチャが残らないので、
+   型を付けないと、読み直したときに位置から型が決まらない。枝の札は、流れてくる値の型で決まるので付けない *)
+let ctor_q s t =
+  match List.find_opt (fun (c : Prelude.ctor) -> c.csumid = s) !Prelude.ctors with
+  | Some c -> c.csum ^ "." ^ Prelude.name_of s t
+  | None -> Prelude.name_of s t
+
 let op = function
   | Add -> "+" | Sub -> "-" | Mul -> "*" | Div -> "/" | Mod -> "mod"
   | Cons -> "(:)"
@@ -107,7 +114,7 @@ let rec spine f acc = match f with App (g, c) -> spine g (c :: acc) | g -> (g, a
 let rec chain e =
   match e with
   | App (f, a) -> let g, cs = spine f [] in let h, st = chain a in (h, st @ [ SFn (g, cs) ])
-  | Inject (s, t, p) -> let h, st = chain p in (h, st @ [ SName (ctor s t) ])
+  | Inject (s, t, p) -> let h, st = chain p in (h, st @ [ SName (ctor_q s t) ])
   | Proj (_, Var _) -> (e, [])
   | Proj (i, t) -> let h, st = chain t in (h, st @ [ SProj i ])
   | Switch (s, arms, e) -> let h, st = chain s in (h, st @ [ SSwitch (Opt.all_arms arms e) ])
