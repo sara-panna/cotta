@@ -4,7 +4,9 @@
 
      App (f, x)            x -> f              App (App (f, c), x) は x -> f c
      Let (x, v, k)         v -> x |->          続きは次の行
-     Switch (s, arms)      s -> { Up(x) |-> … ; Down |-> … }
+     Switch (s, arms, e)   s -> { Up(x) |-> … ; Down |-> … ; else(v) |-> … }
+     Guard (腕, e)         { (a = b)? -> … ; (xs -> uncons)? -> p |-> … ; else -> … }
+     Open (xs, t, k)       t -> (x | y) |->   続きは次の行
      Inject (和, タグ, p)  p -> Up
      Proj (i, t)           t.i / … -> _.i
      Lam (x, b)            fn [ x |-> b ]
@@ -13,7 +15,9 @@
 
    コンパイラが作った名前(% で始まる)は、定義ごとに短くして見せる(%in50 → %in、%o251%b22 → %b)。
    % は sara の名前には使えないので、だれが付けた名前かが見て分かる。
-   表示だけの決まりで、Core そのものは変えない。 *)
+   表示だけの決まりで、Core そのものは変えない。
+   Core の形をそのまま見せる。sara の糖衣には戻さない(Guard を (:)? と Up / Down の分岐に戻す、
+   受けた名前を _ と書く、受けてすぐ開く束を Up(h | t) と書く、はしない)。使わない名前だけは書かない(Down |->) *)
 
 open Core
 
@@ -33,17 +37,13 @@ let len s =
 
 (* ---- 名前 ---- *)
 
-(* 枝の中身を、そのまま流すだけの名前は _ で見せる(Down(%x) |-> %x -> Down は Down |-> _ -> Down) *)
-let holes : (string, unit) Hashtbl.t = Hashtbl.create 16
-
 let names : (string, string) Hashtbl.t = Hashtbl.create 16
 let taken : (string, unit) Hashtbl.t = Hashtbl.create 16
 
-let reset_names () = Hashtbl.reset names; Hashtbl.reset taken; Hashtbl.reset holes
+let reset_names () = Hashtbl.reset names; Hashtbl.reset taken
 
 let nm x =
-  if Hashtbl.mem holes x then "_"
-  else if String.length x < 2 || x.[0] <> '%' then x
+  if String.length x < 2 || x.[0] <> '%' then x
   else
     match Hashtbl.find_opt names x with
     | Some n -> n
@@ -78,7 +78,7 @@ let op = function
   | Add -> "+" | Sub -> "-" | Mul -> "*" | Div -> "/" | Mod -> "mod"
   | Cons -> "(:)"
 
-let test_op = function Eq -> "=" | Lt -> "<" | Uncons -> "(:)?"
+let test_op = function Eq -> "=" | Lt -> "<" | Uncons -> "uncons"
 
 (* ---- 式のかたち ---- *)
 
@@ -111,16 +111,6 @@ let rec chain e =
   | Proj (_, Var _) -> (e, [])
   | Proj (i, t) -> let h, st = chain t in (h, st @ [ SProj i ])
   | Switch (s, arms, e) -> let h, st = chain s in (h, st @ [ SSwitch (Opt.all_arms arms e) ])
-  | Guard ([ { test = Uncons; args = [ x ]; gbind; gbody } ], e) ->
-      (* (:)? の腕で Up / Down に包むだけなら (:)?、すぐ分けるなら (:)? -> { Up(p) |-> … ; Down |-> … } と見せる *)
-      let h, st = chain x in
-      (match gbody, e with
-       | Inject (s, t, Var p), Inject (s', t', Tuple []) when p = gbind && s = sum1 && t = tag1 && s' = sum1 && t' = tag2 ->
-           (h, st @ [ SName "(:)?" ])
-       | _ ->
-           let up = { sum = sum1; tag = tag1; name = ""; bind = gbind; body = gbody }
-           and down = { sum = sum1; tag = tag2; name = ""; bind = "%none"; body = e } in
-           (h, st @ [ SName "(:)?"; SSwitch [ up; down ] ]))
   | Prim (Cons, [ a; b ]) -> (Tuple [ a; b ], [ SName "(:)" ])
   | _ -> (e, [])
 
@@ -128,50 +118,17 @@ let is_atom = function
   | Var _ | Const _ | Tuple _ | List _ | Proj (_, Var _) | Lam _ -> true
   | _ -> false
 
-let rec count x = function
-  | Var y -> if x = y then 1 else 0
-  | Const _ -> 0
-  | Let (y, v, k) -> count x v + if y = x then 0 else count x k
-  | App (a, b) -> count x a + count x b
-  | Tuple xs | List xs | Prim (_, xs) -> List.fold_left (fun n e -> n + count x e) 0 xs
-  | Inject (_, _, p) | Proj (_, p) -> count x p
-  | Open (ys, t, k) -> count x t + if List.mem x ys then 0 else count x k
-  | Switch (s, arms, e) ->
-      List.fold_left (fun n a -> n + if a.bind = x then 0 else count x a.body) (count x s) (Opt.all_arms arms e)
-  | Lam (y, b) -> if y = x then 0 else count x b
-  | Guard (arms, e) ->
-      List.fold_left
-        (fun n g -> n + List.fold_left (fun n a -> n + count x a) 0 g.args + if g.gbind = x then 0 else count x g.gbody)
-        (count x e) arms
-
-(* 枝の受けた名前が、本体の流れの頭に 1 回だけ出るなら、sara と同じく _ と書ける *)
+(* 枝の左辺。受けた名前を使わないときだけ、名前を書かない *)
 let pat a =
   (* else は札をはがさず、値そのものを受ける(tag が -1。Opt.all_arms) *)
   let c = if a.tag = -1 then "else" else ctor a.sum a.tag in
-  if not (uses a.bind a.body) then c
-  else if
-    String.length a.bind > 1 && a.bind.[0] = '%'
-    && count a.bind a.body = 1
-    && (match chain a.body with Var x, _ :: _ -> x = a.bind | _ -> false)
-  then (Hashtbl.replace holes a.bind (); c)
-  else c ^ "(" ^ nm a.bind ^ ")"
+  if not (uses a.bind a.body) then c else c ^ "(" ^ nm a.bind ^ ")"
 
 let names xs = "(" ^ String.concat " | " (List.map nm xs) ^ ")"
 
-(* 受けてすぐ束を開くだけなら、受けるところで開く(CLet(%b) |-> %b -> (x | v) |-> は CLet(x | v) |->) *)
-let opens_at x = function
-  | Open (xs, Var y, k) when y = x && not (uses x k) -> Some (xs, k)
-  | _ -> None
+let arm_view a = (pat a, a.body)
 
-let arm_view a =
-  match opens_at a.bind a.body with
-  | Some (xs, k) when a.tag <> -1 -> (ctor a.sum a.tag ^ names xs, k)
-  | _ -> (pat a, a.body)
-
-let lam_view x b =
-  match opens_at x b with
-  | Some (xs, k) -> (names xs, k)
-  | None -> (nm x, b)
+let lam_view x b = (nm x, b)
 
 (* 名前付け(Let、束を開く)は 1 行に詰めない(上から下へ読む)。受けるところで開くものは数えない *)
 let rec has_let = function
@@ -195,7 +152,7 @@ let rec flat e =
   | Tuple xs -> "(" ^ String.concat " | " (List.map flat xs) ^ ")"
   | List xs -> "<" ^ String.concat ", " (List.map flat xs) ^ ">"
   | Proj (i, Var x) -> nm x ^ "." ^ string_of_int i
-  | App _ | Inject _ | Proj _ | Switch _ | Prim (Cons, _) | Guard ([ { test = Uncons; _ } ], _) ->
+  | App _ | Inject _ | Proj _ | Switch _ | Prim (Cons, _) ->
       let h, sts = chain e in
       String.concat " -> " (flat_head h :: List.map flat_stage sts)
   | Guard (arms, e) ->
@@ -220,11 +177,11 @@ and flat_stage = function
 
 and flat_arm a = let p, b = arm_view a in p ^ " |-> " ^ flat b
 
-(* 腕の条件。比べる式は (a = b)?、聞くのは (xs -> (:)?)? *)
+(* 腕の条件。比べる式は (a = b)?、リストに聞くのは (xs -> uncons)? *)
 and cond g =
   match g.test, g.args with
   | (Eq | Lt), [ a; b ] -> "(" ^ flat_atom a ^ " " ^ test_op g.test ^ " " ^ flat_atom b ^ ")?"
-  | _, args -> "(" ^ String.concat " | " (List.map flat args) ^ " -> " ^ test_op g.test ^ ")?"
+  | _, args -> "(" ^ String.concat " | " (List.map flat_head args) ^ " -> " ^ test_op g.test ^ ")?"
 
 (* 受け取るものを使う腕は (p) |-> で受ける *)
 and garm_view g =
@@ -290,7 +247,7 @@ let rec block ~ind ~col e =
           join [ (if i = 0 then "< " else pad ind ^ ", ") ] l
         in
         List.concat (List.mapi item xs) @ [ pad ind ^ ">" ]
-    | App _ | Inject _ | Proj _ | Switch _ | Prim (Cons, _) | Guard ([ { test = Uncons; _ } ], _) ->
+    | App _ | Inject _ | Proj _ | Switch _ | Prim (Cons, _) ->
         let h, sts = chain e in
         let hl = head ~ind ~col h in
         List.fold_left (fun ls st -> stage ~ind ~col ls st) hl sts
