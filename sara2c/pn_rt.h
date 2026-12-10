@@ -8,7 +8,7 @@
  * 値の約束は stage0 のインタプリタ(core.ml)と同じ:
  *   和のタグは構成子の位置(1 始まり)。0 はどのタグでもない。
  *   比較の結果などは、1 番目(成り立つ。Up)か 2 番目(成り立たない。Down)。
- *   リストは 1 番目の (先頭, 残り) か 2 番目の ()。
+ *   リストは和ではなく、配列の一部を指す見方(PN_LIST)。(:)? で聞いたときだけ Up (先頭 | 残り) か Down () になる。
  */
 #ifndef PN_RT_H
 #define PN_RT_H
@@ -50,22 +50,23 @@ typedef pn_val (*pn_fn)(pn_obj *clo, pn_val arg);
 
 /* 和の番号(1 始まり)とタグから構成子の名前。生成するコードの main が埋める。0 は和のない値 */
 static const char *const *pn_sum_names[256];
-enum : uint8_t { PN_SUM_1 = 1 };  /* 最初の和(標準の二択)。リストと比較の結果はこの和 */
+enum : uint8_t { PN_SUM_1 = 1 };  /* 最初の和(標準の二択)。比較の結果と (:)? の答えはこの和 */
 
 /* 和の構成子のタグは、位置(1 始まり)。値は core.ml の tag1 / tag2 と同じ。名前(Up など)は、生成するコードが付ける */
 enum : uint8_t { PN_TAG_INVALID = 0, PN_TAG_1 = 1, PN_TAG_2 = 2 };
 
 /* () は 0 個の組(PN_TUPLE で n = 0)。「ない」専用の種類は持たない */
-enum pn_kind : uint8_t { PN_INT, PN_STR, PN_TUPLE, PN_INJECT, PN_FUN };
+/* リストは、共有できる配列 PN_BUF の一部を指す見方 PN_LIST(下の「リスト」) */
+enum pn_kind : uint8_t { PN_INT, PN_STR, PN_TUPLE, PN_INJECT, PN_FUN, PN_LIST, PN_BUF };
 
 struct pn_obj {
   uint32_t rc;
   enum pn_kind kind;
   uint8_t tag;   /* PN_INJECT: タグ(その和の中の位置) */
   uint8_t sum;   /* PN_INJECT: 和の番号。構成子の正体は(和の番号, タグ)。分岐でも確かめる */
-  uint32_t n;    /* PN_TUPLE / PN_INJECT / PN_FUN: f の個数。PN_STR: バイト数 */
+  uint32_t n;    /* PN_TUPLE / PN_INJECT / PN_FUN: f の個数。PN_STR: バイト数。PN_LIST: 長さ。PN_BUF: 容量 */
   union {
-    int64_t i;   /* PN_INT */
+    int64_t i;   /* PN_INT。PN_LIST: 配列の中の始まり。PN_BUF: 持っている要素の始まり(lo) */
     pn_fn fn;    /* PN_FUN */
   } u;
   pn_val f[];    /* PN_STR では UTF-8 のバイト列(NUL 終端)として使う */
@@ -78,6 +79,7 @@ static uint64_t pn_frees;
 static pn_val pn_unit;
 static pn_val pn_tag1_unit; /* 1 番目の構成子 () */
 static pn_val pn_tag2_unit; /* 2 番目の構成子 () */
+static pn_val pn_nil;       /* 空のリスト <>(配列を持たない) */
 
 [[noreturn]] static void pn_fail(const char *msg) {
   fflush(stdout);
@@ -117,8 +119,13 @@ PN_API void pn_free(pn_val v) {
   stack[top++] = v;
   while (top > 0) {
     pn_val o = stack[--top];
-    if (o->kind == PN_TUPLE || o->kind == PN_INJECT || o->kind == PN_FUN) {
-      for (uint32_t i = 0; i < o->n; i++) {
+    /* 子は f[from .. to)。配列は、持っている要素 f[lo .. 容量) だけ */
+    uint32_t from = 0, to = 0;
+    if (o->kind == PN_TUPLE || o->kind == PN_INJECT || o->kind == PN_FUN) to = o->n;
+    else if (o->kind == PN_LIST) to = o->f[0] != nullptr ? 1 : 0;
+    else if (o->kind == PN_BUF) from = (uint32_t)o->u.i, to = o->n;
+    {
+      for (uint32_t i = from; i < to; i++) {
         pn_val c = o->f[i];
         if (c->rc == PN_IMMORTAL) continue;
         if (--c->rc == 0) {
@@ -236,6 +243,138 @@ PN_API void pn_open_check(pn_val t, uint32_t n) {
 /* 借用。束 t が drop される前に dup すること。番号 i は 1 始まり */
 PN_API inline pn_val pn_field(pn_val t, uint32_t i) { return t->f[i - 1]; }
 
+/* ---- リスト ----
+   リストは有限で、全部が一度にある(和ではない。横の積)。共有できる配列 PN_BUF の一部を指す見方 PN_LIST で持つ。
+   - PN_BUF: n は容量、u.i は lo。f[lo .. n) の要素を 1 つずつ所有する。先頭に足すので、後ろから詰める。
+   - PN_LIST: n は長さ、u.i は配列の中の始まり、f[0] は配列(所有)。空のリストは不滅の pn_nil だけ(配列なし)。
+   - (:)? は見方の始まりをずらすだけ。見方と配列の持ち主が 1 人なら、要素を写さずに移す。
+   - (:) は、見方と配列の持ち主が 1 人なら、前の余白に書き込む(余白がなければ倍に広げる)。共有されていれば写す。 */
+
+PN_API pn_val pn_buf(uint32_t cap) {
+  if (cap > (UINT32_MAX - sizeof(pn_obj)) / sizeof(pn_val)) pn_fail("リストが長すぎます");
+  pn_val b = pn_alloc(PN_BUF, (size_t)cap * sizeof(pn_val));
+  b->n = cap;
+  b->u.i = cap; /* まだ何も持たない */
+  return b;
+}
+
+PN_API pn_val pn_view(pn_val buf, uint32_t start, uint32_t len) {
+  pn_val v = pn_alloc(PN_LIST, sizeof(pn_val));
+  v->f[0] = buf;
+  v->u.i = start;
+  v->n = len;
+  return v;
+}
+
+/* 借用。i は 0 始まり */
+PN_API inline pn_val pn_list_at(pn_val v, uint32_t i) { return v->f[0]->f[v->u.i + i]; }
+
+/* 持ち主が 1 人の配列で、見方の手前にある(もうだれも見ない)要素を手放す */
+PN_API void pn_buf_trim(pn_val buf, uint32_t start) {
+  for (uint32_t i = (uint32_t)buf->u.i; i < start; i++) pn_drop(buf->f[i]);
+  if ((uint32_t)buf->u.i < start) buf->u.i = start;
+}
+
+/* <a, b, c>。xs の所有権はリストへ移る */
+PN_API pn_val pn_list(uint32_t n, pn_val *xs) {
+  if (n == 0) return pn_nil;
+  pn_val b = pn_buf(n);
+  for (uint32_t i = 0; i < n; i++) b->f[i] = xs[i];
+  b->u.i = 0;
+  return pn_view(b, 0, n);
+}
+
+/* (h | t) -> (:)。h と t の所有権を受け取る */
+PN_API pn_val pn_cons(pn_val h, pn_val t) {
+  if (t->kind != PN_LIST) pn_fail("(:) の残りがリストではありません");
+  uint32_t len = t->n;
+  if (len == 0) {
+    pn_val b = pn_buf(4);
+    b->f[3] = h;
+    b->u.i = 3;
+    return pn_view(b, 3, 1);
+  }
+  if (len == UINT32_MAX) pn_fail("リストが長すぎます");
+  pn_val buf = t->f[0];
+  uint32_t s = (uint32_t)t->u.i;
+  if (t->rc == 1 && buf->rc == 1) {
+    pn_buf_trim(buf, s);
+    if (s == 0) {
+      /* 余白がないので、倍に広げて後ろに寄せる(要素は写さずに移す) */
+      uint32_t used = buf->n - s;
+      uint32_t cap = used > (UINT32_MAX - 4) / 2 ? UINT32_MAX : used * 2 + 4;
+      pn_val nb = pn_buf(cap);
+      uint32_t lo = cap - used;
+      memcpy(nb->f + lo, buf->f + s, (size_t)used * sizeof(pn_val));
+      nb->u.i = lo;
+      buf->u.i = buf->n; /* 古い配列はもう何も持たない */
+      pn_drop(buf);
+      t->f[0] = buf = nb;
+      s = lo;
+    }
+    buf->f[s - 1] = h;
+    buf->u.i = s - 1;
+    t->u.i = s - 1;
+    t->n = len + 1;
+    return t;
+  }
+  uint32_t cap = len > (UINT32_MAX - 5) / 2 ? UINT32_MAX : len * 2 + 4;
+  pn_val nb = pn_buf(cap);
+  uint32_t lo = cap - len - 1;
+  nb->f[lo] = h;
+  for (uint32_t i = 0; i < len; i++) nb->f[lo + 1 + i] = pn_dup(buf->f[s + i]);
+  nb->u.i = lo;
+  pn_drop(t);
+  return pn_view(nb, lo, len + 1);
+}
+
+/* 空でないか(借用)。リストでなければ止まる */
+PN_API bool pn_list_nonempty(pn_val v) {
+  if (v->kind != PN_LIST) pn_fail("(:)? はリストにだけ聞けます");
+  return v->n > 0;
+}
+
+/* 空でないリスト xs(所有)を、先頭 *h と残り *rest(どちらも所有)に分ける */
+PN_API void pn_uncons_split(pn_val xs, pn_val *h, pn_val *rest) {
+  pn_val buf = xs->f[0];
+  uint32_t s = (uint32_t)xs->u.i, len = xs->n;
+  if (xs->rc == 1) {
+    if (buf->rc == 1) {
+      pn_buf_trim(buf, s);
+      *h = buf->f[s]; /* 移す */
+      buf->u.i = s + 1;
+    } else *h = pn_dup(buf->f[s]);
+    if (len == 1) {
+      pn_drop(xs);
+      *rest = pn_nil;
+    } else {
+      xs->u.i = s + 1;
+      xs->n = len - 1;
+      *rest = xs;
+    }
+    return;
+  }
+  *h = pn_dup(buf->f[s]);
+  *rest = len == 1 ? pn_nil : pn_view(pn_dup(buf), s + 1, len - 1);
+  pn_drop(xs);
+}
+
+/* 空でないリスト xs(所有)から、束 (先頭 | 残り) */
+PN_API pn_val pn_uncons_pair(pn_val xs) {
+  pn_val hr[2];
+  pn_uncons_split(xs, &hr[0], &hr[1]);
+  return pn_tuple(2, hr);
+}
+
+/* xs -> (:)?。Up (先頭 | 残り) か Down () */
+PN_API pn_val pn_uncons(pn_val xs) {
+  if (!pn_list_nonempty(xs)) {
+    pn_drop(xs);
+    return pn_tag2_unit;
+  }
+  return pn_inject(PN_SUM_1, PN_TAG_1, pn_uncons_pair(xs));
+}
+
 /* ---- 呼び出し ---- */
 
 #define PN_TAILCALL ((pn_val)1)
@@ -248,6 +387,18 @@ PN_API inline pn_val pn_tailcall(pn_val f, pn_val a) {
   pn_tail_f = f;
   pn_tail_a = a;
   return PN_TAILCALL;
+}
+
+/* 関数の本体が、捕まえた i 番目の値を自分のものにする。関数を持っているのが呼び出しだけ(rc が 1)なら、
+   呼んだあとすぐ捨てられるので、写さずに移す(あとに () を置いておく)。共有されていれば dup する。
+   こうしないと、rev acc のように捕まえて渡し続ける値が、いつも共有に見えて、リストを毎回写すことになる */
+PN_API inline pn_val pn_take(pn_obj *clo, uint32_t i) {
+  if (clo->rc == 1) {
+    pn_val v = clo->f[i];
+    clo->f[i] = pn_unit;
+    return v;
+  }
+  return pn_dup(clo->f[i]);
 }
 
 /* f と a の所有権を受け取る */
@@ -325,7 +476,16 @@ PN_API bool pn_equal(pn_val a, pn_val b) {
         a = a->f[0];
         b = b->f[0];
         continue;
-      case PN_FUN: break;
+      case PN_LIST:
+        if (a->n != b->n) return false;
+        if (a->n == 0) return true;
+        for (uint32_t i = 0; i + 1 < a->n; i++)
+          if (!pn_equal(pn_list_at(a, i), pn_list_at(b, i))) return false;
+        a = pn_list_at(a, a->n - 1);
+        b = pn_list_at(b, b->n - 1);
+        continue;
+      case PN_FUN:
+      case PN_BUF: break;
     }
     pn_fail("比べられない値です");
   }
@@ -370,18 +530,6 @@ PN_API void pn_show_str(FILE *o, pn_val v) {
   fputc('"', o);
 }
 
-/* 1 番目の (先頭, 残り) が 2 番目の () まで続くか */
-PN_API bool pn_is_list(pn_val v) {
-  for (;;) {
-    if (v->kind != PN_INJECT || v->sum != PN_SUM_1) return false;
-    if (v->tag == PN_TAG_2) return v->f[0]->kind == PN_TUPLE && v->f[0]->n == 0;
-    if (v->tag != PN_TAG_1) return false;
-    pn_val p = v->f[0];
-    if (p->kind != PN_TUPLE || p->n != 2) return false;
-    v = p->f[1];
-  }
-}
-
 PN_API void pn_show(FILE *o, pn_val v) {
   switch (v->kind) {
     case PN_INT: fprintf(o, "%" PRId64, v->u.i); break;
@@ -395,25 +543,23 @@ PN_API void pn_show(FILE *o, pn_val v) {
       }
       fputc(')', o);
       break;
-    case PN_INJECT:
-      if (pn_is_list(v)) {
-        fputc('<', o);
-        bool first = true;
-        while (v->tag == PN_TAG_1) {
-          if (!first) fputs(", ", o);
-          first = false;
-          pn_show(o, v->f[0]->f[0]);
-          v = v->f[0]->f[1];
-        }
-        fputc('>', o);
-      } else {
-        /* 構成子の名前は、生成するコードが pn_sum_names に入れる。なければ「タグ3」のように番号 */
-        const char *nm = pn_sum_names[v->sum] ? pn_sum_names[v->sum][v->tag] : nullptr;
-        if (nm) fprintf(o, "%s ", nm);
-        else fprintf(o, "タグ%u ", (unsigned)v->tag);
-        pn_show(o, v->f[0]);
+    case PN_LIST:
+      fputc('<', o);
+      for (uint32_t i = 0; i < v->n; i++) {
+        if (i > 0) fputs(", ", o);
+        pn_show(o, pn_list_at(v, i));
       }
+      fputc('>', o);
       break;
+    case PN_INJECT: {
+      /* 構成子の名前は、生成するコードが pn_sum_names に入れる。なければ「タグ3」のように番号 */
+      const char *nm = pn_sum_names[v->sum] ? pn_sum_names[v->sum][v->tag] : nullptr;
+      if (nm) fprintf(o, "%s ", nm);
+      else fprintf(o, "タグ%u ", (unsigned)v->tag);
+      pn_show(o, v->f[0]);
+      break;
+    }
+    case PN_BUF: break;
   }
 }
 
@@ -449,6 +595,7 @@ PN_API void pn_init(void) {
   pn_unit = pn_immortal(pn_tuple(0, nullptr));
   pn_tag1_unit = pn_immortal(pn_inject(PN_SUM_1, PN_TAG_1, pn_unit));
   pn_tag2_unit = pn_immortal(pn_inject(PN_SUM_1, PN_TAG_2, pn_unit));
+  pn_nil = pn_immortal(pn_view(nullptr, 0, 0));
 }
 
 /* PN_STATS=1 で確保・解放・live を表示する(そのとき live が 0 でなければ終了コード 2) */

@@ -1,7 +1,9 @@
 (* cgen.ml -- Core から ISO C23 を生成する。
    値の所有権の約束(pn_rt.h と同じ):
    - expr が返す C の変数(や定数)は「所有している」値。使い終わったら drop する。
-   - 変数を使うときは pn_dup して新しい参照を作る。
+   - 変数を使うときは pn_dup して新しい参照を作る。ただし、持っている名前をそのあと使わないなら、
+     dup せずに移す(Perceus と同じ。下の env.after)。捕まえた名前も、関数が共有されていなければ移す(pn_take)。
+     こうすると、rev acc のように渡し続けるリストは持ち主が 1 人のままで、(:) がその場で書き込める。
    - 関数の末尾の位置(tail_expr)では、持っている名前を全部 drop してから
      pn_tailcall で return する。呼び出しは pn_apply のループが行うので、
      末尾再帰は C のスタックを積まない。 *)
@@ -30,7 +32,7 @@ let rec fv = function
         (fv s) arms
   | Open (xs, t, k) -> S.union (fv t) (S.diff (fv k) (S.of_list xs))
   | Lam (x, b) -> S.remove x (fv b)
-  | List _ -> error "リストは lower_lists で展開してあるはずです"
+  | List xs -> List.fold_left (fun s e -> S.union s (fv e)) S.empty xs
 
 (* ---- 生成の状態 ---- *)
 
@@ -47,8 +49,11 @@ type g = {
 
 type fc = { buf : Buffer.t; mutable ind : int }
 
-(* vars: Core の名前 → その値を指す C の式(借用)。owned: この関数が drop する変数 *)
-type env = { vars : string M.t; owned : string list }
+(* vars: Core の名前 → その値を指す C の式(借用)。owned: この関数が drop する変数。
+   after: いま作っている式のあとで使う名前。持っている名前を、あとで使わないなら、最後に使うところで
+   dup せずに移す(Perceus と同じ)。移したら C の変数に不滅の () を入れておくので、あとの drop は何もしない。
+   どの枝で移したかを数えなくてよい *)
+type env = { vars : string M.t; owned : string list; after : S.t }
 
 let fresh g base =
   g.uid <- g.uid + 1;
@@ -167,6 +172,22 @@ let lookup g env x =
       | Some c -> c
       | None -> error ("未定義の名前: " ^ x))
 
+(* 不滅の定数(移してはいけない C の名前) *)
+let is_static g c =
+  List.mem c [ "pn_unit"; "pn_nil"; "pn_tag1_unit"; "pn_tag2_unit" ]
+  || Hashtbl.fold (fun _ v acc -> acc || v = c) g.consts false
+
+(* x をこのあと使わず、持っている(drop する予定の)名前なら、移せる *)
+let movable g env x c =
+  (not (S.mem x env.after)) && List.mem c env.owned && not (is_static g c)
+
+(* 式 e を、あとで more の名前も使うとして作る *)
+let later env more = { env with after = S.union more env.after }
+
+let fv_list xs = List.fold_left (fun s e -> S.union s (fv e)) S.empty xs
+
+let arms_fv arms = List.fold_left (fun acc (a : arm) -> S.union acc (S.remove a.bind (fv a.body))) S.empty arms
+
 let drop_owned fc env = List.iter (fun v -> emit fc "pn_drop(%s);" v) env.owned
 
 let prim_fn p = "pn_" ^ prim_name p
@@ -177,25 +198,30 @@ let prim_fn p = "pn_" ^ prim_name p
 let rec expr g fc env (e : core) : string =
   match e with
   | Var x ->
+      let c = lookup g env x in
       let t = fresh g "t" in
-      emit fc "pn_val %s = pn_dup(%s);" t (lookup g env x);
+      if movable g env x c then begin
+        emit fc "pn_val %s = %s;" t c;
+        emit fc "%s = pn_unit;" c
+      end
+      else emit fc "pn_val %s = pn_dup(%s);" t c;
       t
   | Const c -> const g c
   | Let (x, v, k) ->
-      let tv = expr g fc env v in
-      let env' = { vars = M.add x tv env.vars; owned = tv :: env.owned } in
+      let tv = expr g fc (later env (S.remove x (fv k))) v in
+      let env' = { env with vars = M.add x tv env.vars; owned = tv :: env.owned } in
       let r = expr g fc env' k in
       emit fc "pn_drop(%s);" tv;
       r
   | App (f, a) ->
-      let tf = expr g fc env f in
+      let tf = expr g fc (later env (fv a)) f in
       let ta = expr g fc env a in
       let t = fresh g "t" in
       emit fc "pn_val %s = pn_apply(%s, %s);" t tf ta;
       t
   | Tuple [] -> "pn_unit"   (* () は不滅の 0 個の組を 1 つだけ持つ *)
   | Tuple xs ->
-      let ts = List.map (expr g fc env) xs in
+      let ts = in_order g fc env xs in
       let t = fresh g "t" in
       emit fc "pn_val %s = pn_tuple(%d, (pn_val[]){ %s });" t (List.length ts)
         (String.concat ", " ts);
@@ -213,24 +239,44 @@ let rec expr g fc env (e : core) : string =
       emit fc "pn_val %s = pn_proj(%s, %d);" t tt i;
       t
   | Open (xs, t, k) ->
-      let env', ts = open_tuple g fc env xs t in
+      let env', ts = open_tuple g fc env xs t k in
       let r = expr g fc env' k in
       List.iter (fun t -> emit fc "pn_drop(%s);" t) ts;
       r
   | Prim (p, [ a; b ]) ->
-      let ta = expr g fc env a in
+      let ta = expr g fc (later env (fv b)) a in
       let tb = expr g fc env b in
       let t = fresh g "t" in
       emit fc "pn_val %s = %s(%s, %s);" t (prim_fn p) ta tb;
       t
+  | Prim (Uncons, [ x ]) ->
+      let tx = expr g fc env x in
+      let t = fresh g "t" in
+      emit fc "pn_val %s = pn_uncons(%s);" t tx;
+      t
   | Prim (p, _) -> error ("演算の引数の数が合いません: " ^ prim_name p)
   | Lam (x, b) -> closure g fc env ~param:x ~body:b
   | Switch (s, arms) -> switch g fc env ~tail:false s arms
-  | List _ -> error "リストは lower_lists で展開してあるはずです"
+  | List [] -> "pn_nil"   (* 空のリストは不滅の 1 つ *)
+  | List xs ->
+      let ts = in_order g fc env xs in
+      let t = fresh g "t" in
+      emit fc "pn_val %s = pn_list(%d, (pn_val[]){ %s });" t (List.length ts) (String.concat ", " ts);
+      t
 
-(* 束を開いて、成分を 1 つずつ名前に持つ(数が違えば実行時に止まる) *)
-and open_tuple g fc env xs t =
-  let tt = expr g fc env t in
+(* 左から順に作る。あとの式で使う名前は、まだ移さない *)
+and in_order g fc env xs =
+  let rec go = function
+    | [] -> []
+    | x :: rest ->
+        let t = expr g fc (later env (fv_list rest)) x in
+        t :: go rest
+  in
+  go xs
+
+(* 束を開いて、成分を 1 つずつ名前に持つ(数が違えば実行時に止まる)。k は続き *)
+and open_tuple g fc env xs t k =
+  let tt = expr g fc (later env (S.diff (fv k) (S.of_list xs))) t in
   emit fc "pn_open_check(%s, %d);" tt (List.length xs);
   let ts =
     List.mapi
@@ -242,21 +288,21 @@ and open_tuple g fc env xs t =
   in
   emit fc "pn_drop(%s);" tt;
   let vars = List.fold_left2 (fun m x v -> M.add x v m) env.vars xs ts in
-  ({ vars; owned = List.rev_append ts env.owned }, ts)
+  ({ env with vars; owned = List.rev_append ts env.owned }, ts)
 
 (* 関数の末尾の位置。どの道も return で終わる *)
 and tail_expr g fc env (e : core) : unit =
   match e with
   | App (f, a) ->
-      let tf = expr g fc env f in
+      let tf = expr g fc (later env (fv a)) f in
       let ta = expr g fc env a in
       drop_owned fc env;
       emit fc "return pn_tailcall(%s, %s);" tf ta
   | Let (x, v, k) ->
-      let tv = expr g fc env v in
-      tail_expr g fc { vars = M.add x tv env.vars; owned = tv :: env.owned } k
+      let tv = expr g fc (later env (S.remove x (fv k))) v in
+      tail_expr g fc { env with vars = M.add x tv env.vars; owned = tv :: env.owned } k
   | Open (xs, t, k) ->
-      let env', _ = open_tuple g fc env xs t in
+      let env', _ = open_tuple g fc env xs t k in
       tail_expr g fc env' k
   | Switch (s, arms) -> ignore (switch g fc env ~tail:true s arms)
   | _ ->
@@ -315,16 +361,61 @@ and member_labels g (arms : arm list) : arm -> string =
    eq / lt を直接分岐するときは、Up () / Down () を作らずに C の比較で分ける。
    定数を左に置く(どの行も聞いているのは tag だから、上か下かを目で拾いやすい) *)
 and switch g fc env ~tail s arms : string =
+  match s, List.find_opt (fun a -> a.tag = tag1) arms, List.find_opt (fun a -> a.tag = tag2) arms with
+  | Prim (Uncons, [ x ]), Some u, Some d when List.length arms = 2 -> uncons_switch g fc env ~tail x u d
+  | _ -> switch_general g fc env ~tail s arms
+
+(* xs -> (:)? -> { Up(h | t) |-> … ; Down |-> … } は、Up も束も作らずに分ける。
+   空でなければ、先頭と残りを直接名前に持つ(枝が受けてすぐ (h | t) に開くとき) *)
+and uncons_switch g fc env ~tail x (u : arm) (d : arm) : string =
+  let tx = expr g fc (later env (arms_fv [ u; d ])) x in
+  let c = fresh g "c" in
+  emit fc "bool %s = pn_list_nonempty(%s);" c tx;
+  let r = fresh g "r" in
+  if not tail then emit fc "pn_val %s = nullptr;" r;
+  let finish env' mine body =
+    if tail then tail_expr g fc env' body
+    else begin
+      let v = expr g fc env' body in
+      List.iter (fun b -> emit fc "pn_drop(%s);" b) mine;
+      emit fc "%s = %s;" r v
+    end
+  in
+  let bind1 x b = { env with vars = M.add x b env.vars; owned = b :: env.owned } in
+  let indented f = fc.ind <- fc.ind + 1; f (); fc.ind <- fc.ind - 1 in
+  emit fc "if (%s) {" c;
+  indented (fun () ->
+      match u.body with
+      | Open ([ h; t ], Var y, k) when y = u.bind && not (S.mem y (fv k)) ->
+          let vh = fresh g "h" and vt = fresh g "t" in
+          emit fc "pn_val %s, %s;" vh vt;
+          emit fc "pn_uncons_split(%s, &%s, &%s);" tx vh vt;
+          let env' =
+            { env with vars = M.add t vt (M.add h vh env.vars); owned = vt :: vh :: env.owned }
+          in
+          finish env' [ vh; vt ] k
+      | _ ->
+          let b = fresh g "b" in
+          emit fc "pn_val %s = pn_uncons_pair(%s);" b tx;
+          finish (bind1 u.bind b) [ b ] u.body);
+  emit fc "} else {";
+  indented (fun () ->
+      emit fc "pn_drop(%s);" tx;
+      finish { env with vars = M.add d.bind "pn_unit" env.vars } [] d.body);
+  emit fc "}";
+  if tail then (emit fc "unreachable();"; "") else r
+
+and switch_general g fc env ~tail s arms : string =
   let cond, tag_expr, payload_expr, scrut =
     match s with
     | Prim (((Eq | Lt) as p), [ a; b ]) ->
-        let ta = expr g fc env a in
-        let tb = expr g fc env b in
+        let ta = expr g fc (later env (S.union (fv b) (arms_fv arms))) a in
+        let tb = expr g fc (later env (arms_fv arms)) b in
         let c = fresh g "c" in
         emit fc "bool %s = %s_b(%s, %s);" c (prim_fn p) ta tb;
         (c, Printf.sprintf "(%s ? %s : %s)" c (tag_label tag1) (tag_label tag2), "pn_unit", None)
     | _ ->
-        let ts = expr g fc env s in
+        let ts = expr g fc (later env (arms_fv arms)) s in
         let tg = Printf.sprintf "pn_tag(%s)" ts in
         (Printf.sprintf "%s == %s" (tag_label tag1) tg, tg, Printf.sprintf "pn_payload(%s)" ts, Some ts)
   in
@@ -339,7 +430,7 @@ and switch g fc env ~tail s arms : string =
     let b = fresh g "b" in
     emit fc "pn_val %s = pn_dup(%s);" b payload_expr;
     Option.iter (fun ts -> emit fc "pn_drop(%s);" ts) scrut;
-    let env' = { vars = M.add arm.bind b env.vars; owned = b :: env.owned } in
+    let env' = { env with vars = M.add arm.bind b env.vars; owned = b :: env.owned } in
     if tail then tail_expr g fc env' arm.body
     else begin
       let v = expr g fc env' arm.body in
@@ -394,16 +485,19 @@ and closure g fc env ~param ~body : string =
   let caps = List.filter (fun x -> M.mem x env.vars) (S.elements free) in
   let fname = fresh g "fn" in
   let a = fresh g "a" in
-  (* 捕まえた名前は clo->f[i]。引数が最後に勝つ *)
-  let vars =
-    List.fold_left
-      (fun (i, m) x -> (i + 1, M.add x (Printf.sprintf "clo->f[%d]" i) m))
-      (0, M.empty) caps
-    |> snd
-  in
-  let vars = M.add param a vars in
+  (* 捕まえた名前は、入口で pn_take して自分のものにする(関数が共有されていなければ移す)。引数が最後に勝つ *)
   let fc2 = { buf = Buffer.create 256; ind = 1 } in
-  tail_expr g fc2 { vars; owned = [ a ] } body;
+  let taken =
+    List.mapi
+      (fun i x ->
+        let c = fresh g "c" in
+        emit fc2 "pn_val %s = pn_take(clo, %d);" c i;
+        (x, c))
+      caps
+  in
+  let vars = List.fold_left (fun m (x, c) -> M.add x c m) M.empty taken in
+  let vars = M.add param a vars in
+  tail_expr g fc2 { vars; owned = a :: List.rev_map snd taken; after = S.empty } body;
   let header =
     Printf.sprintf "static pn_val %s([[maybe_unused]] pn_obj *clo, pn_val %s)" fname a
   in
@@ -415,40 +509,22 @@ and closure g fc env ~param ~body : string =
   (match caps with
    | [] -> emit fc "pn_val %s = pn_closure(%s, 0, nullptr);" t fname
    | _ ->
+       (* あとで使わない名前は、クロージャへ移す *)
+       let moved = List.filter (fun x -> movable g env x (M.find x env.vars)) caps in
        emit fc "pn_val %s = pn_closure(%s, %d, (pn_val[]){ %s });" t fname
          (List.length caps)
          (String.concat ", "
-            (List.map (fun x -> "pn_dup(" ^ M.find x env.vars ^ ")") caps)));
+            (List.map
+               (fun x ->
+                 let c = M.find x env.vars in
+                 if List.mem x moved then c else "pn_dup(" ^ c ^ ")")
+               caps));
+       List.iter (fun x -> emit fc "%s = pn_unit;" (M.find x env.vars)) moved);
   t
 
 (* ---- プログラム全体 ---- *)
 
-(* リストは、C ではまだ Up (先頭 | 残り) / Down () の形で持つ(実行側に配列のリストを入れるまでのつなぎ)。
-   (:)? は、そのまま通す。stage0 ではリストは和ではないので、Up / Down と取り違えるのは C の側だけ *)
-let rec lower_lists e =
-  let r = lower_lists in
-  match e with
-  | Var _ | Const _ -> e
-  | List xs ->
-      List.fold_right (fun x t -> Inject (sum1, tag1, Tuple [ r x; t ])) xs (Inject (sum1, tag2, Tuple []))
-  | Prim (Cons, [ h; t ]) -> Inject (sum1, tag1, Tuple [ r h; r t ])
-  | Prim (Uncons, [ x ]) -> r x
-  | Let (x, v, k) -> Let (x, r v, r k)
-  | App (a, b) -> App (r a, r b)
-  | Tuple xs -> Tuple (List.map r xs)
-  | Prim (p, xs) -> Prim (p, List.map r xs)
-  | Inject (s, t, p) -> Inject (s, t, r p)
-  | Proj (i, t) -> Proj (i, r t)
-  | Open (xs, t, k) -> Open (xs, r t, r k)
-  | Switch (s, arms) -> Switch (r s, List.map (fun (a : arm) -> { a with body = r a.body }) arms)
-  | Lam (x, b) -> Lam (x, r b)
-
 let generate ~(source : string) (groups : group list) : string =
-  let groups =
-    List.map
-      (fun gr -> { gr with defs = List.map (fun (d : def) -> { d with value = lower_lists d.value }) gr.defs })
-      groups
-  in
   Hashtbl.reset seen_enums;
   let g =
     {
@@ -464,7 +540,7 @@ let generate ~(source : string) (groups : group list) : string =
   in
   let init = { buf = Buffer.create 1024; ind = 1 } in
   let global_decls = Buffer.create 256 in
-  let empty = { vars = M.empty; owned = [] } in
+  let empty = { vars = M.empty; owned = []; after = S.empty } in
   let count = ref 0 in
   List.iter
     (fun { recursive; defs } ->
