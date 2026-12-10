@@ -1,0 +1,8 @@
+(* 出力: main = (1 | "なし") *)
+(*# core #*)
+(* Core の型の検査: uncons の腕は、外から型が決まる(上は (先頭 | 残り)、下は ()) *)
+hd : A* => Str;
+hd := fn [ xs |-> xs -> uncons ( fn [ p |-> "あり" ] | fn [ () |-> "なし" ] ) ];
+first : Int* => Int;
+first := fn [ xs |-> xs -> uncons ( fn [ p |-> p.1 ] | fn [ () |-> 0 ] ) ];
+main := (<1, 2> -> first | <> -> hd);

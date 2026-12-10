@@ -29,6 +29,9 @@ let symbols =
   [ "|->"; "->?"; "->"; ":="; "=>"; "+|"; "("; ")"; "{"; "}"; "<"; ">"; "|"; ";";
     ":"; "?"; "#"; "["; "]"; "+"; "-"; "*"; "/"; "="; "." ; ","]
 
+(* いま読んだファイルに (*# core #*) の印があったか *)
+let core_file = ref false
+
 let lex (src : string) : (token * int) array =
   let n = String.length src in
   let out = ref [] and line = ref 1 and i = ref 0 in
@@ -59,7 +62,7 @@ let lex (src : string) : (token * int) array =
       let word = String.trim (String.sub src j0 (!i - j0)) in
       i := !i + 3;
       if !out <> [] then error l0 "印(core など)は、ファイルの先頭(コードより前)に置きます";
-      if word = "core" then core := true
+      if word = "core" then (core := true; core_file := true)
       else error l0 ("知らない印です: " ^ word)
     end
     else if starts "(*" then begin
@@ -1117,6 +1120,7 @@ let compile ?(check = true) ?(pending_ok = false) (src : string) : Core.group li
   Opt.std_defs :=
     List.concat_map (fun (g : Core.group) -> List.map (fun (d : Core.def) -> (d.name, d.value)) g.defs) std_defs;
   Prelude.limit := max_int;
+  core_file := false;
   let items = program (lex src) in
   let _, defs = run_items ~pending_ok ~is_std:false std_scope items in
   Prelude.limit := max_int;
@@ -1125,6 +1129,7 @@ let compile ?(check = true) ?(pending_ok = false) (src : string) : Core.group li
      | Some (l, m) -> error l m
      | None -> ());
   (* 糖衣は標準の定義の呼び出しになっているので、展開して片付ける。標準の定義そのものは出力しない *)
+  let out =
   List.map
     (fun (g : Core.group) ->
       { g with
@@ -1138,3 +1143,11 @@ let compile ?(check = true) ?(pending_ok = false) (src : string) : Core.group li
               { d with value })
             g.defs })
     defs
+  in
+  (* (*# core #*) のファイルは、Core の木をシグネチャで確かめる(Ccheck)。
+     ふつうのファイルでも SARA_CCHECK=1 なら確かめる(試し) *)
+  (if check && (!core_file || Sys.getenv_opt "SARA_CCHECK" = Some "1") then
+     match Ccheck.check_groups src out with
+     | Some (l, m) -> error l m
+     | None -> ());
+  out
