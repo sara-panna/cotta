@@ -130,6 +130,7 @@ type expr =
   | Cond of expr * int               (* ( 条件 )? *)
   | Apply of expr * expr             (* f a *)
   | Op of prim * expr * expr
+  | Cmp of test * expr * expr        (* 比べる式 a = b、a < b(a > b は b < a)。ガードとセンサーの中だけ *)
   | Pipe of expr * (expr * int) list (* 先頭, 段(式, 行) *)
   | Recv of string list * expr * int  (* (h | t) |-> 本体: 流れてきた値を名前に受ける(束縛)。パイプの段としてだけ書ける *)
   | Ctor of string option * string * int
@@ -229,9 +230,9 @@ let rec pipeline st =
 
 and comparison st =
   let a = additive st in
-  if accept st "=" then Op (Eq, a, additive st)
-  else if accept st "<" then Op (Lt, a, additive st)
-  else if (not st.in_list) && accept st ">" then Op (Lt, additive st, a)
+  if accept st "=" then Cmp (Eq, a, additive st)
+  else if accept st "<" then Cmp (Lt, a, additive st)
+  else if (not st.in_list) && accept st ">" then Cmp (Lt, additive st, a)
   else a
 
 and additive st =
@@ -529,7 +530,7 @@ let rec uses_input = function
   | Pair es | ListLit es -> List.exists uses_input es
   | Cond (e, _) -> uses_input e
   | Apply (f, a) -> uses_input f || uses_input a
-  | Op (_, a, b) -> uses_input a || uses_input b
+  | Op (_, a, b) | Cmp (_, a, b) -> uses_input a || uses_input b
   | Pipe (head, _) -> uses_input head
   | Guard (clauses, fallback) ->
       uses_input fallback
@@ -635,8 +636,10 @@ and lower_t scope input line = function
       let x = fresh "x" and h = fresh "h" and t = fresh "t" in
       Lam (x, Open ([ h; t ], Var x, Prim (Cons, [ Var h; Var t ])))
   | ConsTest ->
-      let x = fresh "x" in
-      Lam (x, Prim (Uncons, [ Var x ]))
+      (* (:)? は、テスト Uncons の腕で Up / Down に包むだけ(std の 二択) *)
+      let x = fresh "x" and p = fresh "p" in
+      Lam (x, Guard ([ { test = Uncons; args = [ Var x ]; gbind = p; gbody = Inject (sum1, tag1, Var p) } ],
+                     Inject (sum1, tag2, Tuple [])))
   | Cond (test, l) ->
       if not (uses_input test) then error l ("条件の中で _ を使っていません。x -> (_ = 0)? のように調べる値を流すか、"
                  ^ "{ (x = 0)? -> ... ; else -> ... } のガードを使ってください");
@@ -650,6 +653,8 @@ and lower_t scope input line = function
       App (lf, with_exp None (fun () -> lower scope input line a))
   | Op (p, a, b) ->
       Prim (p, [ lower scope input line a; lower scope input line b ])
+  | Cmp _ ->
+      error line "比べる式(= < >)は、ガード { (条件)? -> … } かセンサー (条件)? の中にだけ書きます"
   | Pipe (head, stages) ->
       let exp = !expected in
       let n = List.length stages in
@@ -681,24 +686,29 @@ and lower_t scope input line = function
   | Try (_, l) -> error l "->? は、パイプの段として書きます(左が Up か Down の値)"
   | Recv (_, _, l) -> error l "(名前) |-> は、パイプの段として書きます(-> の後)"
   | Guard (clauses, fallback) ->
-      (* 枝は () を受ける関数に包んで渡す(遅延)。展開すると、元の枝に戻る *)
-      let thunk body = Lam (Opt.fresh "u", body) in
-      List.fold_right
-        (fun (test, body, l) rest ->
-          std_call "guard"
-            [ with_exp None (fun () -> lower scope input l test);
-              thunk (lower scope input l body);
-              thunk rest ])
-        clauses
-        (lower scope input line fallback)
+      (* 条件は並列で、順番はない。腕は箱なので、選ばれた腕だけが評価される *)
+      Guard
+        ( List.map
+            (fun (t, body, l) ->
+              let test, args = with_exp None (fun () -> test_of scope input l t) in
+              { test; args; gbind = fresh "g"; gbody = lower scope input l body })
+            clauses,
+          lower scope input line fallback )
 
 and need input line =
   match input with
   | Some x -> x
   | None -> error line "ここには流れてくる値がないので _ は使えません"
 
-and condition scope x line test =
-  std_call "cond" [ with_exp None (fun () -> lower scope (Some x) line test); Var x ]
+(* 条件 (…)? の中身。比べる式だけが書ける *)
+and test_of scope input line = function
+  | Cmp (t, a, b) -> (t, [ lower scope input line a; lower scope input line b ])
+  | _ -> error line "条件には比べる式(= < >)を書きます"
+
+(* センサー (条件)?: 流れてきた値 x を、条件が成り立てば Up、そうでなければ Down に包む(std の 二択) *)
+and condition scope x line t =
+  let test, args = with_exp None (fun () -> test_of scope (Some x) line t) in
+  Guard ([ { test; args; gbind = fresh "g"; gbody = Inject (sum1, tag1, Var x) } ], Inject (sum1, tag2, Var x))
 
 (* パイプの1段。x が手前から流れてきた値 *)
 and stage scope x line = function
@@ -809,7 +819,7 @@ and stage scope x line = function
                  ^ "{ (x = 0)? -> ... ; else -> ... } のガードを使ってください");
       condition scope x l test
   | s when uses_input s -> lower scope (Some x) line s
-  | Lit _ | ListLit _ | Pair _ | Op _ | Guard _ ->
+  | Lit _ | ListLit _ | Pair _ | Op _ | Cmp _ | Guard _ ->
       error line "流れてきた値を捨てています"
   | s -> App (lower scope None line s, Var x)
 

@@ -76,8 +76,9 @@ let ctor s t =
 
 let op = function
   | Add -> "+" | Sub -> "-" | Mul -> "*" | Div -> "/" | Mod -> "mod"
-  | Eq -> "=" | Lt -> "<"
-  | Cons -> "(:)" | Uncons -> "(:)?"
+  | Cons -> "(:)"
+
+let test_op = function Eq -> "=" | Lt -> "<" | Uncons -> "(:)?"
 
 (* ---- 式のかたち ---- *)
 
@@ -91,6 +92,8 @@ let rec uses x = function
   | Open (ys, t, k) -> uses x t || ((not (List.mem x ys)) && uses x k)
   | Switch (s, arms) -> uses x s || List.exists (fun a -> a.bind <> x && uses x a.body) arms
   | Lam (y, b) -> y <> x && uses x b
+  | Guard (arms, e) ->
+      uses x e || List.exists (fun g -> List.exists (uses x) g.args || (g.gbind <> x && uses x g.gbody)) arms
 
 (* 流れの段。データ(頭)のあとに、することが並ぶ *)
 type stage =
@@ -108,7 +111,16 @@ let rec chain e =
   | Proj (_, Var _) -> (e, [])
   | Proj (i, t) -> let h, st = chain t in (h, st @ [ SProj i ])
   | Switch (s, arms) -> let h, st = chain s in (h, st @ [ SSwitch arms ])
-  | Prim (Uncons, [ x ]) -> let h, st = chain x in (h, st @ [ SName "(:)?" ])
+  | Guard ([ { test = Uncons; args = [ x ]; gbind; gbody } ], e) ->
+      (* (:)? の腕で Up / Down に包むだけなら (:)?、すぐ分けるなら (:)? -> { Up(p) |-> … ; Down |-> … } と見せる *)
+      let h, st = chain x in
+      (match gbody, e with
+       | Inject (s, t, Var p), Inject (s', t', Tuple []) when p = gbind && s = sum1 && t = tag1 && s' = sum1 && t' = tag2 ->
+           (h, st @ [ SName "(:)?" ])
+       | _ ->
+           let up = { sum = sum1; tag = tag1; name = ""; bind = gbind; body = gbody }
+           and down = { sum = sum1; tag = tag2; name = ""; bind = "%none"; body = e } in
+           (h, st @ [ SName "(:)?"; SSwitch [ up; down ] ]))
   | Prim (Cons, [ a; b ]) -> (Tuple [ a; b ], [ SName "(:)" ])
   | _ -> (e, [])
 
@@ -127,6 +139,10 @@ let rec count x = function
   | Switch (s, arms) ->
       List.fold_left (fun n a -> n + if a.bind = x then 0 else count x a.body) (count x s) arms
   | Lam (y, b) -> if y = x then 0 else count x b
+  | Guard (arms, e) ->
+      List.fold_left
+        (fun n g -> n + List.fold_left (fun n a -> n + count x a) 0 g.args + if g.gbind = x then 0 else count x g.gbody)
+        (count x e) arms
 
 (* 枝の受けた名前が、本体の流れの頭に 1 回だけ出るなら、sara と同じく _ と書ける *)
 let pat a =
@@ -165,6 +181,7 @@ let rec has_let = function
   | Inject (_, _, p) | Proj (_, p) -> has_let p
   | Lam (x, b) -> has_let (snd (lam_view x b))
   | Switch (s, arms) -> has_let s || List.exists (fun a -> has_let (snd (arm_view a))) arms
+  | Guard (arms, e) -> has_let e || List.exists (fun g -> List.exists has_let g.args || has_let g.gbody) arms
 
 (* ---- 1 行に書く ---- *)
 
@@ -177,9 +194,11 @@ let rec flat e =
   | Tuple xs -> "(" ^ String.concat " | " (List.map flat xs) ^ ")"
   | List xs -> "<" ^ String.concat ", " (List.map flat xs) ^ ">"
   | Proj (i, Var x) -> nm x ^ "." ^ string_of_int i
-  | App _ | Inject _ | Proj _ | Switch _ | Prim ((Cons | Uncons), _) ->
+  | App _ | Inject _ | Proj _ | Switch _ | Prim (Cons, _) | Guard ([ { test = Uncons; _ } ], _) ->
       let h, sts = chain e in
       String.concat " -> " (flat_head h :: List.map flat_stage sts)
+  | Guard (arms, e) ->
+      "{ " ^ String.concat " ; " (List.map flat_garm arms @ [ "else -> " ^ flat e ]) ^ " }"
   | Prim (p, [ a; b ]) -> flat_atom a ^ " " ^ op p ^ " " ^ flat_atom b
   | Prim (p, xs) -> flat (Tuple xs) ^ " -> " ^ prim_name p
   | Lam (x, b) -> let p, b = lam_view x b in "fn [ " ^ p ^ " |-> " ^ flat b ^ " ]"
@@ -199,6 +218,18 @@ and flat_stage = function
   | SSwitch arms -> "{ " ^ String.concat " ; " (List.map flat_arm arms) ^ " }"
 
 and flat_arm a = let p, b = arm_view a in p ^ " |-> " ^ flat b
+
+(* 腕の条件。比べる式は (a = b)?、聞くのは (xs -> (:)?)? *)
+and cond g =
+  match g.test, g.args with
+  | (Eq | Lt), [ a; b ] -> "(" ^ flat_atom a ^ " " ^ test_op g.test ^ " " ^ flat_atom b ^ ")?"
+  | _, args -> "(" ^ String.concat " | " (List.map flat args) ^ " -> " ^ test_op g.test ^ ")?"
+
+(* 受け取るものを使う腕は (p) |-> で受ける *)
+and garm_view g =
+  if uses g.gbind g.gbody then (cond g ^ " -> " ^ nm g.gbind ^ " |->", g.gbody) else (cond g ^ " ->", g.gbody)
+
+and flat_garm g = let c, b = garm_view g in c ^ " " ^ flat b
 
 (* ---- 折り返す ----
    block ~ind ~col e は行の列を返す。1 行目は col の位置から続け(字下げは付けない)、
@@ -258,10 +289,24 @@ let rec block ~ind ~col e =
           join [ (if i = 0 then "< " else pad ind ^ ", ") ] l
         in
         List.concat (List.mapi item xs) @ [ pad ind ^ ">" ]
-    | App _ | Inject _ | Proj _ | Switch _ | Prim ((Cons | Uncons), _) ->
+    | App _ | Inject _ | Proj _ | Switch _ | Prim (Cons, _) | Guard ([ { test = Uncons; _ } ], _) ->
         let h, sts = chain e in
         let hl = head ~ind ~col h in
         List.fold_left (fun ls st -> stage ~ind ~col ls st) hl sts
+    | Guard (arms, e0) ->
+        (* 腕を縦に並べる。else が最後 *)
+        let views = List.map garm_view arms @ [ ("else ->", e0) ] in
+        let n = List.length views in
+        let arm i (c, b) =
+          let p = pad (ind + 2) ^ c in
+          let body =
+            match b with
+            | Let _ | Open _ -> p :: join [ pad (ind + 4) ] (block ~ind:(ind + 4) ~col:(ind + 4) b)
+            | b -> join [ p ^ " " ] (block ~ind:(ind + 2) ~col:(len p + 1) b)
+          in
+          if i < n - 1 then add body " ;" else body
+        in
+        ("{" :: List.concat (List.mapi arm views)) @ [ pad ind ^ "}" ]
     | Prim (p, [ a; b ]) ->
         let al = operand ~ind ~col a in
         let al = add al (" " ^ op p ^ " ") in

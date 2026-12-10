@@ -36,6 +36,12 @@ let rec fv = function
   | Switch (s, arms) ->
       List.fold_left (fun acc (a : arm) -> S.union acc (S.remove a.bind (fv a.body))) (fv s) arms
   | Lam (x, b) -> S.remove x (fv b)
+  | Guard (arms, e) ->
+      List.fold_left
+        (fun acc g -> S.union acc (S.union (fvs g.args) (S.remove g.gbind (fv g.gbody))))
+        (fv e) arms
+
+and fvs xs = List.fold_left (fun s e -> S.union s (fv e)) S.empty xs
 
 let rec bound = function
   | Var _ | Const _ -> S.empty
@@ -48,6 +54,11 @@ let rec bound = function
   | Switch (s, arms) ->
       List.fold_left (fun acc (a : arm) -> S.add a.bind (S.union acc (bound a.body))) (bound s) arms
   | Lam (x, b) -> S.add x (bound b)
+  | Guard (arms, e) ->
+      List.fold_left
+        (fun acc g ->
+          S.add g.gbind (List.fold_left (fun s x -> S.union s (bound x)) (S.union acc (bound g.gbody)) g.args))
+        (bound e) arms
 
 (* 束縛を全部新しい名前にして写す(展開のたびに) *)
 let rec rename env e =
@@ -78,6 +89,14 @@ let rec rename env e =
   | Lam (x, b) ->
       let y = fresh x in
       Lam (y, rename ((x, y) :: env) b)
+  | Guard (arms, e) ->
+      Guard
+        ( List.map
+            (fun g ->
+              let b = fresh g.gbind in
+              { g with args = List.map r g.args; gbind = b; gbody = rename ((g.gbind, b) :: env) g.gbody })
+            arms,
+          r e )
 
 (* x の出現の数と、Lam の中にあるものがあるか *)
 let occ x e =
@@ -93,6 +112,10 @@ let occ x e =
     | Open (_, t, k) -> go inside t; go inside k
     | Switch (s, arms) -> go inside s; List.iter (fun (a : arm) -> go inside a.body) arms
     | Lam (_, b) -> go true b
+    | Guard (arms, e) ->
+        List.iter (fun g -> List.iter (go inside) g.args) arms;
+        List.iter (fun g -> go inside g.gbody) arms;
+        go inside e
   in
   go false e;
   (!n, !under)
@@ -111,6 +134,8 @@ let rec subst x v = function
   | Switch (s, arms) ->
       Switch (subst x v s, List.map (fun (a : arm) -> { a with body = subst x v a.body }) arms)
   | Lam (y, b) -> Lam (y, subst x v b)
+  | Guard (arms, e) ->
+      Guard (List.map (fun g -> { g with args = List.map (subst x v) g.args; gbody = subst x v g.gbody }) arms, subst x v e)
 
 (* 副作用も失敗もなく、評価の順序に関わらない式 *)
 let rec pure = function
@@ -155,6 +180,19 @@ let rec place x v e : core option =
       else if has v1 then Option.map (fun v1' -> Let (y, v1', k)) (place x v v1)
       else if pure v1 && has k then Option.map (fun k' -> Let (y, v1, k')) (place x v k)
       else None
+  | Guard (arms, e0) ->
+      (* テストの引数は、腕を選ぶ前に全部評価する。腕の中と else は条件つきなので、入れない *)
+      if has e0 || List.exists (fun g -> has g.gbody) arms then None
+      else
+        in_list (List.concat_map (fun g -> g.args) arms) (fun xs' ->
+            let rec back arms xs =
+              match arms with
+              | [] -> []
+              | g :: rest ->
+                  let n = List.length g.args in
+                  { g with args = List.filteri (fun i _ -> i < n) xs } :: back rest (List.filteri (fun i _ -> i >= n) xs)
+            in
+            Guard (back arms xs', e0))
   | _ -> None
 
 let std_value g = List.assoc_opt g !std_defs
@@ -173,6 +211,8 @@ let rec size = function
   | Tuple xs | List xs | Prim (_, xs) -> List.fold_left (fun n e -> n + size e) 1 xs
   | Inject (_, _, p) | Proj (_, p) | Lam (_, p) -> 1 + size p
   | Switch (s, arms) -> List.fold_left (fun n (a : arm) -> n + size a.body) (1 + size s) arms
+  | Guard (arms, e) ->
+      List.fold_left (fun n g -> List.fold_left (fun n x -> n + size x) (n + size g.gbody) g.args) (1 + size e) arms
 
 let rec ends_inject = function
   | Inject (s, t, _) -> Some (s, t)
@@ -189,12 +229,14 @@ let rec put_into e f =
 
 let small = 12
 
-let case_of_case s0 (inner : arm list) (outer : arm list) : core option =
+(* 内の分かれ道(Switch の枝、Guard の腕と else)の本体それぞれに、外の分岐を入れる。
+   inner は(その道で束縛する名前, 本体)の列。入れたあとの本体の列を返す *)
+let push_outer (inner : (string option * core) list) (outer : arm list) : core list option =
   let find s t = List.find_opt (fun (o : arm) -> o.sum = s && o.tag = t) outer in
   let uses (o : arm) =
     List.fold_left
-      (fun n (a : arm) ->
-        match ends_inject a.body with
+      (fun n (_, body) ->
+        match ends_inject body with
         | None -> n + 1
         | Some (s, t) -> if o.sum = s && o.tag = t then n + 1 else n)
       0 inner
@@ -202,10 +244,11 @@ let case_of_case s0 (inner : arm list) (outer : arm list) : core option =
   let outer_fv = fv (Switch (Tuple [], outer)) in
   let ok =
     List.for_all
-      (fun (a : arm) ->
-        (match ends_inject a.body with None -> true | Some (s, t) -> find s t <> None)
-        (* 内の枝の束縛が、外の枝の自由な名前を捕まえないこと *)
-        && S.is_empty (S.inter outer_fv (S.add a.bind (bound a.body))))
+      (fun (b, body) ->
+        (match ends_inject body with None -> true | Some (s, t) -> find s t <> None)
+        (* 内の道の束縛が、外の枝の自由な名前を捕まえないこと *)
+        && S.is_empty
+             (S.inter outer_fv (match b with Some b -> S.add b (bound body) | None -> bound body)))
       inner
     && List.for_all (fun (o : arm) -> uses o <= 1 || size o.body <= small) outer
   in
@@ -220,17 +263,46 @@ let case_of_case s0 (inner : arm list) (outer : arm list) : core option =
       else (Hashtbl.add used (o.sum, o.tag) (); o)
     in
     Some
-      (Switch
-         ( s0,
-           List.map
-             (fun (a : arm) ->
-               match ends_inject a.body with
-               | Some (s, t) ->
-                   let o = take (Option.get (find s t)) in
-                   { a with body = put_into a.body (fun p -> Let (o.bind, p, o.body)) }
-               | None -> { a with body = Switch (a.body, List.map take outer) })
-             inner ))
+      (List.map
+         (fun (_, body) ->
+           match ends_inject body with
+           | Some (s, t) ->
+               let o = take (Option.get (find s t)) in
+               put_into body (fun p -> Let (o.bind, p, o.body))
+           | None -> Switch (body, List.map take outer))
+         inner)
   end
+
+let case_of_case s0 (inner : arm list) (outer : arm list) : core option =
+  Option.map
+    (fun bodies -> Switch (s0, List.map2 (fun (a : arm) b -> { a with body = b }) inner bodies))
+    (push_outer (List.map (fun (a : arm) -> (Some a.bind, a.body)) inner) outer)
+
+(* 分岐の前のテスト: Switch (Guard (腕, else), 外の枝) → Guard (腕ごとに外の分岐, else にも外の分岐)。
+   (:)? やセンサー (条件)? が Up / Down を作ってすぐ分け直していたものが、テストで直接分かれる *)
+let case_of_guard (arms : garm list) e (outer : arm list) : core option =
+  let inner = List.map (fun g -> (Some g.gbind, g.gbody)) arms @ [ (None, e) ] in
+  Option.map
+    (fun bodies ->
+      let rec split arms bodies =
+        match arms, bodies with
+        | g :: rest, b :: bs -> let gs, e' = split rest bs in ({ g with gbody = b } :: gs, e')
+        | [], [ e' ] -> ([], e')
+        | _ -> assert false
+      in
+      let gs, e' = split arms bodies in
+      Guard (gs, e'))
+    (push_outer inner outer)
+
+(* 引数の分かっているテストは、その場で調べる。分からなければ None *)
+let known_test (g : garm) : core option option =
+  match g.test, g.args with
+  | Uncons, [ List (h :: t) ] when List.for_all pure (h :: t) -> Some (Some (Tuple [ h; List t ]))
+  | Uncons, [ List [] ] -> Some None
+  | Eq, [ Const a; Const b ] -> Some (if a = b then Some (Tuple []) else None)
+  | Lt, [ Const (Int a); Const (Int b) ] -> Some (if Int64.compare a b < 0 then Some (Tuple []) else None)
+  | Lt, [ Const (Str a); Const (Str b) ] -> Some (if String.compare a b < 0 then Some (Tuple []) else None)
+  | _ -> None
 
 (* 枝が受けた値に、すぐ名前を付け直しているだけなら、枝で直接その名前で受ける
    (Up(%b) |-> %b -> n |-> … は Up(n) |-> …)。Lam の引数も同じ *)
@@ -260,12 +332,26 @@ let step e =
   | Open (xs, Tuple es, k) when List.length xs = List.length es ->
       List.fold_right2 (fun x e k -> Let (x, e, k)) xs es k
   (* 中身の分かっているリストに聞く・足すなら、その場で答えを作る(評価の順は先頭から、変わらない) *)
-  | Prim (Uncons, [ List (h :: t) ]) -> Inject (sum1, tag1, Tuple [ h; List t ])
-  | Prim (Uncons, [ List [] ]) -> Inject (sum1, tag2, Tuple [])
+  | Guard (arms, e0) when List.for_all (fun g -> known_test g <> None) arms ->
+      (* 全部の腕のテストが分かっていれば、選ぶ。2 つ以上成り立つときは、止まるようにそのまま残す *)
+      (match List.filter_map (fun g -> Option.map (fun p -> (g, p)) (Option.get (known_test g))) arms with
+       | [] -> e0
+       | [ (g, p) ] -> Let (g.gbind, p, g.gbody)
+       | _ -> e)
   | Prim (Cons, [ h; List t ]) -> List (h :: t)
   | Switch (Switch (s0, inner), outer) ->
       (match case_of_case s0 inner outer with Some e' -> e' | None -> e)
+  | Switch (Guard (arms, e0), outer) ->
+      (match case_of_guard arms e0 outer with Some e' -> e' | None -> e)
   | Switch (s, arms) when List.exists renamable arms -> Switch (s, List.map rename_arm arms)
+  | Guard (arms, e0) when List.exists (fun g -> renamable { sum = 0; tag = 0; name = ""; bind = g.gbind; body = g.gbody }) arms ->
+      Guard
+        ( List.map
+            (fun g ->
+              let a = rename_arm { sum = 0; tag = 0; name = ""; bind = g.gbind; body = g.gbody } in
+              { g with gbind = a.bind; gbody = a.body })
+            arms,
+          e0 )
   | Lam (p, Let (x, Var p', k)) when is_made p && p = p' && not (S.mem p (fv k)) -> Lam (x, k)
   | Let (x, v, b) when is_made x ->
       let n, under = occ x b in
@@ -294,6 +380,8 @@ let rec once e =
     | Switch (s, arms) ->
         Switch (once s, List.map (fun (a : arm) -> { a with body = once a.body }) arms)
     | Lam (x, b) -> Lam (x, once b)
+    | Guard (arms, e0) ->
+        Guard (List.map (fun g -> { g with args = List.map once g.args; gbody = once g.gbody }) arms, once e0)
   in
   step e
 
@@ -315,3 +403,8 @@ let rec mentions_std = function
       (match mentions_std s with
        | Some g -> Some g
        | None -> List.find_map (fun (a : arm) -> mentions_std a.body) arms)
+  | Guard (arms, e) ->
+      (match List.find_map (fun g -> match List.find_map mentions_std g.args with
+                                     | Some x -> Some x | None -> mentions_std g.gbody) arms with
+       | Some x -> Some x
+       | None -> mentions_std e)

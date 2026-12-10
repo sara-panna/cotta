@@ -3,9 +3,13 @@
 
    値の約束
    - Up はタグ 1、Down はタグ 2。0 はどのタグでもない(使わない)
-   - リストは Up (先頭, 残り) または Down ()   なので (:)? は何もしないで済む
+   - リストは横の積(和ではない)。空かどうかを聞くのはテスト(下の Guard)だけ
    - 射影の番号は 1 始まり(PN の ① は proj 1)
-   - 比較の演算は Up () か Down () を返す
+   - Core は真偽を持たない。比べること(=、<)と、リストが空でないか聞くこと((:)?)は「テスト」で、
+     値を作らず、Guard の腕を 1 本選ぶだけ。テストは Guard の中にしか置けない。
+     Guard の腕は並列で、順番はない。全部のテストの引数を(書いた順に)評価してから、テストを全部調べる。
+     成り立つ腕が 1 つならその腕、なければ else、2 つ以上なら止まる(「2つの条件が同時に成り立ちました」)。
+     Up / Down は std(prelude.sara の 二択)のもので、(:)? やセンサー (条件)? が Guard の腕で包むだけ
    - 和を受けて、構成子ごとに枝を分けるのは Switch だけ(s -> { A |-> a ; B |-> b })。
      タグは、和の中の構成子の位置で、1 始まり(Up = 1, Down = 2)。
      構成子の正体は(和の番号, タグ)の組。枝も和の番号を持ち、両方が合う枝を選ぶ
@@ -19,8 +23,10 @@ type const =
 
 type prim =
   | Add | Sub | Mul | Div | Mod
-  | Eq | Lt
-  | Cons | Uncons      (* (:) は先頭に 1 つ足す。(:)? は聞くセンサー: Up (先頭 | 残り) か Down () *)
+  | Cons               (* (:) は先頭に 1 つ足す *)
+
+(* テスト。腕が受け取るもの: Eq と Lt は ()、Uncons は (先頭 | 残り) *)
+type test = Eq | Lt | Uncons
 
 type core =
   | Var of string
@@ -35,10 +41,14 @@ type core =
   | Lam of string * core                   (* 引数, 本体 *)
   | Const of const
   | Prim of prim * core list
+  | Guard of garm list * core              (* 腕の列(順番はない)と else *)
 
 (* name は構成子の名前(Up、Down、Red など)。読み手向けの札で、評価には使わない *)
 and arm = { sum : int; tag : int; name : string; bind : string; body : core }
 (* sum: 和の番号(Inject と同じ) *)
+
+(* Guard の腕: テストと、その引数、テストが成り立ったときに受け取るものの名前、本体 *)
+and garm = { test : test; args : core list; gbind : string; gbody : core }
 
 (* プログラムは、定義の組の列。再帰は式の中には置かず、定義どうしが名前で呼び合うことで表す(連立方程式)。
    recursive の組の定義は、たがいに(自分も)名前で呼べる。その値は関数(Lam)。
@@ -55,8 +65,9 @@ let tag2 = 2
 
 let prim_name = function
   | Add -> "add" | Sub -> "sub" | Mul -> "mul" | Div -> "div" | Mod -> "mod"
-  | Eq -> "eq" | Lt -> "lt"
-  | Cons -> "cons" | Uncons -> "uncons"
+  | Cons -> "cons"
+
+let test_name = function Eq -> "eq" | Lt -> "lt" | Uncons -> "uncons"
 
 (* OCaml の %S は日本語を数字の列にしてしまうので、自分でエスケープする *)
 let quote s =
@@ -94,6 +105,12 @@ let rec to_sexp = function
   | Const (Str s) -> node "const" [ Atom (quote s) ]
   | Prim (p, args) ->
       node "prim" (Atom (prim_name p) :: List.map to_sexp args)
+  | Guard (arms, e) ->
+      node "guard"
+        (List.map
+           (fun a -> Node (node (test_name a.test) (List.map to_sexp a.args) :: [ Atom a.gbind; to_sexp a.gbody ]))
+           arms
+        @ [ node "else" [ to_sexp e ] ])
 
 and arm_to_sexp { sum; tag; name; bind; body } =
   Node [ num sum; num tag; Atom name; Atom bind; to_sexp body ]
@@ -152,8 +169,6 @@ let fail msg = raise (Runtime_error msg)
 let unit = Tuple []
 let vunit = VTuple [||]
 
-let truth b = VInject (sum1, (if b then tag1 else tag2), vunit)
-
 let overflow () = fail "整数があふれました"
 
 let arith p a b =
@@ -181,7 +196,7 @@ let arith p a b =
       else if p = Div then (if b > 0L then Int64.pred q else Int64.succ q)
       else if b > 0L then Int64.add r b
       else Int64.sub r b
-  | Eq | Lt | Cons | Uncons -> fail "算術ではありません"
+  | Cons -> fail "算術ではありません"
 
 (* 構造の等しさ。関数を含まないデータなら、どの型でも比べられる。
    型が違えば(別の和の構成子、Int と Str など)等しくない。関数に当たったら止まる(関数の等しさは決められない)。
@@ -211,16 +226,38 @@ let rec equal a b =
 
 let prim p args =
   match p, args with
-  | Eq, [ a; b ] -> truth (equal a b)
-  | Lt, [ VInt a; VInt b ] -> truth (Int64.compare a b < 0)
-  | Lt, [ VStr a; VStr b ] -> truth (String.compare a b < 0)
   | (Add | Sub | Mul | Div | Mod), [ VInt a; VInt b ] -> VInt (arith p a b)
   | Cons, [ h; VList t ] -> VList (h :: t)
-  | Uncons, [ VList (h :: t) ] -> VInject (sum1, tag1, VTuple [| h; VList t |])
-  | Uncons, [ VList [] ] -> VInject (sum1, tag2, vunit)
   | Cons, _ -> fail "(:) の残りがリストではありません"
-  | Uncons, _ -> fail "(:)? はリストにだけ聞けます"
   | _ -> fail ("演算の引数が合いません: " ^ prim_name p)
+
+(* テストを調べる。成り立てば、腕が受け取るもの *)
+let test t args =
+  match t, args with
+  | Eq, [ a; b ] -> if equal a b then Some vunit else None
+  | Lt, [ VInt a; VInt b ] -> if Int64.compare a b < 0 then Some vunit else None
+  | Lt, [ VStr a; VStr b ] -> if String.compare a b < 0 then Some vunit else None
+  | Uncons, [ VList (h :: t) ] -> Some (VTuple [| h; VList t |])
+  | Uncons, [ VList [] ] -> None
+  | Uncons, _ -> fail "(:)? はリストにだけ聞けます"
+  | _ -> fail ("演算の引数が合いません: " ^ test_name t)
+
+let overlap = "2つの条件が同時に成り立ちました"
+
+(* 腕の列と、評価した引数(全部の腕の分を順に並べたもの)から、進む先を選ぶ *)
+let choose arms vs =
+  let rec go arms vs acc =
+    match arms with
+    | [] -> List.rev acc
+    | a :: rest ->
+        let n = List.length a.args in
+        let mine = List.filteri (fun i _ -> i < n) vs and others = List.filteri (fun i _ -> i >= n) vs in
+        go rest others (match test a.test mine with Some p -> (a, p) :: acc | None -> acc)
+  in
+  match go arms vs [] with
+  | [] -> None
+  | [ hit ] -> Some hit
+  | _ -> fail overlap
 
 (* 評価は、継続のスタックをヒープに持つ機械(CEK マシン)で行う。
    OCaml のスタックは使わない(go / ret / call は互いに末尾で呼び合うだけ)ので、
@@ -241,6 +278,7 @@ type frame =
   | KProj of int
   | KOpen of string list * core * value Env.t             (* 束を開いて名前を付け、続きを評価する *)
   | KPrim of prim * value list * core list * value Env.t   (* 評価済みの引数(逆順)と、残り *)
+  | KGuard of garm list * core * value list * core list * value Env.t   (* 腕、else、評価済みの引数(逆順)、残り *)
 
 let open_mismatch n m =
   Printf.sprintf "束の成分の数が合いません: %d つの名前で、%d つの束を開こうとしました" n m
@@ -278,6 +316,14 @@ let exec (start : start) : value =
     | Const (Str s) -> ret (VStr s)
     | Prim (p, []) -> ret (prim p [])
     | Prim (p, x :: xs) -> push (KPrim (p, [], xs, env)); go env x
+    | Guard (arms, e) ->
+        (match List.concat_map (fun a -> a.args) arms with
+         | [] -> pick env arms e []
+         | x :: xs -> push (KGuard (arms, e, [], xs, env)); go env x)
+  and pick env arms e vs =
+    match choose arms vs with
+    | Some (a, p) -> go (Env.add a.gbind p env) a.gbody
+    | None -> go env e
   and ret v =
     match !stack with
     | [] -> v
@@ -311,7 +357,9 @@ let exec (start : start) : value =
               | VTuple vs -> fail (open_mismatch (List.length xs) (Array.length vs))
               | _ -> fail "束でない値は開けません")
          | KPrim (p, done_, [], _) -> ret (prim p (List.rev (v :: done_)))
-         | KPrim (p, done_, x :: xs, env) -> push (KPrim (p, v :: done_, xs, env)); go env x)
+         | KPrim (p, done_, x :: xs, env) -> push (KPrim (p, v :: done_, xs, env)); go env x
+         | KGuard (arms, e, done_, [], env) -> pick env arms e (List.rev (v :: done_))
+         | KGuard (arms, e, done_, x :: xs, env) -> push (KGuard (arms, e, v :: done_, xs, env)); go env x)
   and call f a =
     match f with
     | VFun (x, body, env) -> go (Env.add x a env) body

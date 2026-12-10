@@ -366,14 +366,6 @@ PN_API pn_val pn_uncons_pair(pn_val xs) {
   return pn_tuple(2, hr);
 }
 
-/* xs -> (:)?。Up (先頭 | 残り) か Down () */
-PN_API pn_val pn_uncons(pn_val xs) {
-  if (!pn_list_nonempty(xs)) {
-    pn_drop(xs);
-    return pn_tag2_unit;
-  }
-  return pn_inject(PN_SUM_1, PN_TAG_1, pn_uncons_pair(xs));
-}
 
 /* ---- 呼び出し ---- */
 
@@ -509,8 +501,6 @@ PN_API bool pn_lt_b(pn_val a, pn_val b) {
   return r;
 }
 
-PN_API pn_val pn_eq(pn_val a, pn_val b) { return pn_eq_b(a, b) ? pn_tag1_unit : pn_tag2_unit; }
-PN_API pn_val pn_lt(pn_val a, pn_val b) { return pn_lt_b(a, b) ? pn_tag1_unit : pn_tag2_unit; }
 
 /* ---- 表示(stage0 の Core.show と同じ書式) ---- */
 

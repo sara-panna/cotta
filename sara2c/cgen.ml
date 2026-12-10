@@ -33,6 +33,11 @@ let rec fv = function
   | Open (xs, t, k) -> S.union (fv t) (S.diff (fv k) (S.of_list xs))
   | Lam (x, b) -> S.remove x (fv b)
   | List xs -> List.fold_left (fun s e -> S.union s (fv e)) S.empty xs
+  | Guard (arms, e) ->
+      List.fold_left
+        (fun acc a ->
+          S.union acc (S.union (List.fold_left (fun s x -> S.union s (fv x)) S.empty a.args) (S.remove a.gbind (fv a.gbody))))
+        (fv e) arms
 
 (* ---- 生成の状態 ---- *)
 
@@ -249,14 +254,10 @@ let rec expr g fc env (e : core) : string =
       let t = fresh g "t" in
       emit fc "pn_val %s = %s(%s, %s);" t (prim_fn p) ta tb;
       t
-  | Prim (Uncons, [ x ]) ->
-      let tx = expr g fc env x in
-      let t = fresh g "t" in
-      emit fc "pn_val %s = pn_uncons(%s);" t tx;
-      t
   | Prim (p, _) -> error ("演算の引数の数が合いません: " ^ prim_name p)
   | Lam (x, b) -> closure g fc env ~param:x ~body:b
   | Switch (s, arms) -> switch g fc env ~tail:false s arms
+  | Guard (arms, e) -> guard g fc env ~tail:false arms e
   | List [] -> "pn_nil"   (* 空のリストは不滅の 1 つ *)
   | List xs ->
       let ts = in_order g fc env xs in
@@ -305,6 +306,7 @@ and tail_expr g fc env (e : core) : unit =
       let env', _ = open_tuple g fc env xs t k in
       tail_expr g fc env' k
   | Switch (s, arms) -> ignore (switch g fc env ~tail:true s arms)
+  | Guard (arms, e) -> ignore (guard g fc env ~tail:true arms e)
   | _ ->
       let r = expr g fc env e in
       drop_owned fc env;
@@ -358,19 +360,43 @@ and member_labels g (arms : arm list) : arm -> string =
    Up と Down の2枝なら if / else、それ以外は switch。
    Up / Down の枝は、C では 上 / 下 と書く(生成するコードの先頭で PN_UP / PN_DOWN の別名にする)。
    宣言した和の枝は、名前から作った enum(PN_色_RED など)で書く。
-   eq / lt を直接分岐するときは、Up () / Down () を作らずに C の比較で分ける。
    定数を左に置く(どの行も聞いているのは tag だから、上か下かを目で拾いやすい) *)
-and switch g fc env ~tail s arms : string =
-  match s, List.find_opt (fun a -> a.tag = tag1) arms, List.find_opt (fun a -> a.tag = tag2) arms with
-  | Prim (Uncons, [ x ]), Some u, Some d when List.length arms = 2 -> uncons_switch g fc env ~tail x u d
-  | _ -> switch_general g fc env ~tail s arms
+and switch g fc env ~tail s arms : string = switch_general g fc env ~tail s arms
 
-(* xs -> (:)? -> { Up(h | t) |-> … ; Down |-> … } は、Up も束も作らずに分ける。
-   空でなければ、先頭と残りを直接名前に持つ(枝が受けてすぐ (h | t) に開くとき) *)
-and uncons_switch g fc env ~tail x (u : arm) (d : arm) : string =
-  let tx = expr g fc (later env (arms_fv [ u; d ])) x in
-  let c = fresh g "c" in
-  emit fc "bool %s = pn_list_nonempty(%s);" c tx;
+(* テストで腕を 1 本選ぶ。値(Up / Down)は作らずに、C の比較と空かどうかで分ける。
+   全部の腕の引数を書いた順に作ってから、テストを全部調べる。2 つ以上成り立てば止まる。
+   (:)? の腕は、受けてすぐ (h | t) に開くなら、先頭と残りを直接名前に持つ *)
+and guard g fc env ~tail (arms : garm list) e : string =
+  let bodies_fv =
+    List.fold_left (fun acc a -> S.union acc (S.remove a.gbind (fv a.gbody))) (fv e) arms
+  in
+  let ts = in_order g fc (later env bodies_fv) (List.concat_map (fun a -> a.args) arms) in
+  let rec split arms ts =
+    match arms with
+    | [] -> []
+    | a :: rest ->
+        let n = List.length a.args in
+        (a, List.filteri (fun i _ -> i < n) ts) :: split rest (List.filteri (fun i _ -> i >= n) ts)
+  in
+  (* 腕ごとに、成り立つかの C の変数と、(:)? なら聞いたリスト(所有) *)
+  let tested =
+    List.map
+      (fun (a, ts) ->
+        let c = fresh g "c" in
+        match a.test, ts with
+        | (Eq | Lt), [ ta; tb ] ->
+            emit fc "bool %s = pn_%s_b(%s, %s);" c (test_name a.test) ta tb;
+            (a, c, None)
+        | Uncons, [ tx ] ->
+            emit fc "bool %s = pn_list_nonempty(%s);" c tx;
+            (a, c, Some tx)
+        | _ -> error ("テストの引数の数が合いません: " ^ test_name a.test))
+      (split arms ts)
+  in
+  if List.length tested > 1 then
+    emit fc "if (%s > 1) pn_fail(\"%s\");"
+      (String.concat " + " (List.map (fun (_, c, _) -> "(int)" ^ c) tested))
+      Core.overlap;
   let r = fresh g "r" in
   if not tail then emit fc "pn_val %s = nullptr;" r;
   let finish env' mine body =
@@ -381,55 +407,56 @@ and uncons_switch g fc env ~tail x (u : arm) (d : arm) : string =
       emit fc "%s = %s;" r v
     end
   in
-  let bind1 x b = { env with vars = M.add x b env.vars; owned = b :: env.owned } in
   let indented f = fc.ind <- fc.ind + 1; f (); fc.ind <- fc.ind - 1 in
-  emit fc "if (%s) {" c;
-  indented (fun () ->
-      match u.body with
-      | Open ([ h; t ], Var y, k) when y = u.bind && not (S.mem y (fv k)) ->
-          let vh = fresh g "h" and vt = fresh g "t" in
-          emit fc "pn_val %s, %s;" vh vt;
-          emit fc "pn_uncons_split(%s, &%s, &%s);" tx vh vt;
-          let env' =
-            { env with vars = M.add t vt (M.add h vh env.vars); owned = vt :: vh :: env.owned }
-          in
-          finish env' [ vh; vt ] k
-      | _ ->
-          let b = fresh g "b" in
-          emit fc "pn_val %s = pn_uncons_pair(%s);" b tx;
-          finish (bind1 u.bind b) [ b ] u.body);
+  (* 選ばれなかった (:)? のリストを捨てる *)
+  let drop_others keep =
+    List.iter (fun (_, _, tx) -> match tx with Some t when Some t <> keep -> emit fc "pn_drop(%s);" t | _ -> ()) tested
+  in
+  List.iteri
+    (fun i (a, c, tx) ->
+      emit fc "%s (%s) {" (if i = 0 then "if" else "} else if") c;
+      indented (fun () ->
+          drop_others tx;
+          match tx with
+          | None -> finish { env with vars = M.add a.gbind "pn_unit" env.vars } [] a.gbody
+          | Some tx -> (
+              match a.gbody with
+              | Open ([ h; t ], Var y, k) when y = a.gbind && not (S.mem y (fv k)) ->
+                  let vh = fresh g "h" and vt = fresh g "t" in
+                  emit fc "pn_val %s, %s;" vh vt;
+                  emit fc "pn_uncons_split(%s, &%s, &%s);" tx vh vt;
+                  let env' =
+                    { env with vars = M.add t vt (M.add h vh env.vars); owned = vt :: vh :: env.owned }
+                  in
+                  finish env' [ vh; vt ] k
+              | _ ->
+                  let b = fresh g "b" in
+                  emit fc "pn_val %s = pn_uncons_pair(%s);" b tx;
+                  finish { env with vars = M.add a.gbind b env.vars; owned = b :: env.owned } [ b ] a.gbody)))
+    tested;
   emit fc "} else {";
   indented (fun () ->
-      emit fc "pn_drop(%s);" tx;
-      finish { env with vars = M.add d.bind "pn_unit" env.vars } [] d.body);
+      drop_others None;
+      finish env [] e);
   emit fc "}";
   if tail then (emit fc "unreachable();"; "") else r
 
 and switch_general g fc env ~tail s arms : string =
-  let cond, tag_expr, payload_expr, scrut =
-    match s with
-    | Prim (((Eq | Lt) as p), [ a; b ]) ->
-        let ta = expr g fc (later env (S.union (fv b) (arms_fv arms))) a in
-        let tb = expr g fc (later env (arms_fv arms)) b in
-        let c = fresh g "c" in
-        emit fc "bool %s = %s_b(%s, %s);" c (prim_fn p) ta tb;
-        (c, Printf.sprintf "(%s ? %s : %s)" c (tag_label tag1) (tag_label tag2), "pn_unit", None)
-    | _ ->
-        let ts = expr g fc (later env (arms_fv arms)) s in
-        let tg = Printf.sprintf "pn_tag(%s)" ts in
-        (Printf.sprintf "%s == %s" (tag_label tag1) tg, tg, Printf.sprintf "pn_payload(%s)" ts, Some ts)
-  in
-  (* 構成子の正体は(和の番号, タグ)。比較を直接分けるとき(scrut が None)は、和は決まっている *)
-  (match scrut, arms with
-   | Some ts, a :: _ -> emit fc "pn_check_sum(%s, %d);" ts a.sum
-   | _ -> ());
+  let ts = expr g fc (later env (arms_fv arms)) s in
+  let tag_expr = Printf.sprintf "pn_tag(%s)" ts in
+  let cond = Printf.sprintf "%s == %s" (tag_label tag1) tag_expr in
+  let payload_expr = Printf.sprintf "pn_payload(%s)" ts in
+  (* 構成子の正体は(和の番号, タグ) *)
+  (match arms with
+   | a :: _ -> emit fc "pn_check_sum(%s, %d);" ts a.sum
+   | [] -> ());
   let r = fresh g "r" in
   if not tail then emit fc "pn_val %s = nullptr;" r;
   (* 1つの枝の中身。switch では末尾に break が要る *)
   let arm_body ~brk arm =
     let b = fresh g "b" in
     emit fc "pn_val %s = pn_dup(%s);" b payload_expr;
-    Option.iter (fun ts -> emit fc "pn_drop(%s);" ts) scrut;
+    emit fc "pn_drop(%s);" ts;
     let env' = { env with vars = M.add arm.bind b env.vars; owned = b :: env.owned } in
     if tail then tail_expr g fc env' arm.body
     else begin
