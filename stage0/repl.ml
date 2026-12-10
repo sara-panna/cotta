@@ -251,8 +251,23 @@ let preview (s : session) (input : string) : row list =
 
 let dim = "\027[2m" and bold = "\027[1m" and amber = "\027[33m" and reset = "\027[0m"
 
+(* 色の付け方。端末の色の指定は、ここではなく呼ぶ側(Hilite)が持つ *)
+type paint = {
+  expr : string -> string;   (* 段の式 *)
+  hint : string -> string;   (* 途中の値 *)
+  final : string -> string;  (* 最後の値 *)
+  error : string -> string;  (* 失敗・時間切れ *)
+}
+
+let no_paint = { expr = Fun.id; hint = Fun.id; final = Fun.id; error = Fun.id }
+
+let basic_paint =
+  let wrap c s = c ^ s ^ reset in
+  { expr = Fun.id; hint = wrap dim; final = wrap bold; error = wrap amber }
+
 (* 値の列をそろえて、1行ずつの文字列にする。cols は端末の幅(0 なら切らない) *)
-let render ?(color = false) ?(cols = 0) (rs : row list) : string list =
+let render ?(color = false) ?paint ?(cols = 0) (rs : row list) : string list =
+  let p = match paint with Some p -> p | None -> if color then basic_paint else no_paint in
   (* 長い行は切る。端末の幅を超えて折り返すと、描き直しの行数が狂う *)
   let cap = if cols > 0 then max 12 (cols * 2 / 3) else max_int in
   let rs = List.map (fun r -> { r with text = truncate r.text cap }) rs in
@@ -261,18 +276,17 @@ let render ?(color = false) ?(cols = 0) (rs : row list) : string list =
   List.mapi
     (fun i r ->
       let last = i = n - 1 in
-      let paint c s = if color then c ^ s ^ reset else s in
-      let tail, c =
+      let tail, paint_tail =
         match r.out with
-        | Value v -> ("= " ^ v, if last then bold else dim)
-        | Err m -> ("! " ^ m, amber)
-        | Slow -> ("… 時間がかかっています", amber)
-        | Skipped -> ("", "")
+        | Value v -> ("= " ^ v, if last then p.final else p.hint)
+        | Err m -> ("! " ^ m, p.error)
+        | Slow -> ("… 時間がかかっています", p.error)
+        | Skipped -> ("", Fun.id)
       in
-      if tail = "" then r.text
+      if tail = "" then p.expr r.text
       else begin
         let head = pad r.text (w + 3) in
         let room = if cols > 0 then max 4 (cols - width head) else max_int in
-        head ^ paint c (truncate tail room)
+        p.expr head ^ paint_tail (truncate tail room)
       end)
     rs

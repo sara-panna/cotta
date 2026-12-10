@@ -14,9 +14,10 @@
 (library
  (name sara_core)
  (wrapped false)
- (modules core front unicode_ident prelude stdsrc opt))
+ (modules core front unicode_ident prelude stdsrc opt repl hilite)
+ (libraries unix))
 
 (executable
  (name isara)
- (modules isara repl term tui)
+ (modules isara term tui)
  (libraries sara_core unix))

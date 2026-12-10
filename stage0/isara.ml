@@ -69,6 +69,7 @@ let repl_tty (s : Repl.session) =
   Unix.tcsetattr Unix.stdin Unix.TCSADRAIN
     { saved with Unix.c_icanon = false; c_echo = false; c_isig = false; c_vmin = 1; c_vtime = 0 };
   at_exit restore;
+  Hilite.dark := detect_dark ();
   let history = ref [] and hist_pos = ref (-1) in
   let l = { left = []; right = [] } in
   (* 複数行の入力: 確定した前の行(上から順)と、いま書いている行 l *)
@@ -96,23 +97,23 @@ let repl_tty (s : Repl.session) =
   in
   let draw_input () =
     let shown_text, col, _ = place_cursor () in
-    emit ("\r\027[2K" ^ cur_prompt () ^ shown_text ^ "\r\027[" ^ string_of_int (col + 1) ^ "G")
+    emit ("\r\027[2K" ^ cur_prompt () ^ Hilite.paint shown_text ^ "\r\027[" ^ string_of_int (col + 1) ^ "G")
   in
   (* 下の整形と値を描き直す。入力欄の行に戻って終わる *)
   let draw_all () =
     cols := columns ();
     let rs = Repl.preview s (full ()) in
-    let lines = Repl.render ~color:true ~cols:(!cols - 1) rs in
+    let lines = Repl.render ~paint:(Hilite.render_paint ()) ~cols:(!cols - 1) rs in
     let shown_text, col, _ = place_cursor () in
     (* 入力の1行目まで戻って、入力の行をすべて描き直す *)
     if !rows_above > 0 then emit ("\027[" ^ string_of_int !rows_above ^ "A");
     emit "\r\027[J";
     let pw = Repl.width prompt in
     List.iteri
-      (fun i t -> emit ((if i = 0 then prompt else cont_prompt) ^ Repl.truncate t (max 4 (!cols - pw - 1)) ^ "\n"))
+      (fun i t -> emit ((if i = 0 then prompt else cont_prompt) ^ Hilite.paint (Repl.truncate t (max 4 (!cols - pw - 1))) ^ "\n"))
       !prev;
     rows_above := List.length !prev;
-    emit (cur_prompt () ^ shown_text);
+    emit (cur_prompt () ^ Hilite.paint shown_text);
     emit "\n\027[J";
     emit (String.concat "\n" (if lines = [] then [ "" ] else lines));
     let up = max 1 (List.length lines) in
