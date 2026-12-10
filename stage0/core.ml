@@ -153,6 +153,7 @@ let group_to_string { recursive; defs } =
   else String.concat "\n" (List.map (fun d -> pretty 0 (def_sexp d)) defs)
 
 (* ---- インタプリタ ----
+   正本は saralib-std の eval/core_eval.sara。ここはその写しで、run.sh の [差分] で同じ結果になるかを確かめる。
    末尾の位置(Let の続き、Switch の枝、App の本体)では eval を
    そのまま末尾呼び出しするので、末尾再帰はスタックを積まない。 *)
 

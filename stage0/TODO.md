@@ -202,5 +202,8 @@ REPL とファイル実行ができる。これを、sara そのもので書き�
   使う向きは `std <- std.lang <- core` の一方向。`(*# core #*)` の `core` は、さらりの `core/` を指す(Racket の `#lang` の形)。
 - 済(2026-12-10): `core_eval.sara` の正本を saralib-std の `eval/core_eval.sara` に移した。`stage0/core_eval.sara` はなくし、
   `sara2c/tests/core_eval.sara` を写しにした。`run.sh` は、隣に saralib-std があれば(`SARALIB`)、写しが正本と同じかを確かめる。
-  - まだ: 同じ Core を `core_eval.sara` と `core.ml` の両方で動かして比べる差分テスト。そのために、`core_eval.sara` をいまの Core に合わせる。
+- 済(2026-12-10): `core_eval.sara`(正本)をいまの Core に合わせた(リスト、和の番号、else、Open、Guard、Cons、定義の組)。
+  差分テスト `[差分]`: `isara --core-data`(`coredata.ml`)が Core と core.ml の結果を core_eval.sara のデータとして書き出し、
+  両方の結果が同じかを見る。38 のプログラムで同じ。最初の実行で、正本の Guard の引数の順のまちがいが見つかった。
+  - まだ: 整数のあふれとスタックの深さを core_eval.sara で見る(いまは飛ばす: err_mul、err_overflow、err_stack)。
   - まだ: `prelude.sara` をさらりの正本にするか。

@@ -97,5 +97,28 @@ for f in sara2c/tests/*.sara; do
     echo "   Core: $got (終了コード $got_code)"
   fi
 done
+# 差分のテスト。同じ Core を、core.ml と、その正本 core_eval.sara(saralib-std)の両方で動かして、結果が同じこと。
+# isara --core-data が、Core と core.ml の結果を core_eval.sara のデータとして書き出す。
+# 結果が関数を含むときと、core_eval.sara がまだ見ていない失敗(あふれ、スタック)は飛ばす。
+if [ -f "$SARALIB/eval/core_eval.sara" ]; then
+  sed '/^(\* ---- 試し/,$d' "$SARALIB/eval/core_eval.sara" >"$TMP/ev.sara"
+  for f in sara2c/tests/*.sara; do
+    name=$(basename "$f" .sara)
+    "$ISARA" --core-data "$f" >"$TMP/data.sara" 2>/dev/null; code=$?
+    if [ "$code" = 3 ]; then echo "skip [差分] $name: 比べられない結果"; continue; fi
+    [ "$code" = 0 ] || { bad=$((bad+1)); echo "FAIL [差分] $name: --core-data が失敗"; continue; }
+    cat "$TMP/ev.sara" "$TMP/data.sara" >"$TMP/diff.sara"
+    got=$("$ISARA" "$TMP/diff.sara" 2>&1)
+    if [ "$got" = 'main = "同じ"' ]; then ok=$((ok+1)); echo "ok   [差分] $name"
+    else
+      bad=$((bad+1)); echo "FAIL [差分] $name: $got"
+      sed 's/^main := .*/main := (got | want);/' "$TMP/data.sara" >"$TMP/data2.sara"
+      cat "$TMP/ev.sara" "$TMP/data2.sara" >"$TMP/diff.sara"
+      echo "   (core_eval.sara | core.ml): $("$ISARA" "$TMP/diff.sara" 2>&1)"
+    fi
+  done
+else
+  echo "skip: [差分] saralib-std がありません($SARALIB)"
+fi
 echo "$ok passed, $bad failed"
 [ $bad = 0 ]

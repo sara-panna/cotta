@@ -3,6 +3,8 @@
            isara ファイル.sara        main の値を表示する
            isara --core ファイル.sara 展開した Core を sara の順で表示する
            isara --core-sexp ファイル.sara  同じ Core を S式で(機械で比べる用)
+           isara --core-data ファイル.sara  Core と core.ml で動かした結果を、core_eval.sara のデータとして
+                                            (差分テスト用。比べられないときは何も書かず、終了コード 3)
 
    カード画面は、入力をノートのようにカードにして縦に並べる(tui.ml)。端末が要る。
    端末でなければ(パイプで繋いだときは)、1行ずつ読んで、飾りなしで同じ表を出す。 *)
@@ -134,5 +136,9 @@ let () =
   | [ "-i"; p ] -> interactive ~load:(Some p)
   | [ "--core"; p ] -> run_file ~show_core:true p
   | [ "--core-sexp"; p ] -> run_file ~sexp:true ~show_core:true p
+  | [ "--core-data"; p ] ->
+      (match Front.compile (read_file p) with
+       | defs -> (match Coredata.differential defs with Some s -> print_string s | None -> exit 3)
+       | exception Front.Compile_error m -> prerr_endline ("コンパイルエラー: " ^ m); exit 1)
   | [ p ] when String.length p > 0 && p.[0] <> '-' -> run_file ~show_core:false p
   | _ -> prerr_endline "使い方: isara [-i ファイル.sara | [--core] ファイル.sara]"; exit 2

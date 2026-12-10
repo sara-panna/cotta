@@ -14,7 +14,7 @@
 (library
  (name sara_core)
  (wrapped false)
- (modules core show front ccheck unicode_ident prelude stdsrc opt types repl hilite)
+ (modules core coredata show front ccheck unicode_ident prelude stdsrc opt types repl hilite)
  (libraries unix))
 
 (executable

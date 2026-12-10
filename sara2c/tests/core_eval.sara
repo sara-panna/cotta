@@ -1,34 +1,64 @@
 (* Core のインタプリタを、sara で書いたもの。
    正本は saralib-std の eval/core_eval.sara。cotta の sara2c/tests/core_eval.sara は、その写し(中身はいつも同じ)。
-   cotta の stage0/core.ml の eval(約 100 行)と同じことを、Core の木を sara のデータとして持って行う。
-   セルフホストの芯。構文はまだ動くので、ここはコンパイラではなく、書き心地を見るための試金石。
+   cotta の stage0/core.ml の評価器(exec と run)は、これを OCaml に手で移した写し。
+   同じ Core を両方で動かして、結果が同じかを cotta のテスト(run.sh の [差分])で確かめる。
+   そのテストは、下の「---- 試し」の行から上だけを使う。
 
-   core.ml の写しにならないよう、sara らしく書き直した所:
+   sara らしく書いた所:
    - 失敗は、値の中に隠さず、二択の下(Down)に流す。評価の結果は  u'Value +| d'Fault。
      失敗しうる関数は、名前を ? で終える(eval? lookup? など)。つなぐのは ->?
    - 失敗の理由は文字列ではなく、型 Fault。
-   - 演算は文字列ではなく、型 Arith と Cmp。
-   - 環境は専用の型 Env(EnvBind(名前 | 値 | 残り))。
-   この版は、Overflow(整数のあふれ)をまだ見ていない *)
+   - 見つからないことは失敗ではないので、Fault ではなく d'() にする(seek、findArm、nth)。
+
+   まだ見ていないもの: 整数のあふれと、スタックの深さ。この評価器が動いている sara のほうで止まる。 *)
+
+(* ---- Core の形(cotta の stage0/core.ml の core と同じ) ---- *)
 
 type Core := CVar Str +| CLet (Str | Core | Core) +| CApp (Core | Core)
-           +| CTuple Core* +| CInj (Int | Core) +| CSwitch (Core | (Int | Str | Core)*)
-           +| CProj (Int | Core) +| CLam (Str | Core) +| CRec (Str | Str | Core)
-           +| CInt Int +| CStr Str
-           +| CArith (Arith | Core | Core) +| CCmp (Cmp | Core | Core);
+           +| CTuple Core* +| CList Core* +| CInject (Int | Int | Core)
+           +| CSwitch (Core | Arm* | Fallback) +| CProj (Int | Core)
+           +| COpen (Str* | Core | Core) +| CLam (Str | Core)
+           +| CInt Int +| CStr Str +| CPrim (Prim | Core*) +| CGuard (GArm* | Core);
 
-type Arith := Add +| Sub +| Mul +| Div +| Mod;
-type Cmp := Eq +| Lt;
+(* Switch の枝: 和の番号、タグ、中身を受ける名前、本体 *)
+type Arm := Arm (Int | Int | Str | Core);
 
-type Value := VInt Int +| VStr Str +| VTuple Value* +| VInj (Int | Value)
-            +| VFun (Str | Core | Env) +| VRec (Str | Str | Core | Env);
+(* Switch の else。ないときは、合う枝がなければ止まる *)
+type Fallback := Stop +| Fall (Str | Core);
 
-(* 環境。名前に値を結ぶ札を、新しいものから順に重ねる。見つかった最初のものが効く *)
+type Prim := Add +| Sub +| Mul +| Div +| Mod +| Cons;
+
+(* Guard の腕: テスト、その引数、成り立ったときに受け取るものの名前、本体。
+   腕は並列で、順番はない *)
+type Test := Eq +| Lt +| Uncons;
+type GArm := GArm (Test | Core* | Str | Core);
+
+(* プログラムは、定義の組の列。Rec の組の定義は、たがいに(自分も)名前で呼べる *)
+type Def := Def (Str | Core);
+type Group := Plain Def* +| Rec Def*;
+
+(* ---- 値と、名前の表 ---- *)
+
+type Value := VInt Int +| VStr Str +| VTuple Value* +| VList Value*
+            +| VInject (Int | Int | Value) +| VFun (Str | Core | Env);
+
+(* 名前に値を結ぶ札を、新しいものから順に重ねる。見つかった最初のものが効く *)
 type Env := EnvNil +| EnvBind (Str | Value | Env);
 
-(* 失敗の理由 *)
-type Fault := Unbound Str +| NotFunction +| NotTagged +| NotTuple +| NoArm Int
-            +| OutOfRange +| NotInteger +| NotString +| Mismatch +| DivByZero;
+(* 見える名前: 定義の名前(大域)と、局所の名前。関数は局所の名前だけを持ち歩き、
+   定義の名前は呼ばれたときに引く(だから Rec の組はたがいに呼べる) *)
+type Scope := Scope (Env | Env);
+
+(* 失敗の理由。cotta の core.ml の Runtime_error の文面と 1 つずつ対応する *)
+type Fault := Unbound Str +| DivByZero +| CompareFunction +| ConsNotList +| BadArgs Str
+            +| UnconsNotList +| Overlap +| NoArm +| NotTagged +| CannotProject
+            +| OpenMismatch (Int | Int) +| NotTuple +| NotFunction +| RecNotFunction Str;
+
+(* テストの結果。成り立てば、腕が受け取るもの *)
+type Hit := Holds Value +| Fails;
+
+(* 等しいかどうか *)
+type Verdict := Same +| Differ;
 
 (* ---- 小さい部品 ---- *)
 
@@ -36,156 +66,335 @@ empty := () -> Env.EnvNil;
 (* () は 0 個の組。「ない」専用の構成子は持たない *)
 unitValue := <> -> Value.VTuple;
 
-(* 失敗(Down)の値。どの枝にも流れてくる値は使わない *)
-notInteger := () -> Fault.NotInteger -> inD;
-notString := () -> Fault.NotString -> inD;
-mismatch := () -> Fault.Mismatch -> inD;
-notFunction := () -> Fault.NotFunction -> inD;
-notTagged := () -> Fault.NotTagged -> inD;
-notTuple := () -> Fault.NotTuple -> inD;
-outOfRange := () -> Fault.OutOfRange -> inD;
-divByZero := () -> Fault.DivByZero -> inD;
+fault : Fault => u'Value +| d'Fault;
+fault := _ -> inD;
 
-(* 環境を延ばす *)
-extend : Str => Value => Env => Env;
-extend x v := _ -> (x | v | _) -> Env.EnvBind;
+bindIn : Str => Value => Env => Env;
+bindIn x v := _ -> (x | v | _) -> Env.EnvBind;
 
-(* 環境を引く *)
-lookup? : Str => Env => u'Value +| d'Fault;
-rec lookup? name := _ -> {
-  EnvBind(k | v | t) |-> { (k = name)? -> v -> inU ; else -> t -> lookup? name } ;
-  EnvNil |-> name -> Fault.Unbound -> inD
+bind : Str => Value => Scope => Scope;
+bind x v := _ -> { Scope(g | e) |-> (g | e -> bindIn x v) -> Scope.Scope };
+
+global : Scope => Env;
+global := _ -> { Scope(g | e) |-> g };
+
+seek : Str => Env => u'Value +| d'();
+rec seek name := _ -> {
+  EnvBind(k | v | t) |-> { (k = name)? -> v -> inU ; else -> t -> seek name } ;
+  EnvNil |-> () -> inD
 };
+
+(* 局所の名前を先に、なければ定義の名前を引く *)
+lookup? : Str => Scope => u'Value +| d'Fault;
+lookup? name := _ -> { Scope(g | e) |-> e -> seek name -> {
+  Up(v) |-> v -> inU ;
+  Down |-> g -> seek name -> { Up(v) |-> v -> inU ; Down |-> name -> Fault.Unbound -> fault }
+} };
+
+count : A* => Int;
+rec count := _ -> (:)? -> { Up(h | t) |-> (t -> count) + 1 ; Down |-> 0 };
+
+append : A* => A* => A*;
+rec append ys := _ -> (:)? -> { Up(h | t) |-> (h | t -> append ys) -> (:) ; Down |-> ys };
 
 (* i 番目(1 始まり) *)
-nthIn? : Int => A* => u'A +| d'Fault;
-rec nthIn? i := _ -> (:)? -> {
-  Up(h | t) |-> { (i = 1)? -> h -> inU ; else -> t -> nthIn? (i - 1) } ;
-  Down |-> outOfRange
+nth : Int => A* => u'A +| d'();
+rec nth i := _ -> (:)? -> {
+  Up(h | t) |-> { (i = 1)? -> h -> inU ; else -> t -> nth (i - 1) } ;
+  Down |-> () -> inD
 };
 
-(* Switch の枝を、タグで探す。枝は (タグ | 束縛する名前 | 本体)。見つかれば (名前 | 本体) *)
-findArm? : Int => (Int | Str | Core)* => u'(Str | Core) +| d'Fault;
-rec findArm? tag := _ -> (:)? -> {
-  Up(a | rest) |-> a -> (t | b | body) |-> { (t = tag)? -> (b | body) -> inU ; else -> rest -> findArm? tag } ;
-  Down |-> tag -> Fault.NoArm -> inD
+(* 先頭から n 個と、その残り *)
+splitAt : Int => A* => (A* | A*);
+rec splitAt n := _ -> (:)? -> {
+  Up(h | t) |-> { (n = 0)? -> (<> | (h | t) -> (:)) ; else -> t -> splitAt (n - 1) -> (a | b) |-> ((h | a) -> (:) | b) } ;
+  Down |-> (<> | <>)
 };
 
-(* 比較の結果。成り立つなら Up (タグ 1)、成り立たなければ Down (タグ 2) *)
-yes := (1 | unitValue) -> Value.VInj;
-no := (2 | unitValue) -> Value.VInj;
-
-(* 値から Int / Str を取り出す。型が違えば Down *)
-asInt? : Value => u'Int +| d'Fault;
-asInt? := _ -> {
-  VInt(n) |-> n -> inU ;
-  VStr |-> notInteger ; VTuple |-> notInteger ;
-  VInj |-> notInteger ; VFun |-> notInteger ; VRec |-> notInteger
-};
-asStr? : Value => u'Str +| d'Fault;
-asStr? := _ -> {
-  VStr(s) |-> s -> inU ;
-  VInt |-> notString ; VTuple |-> notString ;
-  VInj |-> notString ; VFun |-> notString ; VRec |-> notString
+(* ちょうど 2 つ *)
+two : A* => u'(A | A) +| d'();
+two := _ -> (:)? -> {
+  Up(a | r) |-> r -> (:)? -> {
+    Up(b | rest) |-> rest -> (:)? -> { Up(x | more) |-> () -> inD ; Down |-> (a | b) -> inU } ;
+    Down |-> () -> inD
+  } ;
+  Down |-> () -> inD
 };
 
-(* 整数の計算。(m | n) を受けて、演算 op を行う *)
-calc? : Arith => Int => Int => u'Value +| d'Fault;
-calc? op m := _ -> (n) |-> op -> {
+primName : Prim => Str;
+primName := _ -> { Add |-> "add" ; Sub |-> "sub" ; Mul |-> "mul" ; Div |-> "div" ; Mod |-> "mod" ; Cons |-> "cons" };
+
+testName : Test => Str;
+testName := _ -> { Eq |-> "eq" ; Lt |-> "lt" ; Uncons |-> "uncons" };
+
+(* ---- 演算 ---- *)
+
+calc? : Prim => Int => Int => u'Value +| d'Fault;
+calc? op m := _ -> n |-> op -> {
   Add |-> m + n -> Value.VInt -> inU ;
   Sub |-> m - n -> Value.VInt -> inU ;
   Mul |-> m * n -> Value.VInt -> inU ;
-  Div |-> { (n = 0)? -> divByZero ; else -> m / n -> Value.VInt -> inU } ;
-  Mod |-> { (n = 0)? -> divByZero ; else -> m mod n -> Value.VInt -> inU }
+  Div |-> { (n = 0)? -> () -> Fault.DivByZero -> fault ; else -> m / n -> Value.VInt -> inU } ;
+  Mod |-> { (n = 0)? -> () -> Fault.DivByZero -> fault ; else -> m mod n -> Value.VInt -> inU } ;
+  Cons |-> op -> primName -> Fault.BadArgs -> fault
 };
 
-thenInt? : Arith => Value => Int => u'Value +| d'Fault;
-thenInt? op y := _ -> (m) |-> y -> asInt? ->? calc? op m;
-
-arith? : Arith => (Value | Value) => u'Value +| d'Fault;
-arith? op := _ -> (x | y) |-> x -> asInt? ->? thenInt? op y;
-
-(* 比較。Int どうし、Str どうしだけ比べられる *)
-orderInt : Cmp => Int => Int => Value;
-orderInt op m := _ -> (n) |-> op -> {
-  Eq |-> { (m = n)? -> yes ; else -> no } ;
-  Lt |-> { (m < n)? -> yes ; else -> no }
-};
-orderStr : Cmp => Str => Str => Value;
-orderStr op m := _ -> (n) |-> op -> {
-  Eq |-> { (m = n)? -> yes ; else -> no } ;
-  Lt |-> { (m < n)? -> yes ; else -> no }
+(* 2 つの Int に演算をする。そうでなければ、引数が合わない *)
+ints? : Prim => (Value | Value) => u'Value +| d'Fault;
+ints? op := _ -> (x | y) |-> x -> {
+  VInt(m) |-> y -> { VInt(n) |-> n -> calc? op m ; else |-> op -> primName -> Fault.BadArgs -> fault } ;
+  else |-> op -> primName -> Fault.BadArgs -> fault
 };
 
-compare? : Cmp => (Value | Value) => u'Value +| d'Fault;
-compare? op := _ -> (x | y) |-> x -> {
-  VInt(m) |-> y -> asInt? ->? orderInt op m ;
-  VStr(s) |-> y -> asStr? ->? orderStr op s ;
-  VTuple |-> mismatch ; VInj |-> mismatch ; VFun |-> mismatch ; VRec |-> mismatch
+(* (:) は先頭に 1 つ足す *)
+consOnto? : (Value | Value) => u'Value +| d'Fault;
+consOnto? := _ -> (h | t) |-> t -> {
+  VList(xs) |-> (h | xs) -> (:) -> Value.VList -> inU ;
+  else |-> () -> Fault.ConsNotList -> fault
 };
 
-(* 値の組み立て(失敗しないので ? なし。->? の後ろに置くと、結果が Up で包まれる) *)
-cons : A => A* => A*;
-cons h := _ -> (h | _) -> (:);
-tagged : Int => Value => Value;
-tagged t := _ -> (t | _) -> Value.VInj;
-pairWith : A => B => (A | B);
-pairWith x := _ -> (x | _);
+prim? : Prim => Value* => u'Value +| d'Fault;
+prim? op := _ -> vs |-> op -> {
+  Cons |-> vs -> two -> { Up(p) |-> p -> consOnto? ; Down |-> () -> Fault.ConsNotList -> fault } ;
+  else |-> vs -> two -> { Up(p) |-> p -> ints? op ; Down |-> op -> primName -> Fault.BadArgs -> fault }
+};
 
-proj? : Int => Value => u'Value +| d'Fault;
-proj? i := _ -> {
-  VTuple(xs) |-> xs -> nthIn? i ;
-  VInt |-> notTuple ; VStr |-> notTuple ;
-  VInj |-> notTuple ; VFun |-> notTuple ; VRec |-> notTuple
+(* ---- 等しさ ----
+   関数を含まないデータなら、どの型でも比べられる。形が違えば等しくない。
+   関数に当たったら止まる。左から順に調べ、違いが見つかったらそこで終わる *)
+
+cannotCompare := () -> Fault.CompareFunction -> inD;
+
+same : Verdict => u'Verdict +| d'Fault;
+same := _ -> inU;
+
+verdict : (A | A) => Verdict;
+verdict := _ -> (a | b) |-> { (a = b)? -> () -> Verdict.Same ; else -> () -> Verdict.Differ };
+
+rec equal? : Value => Value => u'Verdict +| d'Fault
+and equalAll? : Value* => Value* => u'Verdict +| d'Fault
+and equalRest? : Value* => Value* => Verdict => u'Verdict +| d'Fault;
+
+equal? x := _ -> y |-> y -> {
+  VFun |-> cannotCompare ;
+  else |-> x -> {
+    VFun |-> cannotCompare ;
+    VInt(m) |-> y -> { VInt(n) |-> (m | n) -> verdict -> same ; else |-> () -> Verdict.Differ -> same } ;
+    VStr(s) |-> y -> { VStr(t) |-> (s | t) -> verdict -> same ; else |-> () -> Verdict.Differ -> same } ;
+    VTuple(xs) |-> y -> { VTuple(ys) |-> ys -> equalAll? xs ; else |-> () -> Verdict.Differ -> same } ;
+    VList(xs) |-> y -> { VList(ys) |-> ys -> equalAll? xs ; else |-> () -> Verdict.Differ -> same } ;
+    VInject(s | t | p) |-> y -> {
+      VInject(s2 | t2 | q) |-> { ((s | t) = (s2 | t2))? -> q -> equal? p ; else -> () -> Verdict.Differ -> same } ;
+      else |-> () -> Verdict.Differ -> same
+    }
+  }
+};
+(* 長さが違えば、中を見ずに等しくない *)
+equalAll? xs := _ -> ys |-> { ((xs -> count) = (ys -> count))? -> () -> Verdict.Same -> equalRest? xs ys ;
+                              else -> () -> Verdict.Differ -> same };
+equalRest? xs ys := _ -> {
+  Differ |-> () -> Verdict.Differ -> same ;
+  Same |-> xs -> (:)? -> {
+    Up(x | xr) |-> ys -> (:)? -> {
+      Up(y | yr) |-> y -> equal? x ->? equalRest? xr yr ;
+      Down |-> () -> Verdict.Same -> same
+    } ;
+    Down |-> () -> Verdict.Same -> same
+  }
+};
+
+(* ---- テスト ---- *)
+
+holdsIf : Verdict => Hit;
+holdsIf := _ -> { Same |-> unitValue -> Hit.Holds ; Differ |-> () -> Hit.Fails };
+
+lessInt : Int => Int => Hit;
+lessInt m := _ -> n |-> { (m < n)? -> unitValue -> Hit.Holds ; else -> () -> Hit.Fails };
+lessStr : Str => Str => Hit;
+lessStr s := _ -> t |-> { (s < t)? -> unitValue -> Hit.Holds ; else -> () -> Hit.Fails };
+
+badTest : Test => u'Hit +| d'Fault;
+badTest := _ -> testName -> Fault.BadArgs -> inD;
+
+less? : (Value | Value) => u'Hit +| d'Fault;
+less? := _ -> (x | y) |-> x -> {
+  VInt(m) |-> y -> { VInt(n) |-> n -> lessInt m -> inU ; else |-> () -> Test.Lt -> badTest } ;
+  VStr(s) |-> y -> { VStr(t) |-> t -> lessStr s -> inU ; else |-> () -> Test.Lt -> badTest } ;
+  else |-> () -> Test.Lt -> badTest
+};
+
+unconsList? : Value* => u'Hit +| d'Fault;
+unconsList? := _ -> (:)? -> {
+  Up(v | rest) |-> v -> {
+    VList(xs) |-> rest -> (:)? -> {
+      Up(more | others) |-> () -> Fault.UnconsNotList -> inD ;
+      Down |-> xs -> (:)? -> {
+        Up(h | t) |-> <h, t -> Value.VList> -> Value.VTuple -> Hit.Holds -> inU ;
+        Down |-> () -> Hit.Fails -> inU
+      }
+    } ;
+    else |-> () -> Fault.UnconsNotList -> inD
+  } ;
+  Down |-> () -> Fault.UnconsNotList -> inD
+};
+
+test? : Test => Value* => u'Hit +| d'Fault;
+test? t := _ -> vs |-> t -> {
+  Eq |-> vs -> two -> { Up(x | y) |-> y -> equal? x ->? holdsIf ; Down |-> t -> badTest } ;
+  Lt |-> vs -> two -> { Up(p) |-> p -> less? ; Down |-> t -> badTest } ;
+  Uncons |-> vs -> unconsList?
 };
 
 (* ---- 本体 ---- *)
 
-rec eval? : Env => Core => u'Value +| d'Fault
-and evalAll? : Env => Core* => u'Value* +| d'Fault
-and consRest? : Core* => Env => Value => u'Value* +| d'Fault
-and bindThen? : Str => Core => Env => Value => u'Value +| d'Fault
-and applyTo? : Core => Env => Value => u'Value +| d'Fault
-and apply? : Value => Value => u'Value +| d'Fault
-and chooseArm? : (Int | Str | Core)* => Env => Value => u'Value +| d'Fault
-and enterArm? : Env => Value => (Str | Core) => u'Value +| d'Fault
-and withRight? : Core => Env => Value => u'(Value | Value) +| d'Fault;
+(* 値の組み立て(失敗しないので ? なし。->? の後ろに置くと、結果が Up で包まれる) *)
+consTo : A => A* => A*;
+consTo h := _ -> (h | _) -> (:);
 
-eval? env := _ -> {
-  CVar(x) |-> env -> lookup? x ;
-  CLet(x | v | k) |-> v -> eval? env ->? bindThen? x k env ;
-  CApp(f | a) |-> f -> eval? env ->? applyTo? a env ;
-  CTuple(xs) |-> xs -> evalAll? env ->? Value.VTuple ;
-  CInj(t | p) |-> p -> eval? env ->? tagged t ;
-  CSwitch(s | arms) |-> s -> eval? env ->? chooseArm? arms env ;
-  CProj(i | e) |-> e -> eval? env ->? proj? i ;
-  CLam(x | b) |-> (x | b | env) -> Value.VFun -> inU ;
-  CRec(self | x | b) |-> (self | x | b | env) -> Value.VRec -> inU ;
+injectAs : Int => Int => Value => Value;
+injectAs s t := _ -> (s | t | _) -> Value.VInject;
+
+proj? : Int => Value => u'Value +| d'Fault;
+proj? i := _ -> {
+  VTuple(xs) |-> xs -> nth i -> { Up(v) |-> v -> inU ; Down |-> () -> Fault.CannotProject -> fault } ;
+  else |-> () -> Fault.CannotProject -> fault
+};
+
+findArm : Int => Int => Arm* => u'(Str | Core) +| d'();
+rec findArm s t := _ -> (:)? -> {
+  Up(a | rest) |-> a -> { Arm(s2 | t2 | x | body) |->
+    { ((s | t) = (s2 | t2))? -> (x | body) -> inU ; else -> rest -> findArm s t } } ;
+  Down |-> () -> inD
+};
+
+bindAll : Str* => Value* => Scope => Scope;
+rec bindAll xs vs := _ -> sc |-> xs -> (:)? -> {
+  Up(x | xr) |-> vs -> (:)? -> { Up(v | vr) |-> sc -> bind x v -> bindAll xr vr ; Down |-> sc } ;
+  Down |-> sc
+};
+
+(* Guard の、全部の腕の引数を書いた順に並べる *)
+argsOf : GArm* => Core*;
+rec argsOf := _ -> (:)? -> { Up(a | rest) |-> a -> { GArm(t | args | x | body) |-> args -> append (rest -> argsOf) } ; Down |-> <> };
+
+rec eval? : Scope => Core => u'Value +| d'Fault
+and evalAll? : Scope => Core* => u'Value* +| d'Fault
+and consRest? : Core* => Scope => Value => u'Value* +| d'Fault
+and bindThen? : Str => Core => Scope => Value => u'Value +| d'Fault
+and applyTo? : Core => Scope => Value => u'Value +| d'Fault
+and apply? : Env => Value => Value => u'Value +| d'Fault
+and branch? : Arm* => Fallback => Scope => Value => u'Value +| d'Fault
+and fallBack? : Fallback => Scope => Value => u'Value +| d'Fault
+and open? : Str* => Core => Scope => Value => u'Value +| d'Fault
+and guard? : GArm* => Core => Scope => Value* => u'Value +| d'Fault
+and hits? : GArm* => Value* => u'(Str | Value | Core)* +| d'Fault
+and keepHit? : Str => Core => GArm* => Value* => Hit => u'(Str | Value | Core)* +| d'Fault
+and choose? : Core => Scope => (Str | Value | Core)* => u'Value +| d'Fault;
+
+eval? sc := _ -> {
+  CVar(x) |-> sc -> lookup? x ;
+  CLet(x | v | k) |-> v -> eval? sc ->? bindThen? x k sc ;
+  CApp(f | a) |-> f -> eval? sc ->? applyTo? a sc ;
+  CTuple(xs) |-> xs -> evalAll? sc ->? Value.VTuple ;
+  CList(xs) |-> xs -> evalAll? sc ->? Value.VList ;
+  CInject(s | t | p) |-> p -> eval? sc ->? injectAs s t ;
+  CSwitch(s | arms | fb) |-> s -> eval? sc ->? branch? arms fb sc ;
+  CProj(i | t) |-> t -> eval? sc ->? proj? i ;
+  COpen(xs | t | k) |-> t -> eval? sc ->? open? xs k sc ;
+  CLam(x | b) |-> sc -> { Scope(g | e) |-> (x | b | e) -> Value.VFun -> inU } ;
   CInt(n) |-> n -> Value.VInt -> inU ;
   CStr(s) |-> s -> Value.VStr -> inU ;
-  CArith(op | a | b) |-> a -> eval? env ->? withRight? b env ->? arith? op ;
-  CCmp(op | a | b) |-> a -> eval? env ->? withRight? b env ->? compare? op
+  CPrim(op | args) |-> args -> evalAll? sc ->? prim? op ;
+  CGuard(arms | k) |-> arms -> argsOf -> evalAll? sc ->? guard? arms k sc
 };
-evalAll? env := _ -> (:)? -> {
-  Up(h | t) |-> h -> eval? env ->? consRest? t env ;
+evalAll? sc := _ -> (:)? -> {
+  Up(h | t) |-> h -> eval? sc ->? consRest? t sc ;
   Down |-> <> -> inU
 };
-consRest? t env := _ -> (v) |-> t -> evalAll? env ->? cons v;
-bindThen? x k env := _ -> (r) |-> k -> eval? (env -> extend x r);
-applyTo? a env := _ -> (fv) |-> a -> eval? env ->? apply? fv;
-apply? f := _ -> (a) |-> f -> {
-  VFun(x | b | e) |-> b -> eval? (e -> extend x a) ;
-  VRec(s | x | b | e) |-> b -> eval? (e -> extend s f -> extend x a) ;
-  VInt |-> notFunction ; VStr |-> notFunction ;
-  VTuple |-> notFunction ; VInj |-> notFunction
+consRest? t sc := _ -> v |-> t -> evalAll? sc ->? consTo v;
+bindThen? x k sc := _ -> r |-> k -> eval? (sc -> bind x r);
+applyTo? a sc := _ -> fv |-> a -> eval? sc ->? apply? (sc -> global) fv;
+apply? g f := _ -> a |-> f -> {
+  VFun(x | b | e) |-> b -> eval? ((g | e -> bindIn x a) -> Scope.Scope) ;
+  else |-> () -> Fault.NotFunction -> fault
 };
-chooseArm? arms env := _ -> {
-  VInj(t | p) |-> arms -> findArm? t ->? enterArm? env p ;
-  VInt |-> notTagged ; VStr |-> notTagged ;
-  VTuple |-> notTagged ; VFun |-> notTagged ; VRec |-> notTagged
+branch? arms fb sc := _ -> v |-> v -> {
+  VInject(s | t | p) |-> arms -> findArm s t -> {
+    Up(x | body) |-> body -> eval? (sc -> bind x p) ;
+    Down |-> v -> fallBack? fb sc
+  } ;
+  else |-> () -> Fault.NotTagged -> fault
 };
-enterArm? env p := _ -> (b | body) |-> body -> eval? (env -> extend b p);
-withRight? b env := _ -> (x) |-> b -> eval? env ->? pairWith x;
+fallBack? fb sc := _ -> v |-> fb -> {
+  Fall(x | k) |-> k -> eval? (sc -> bind x v) ;
+  Stop |-> () -> Fault.NoArm -> fault
+};
+open? xs k sc := _ -> v |-> v -> {
+  VTuple(vs) |-> { ((xs -> count) = (vs -> count))? -> k -> eval? (sc -> bindAll xs vs) ;
+                   else -> (xs -> count | vs -> count) -> Fault.OpenMismatch -> fault } ;
+  else |-> () -> Fault.NotTuple -> fault
+};
+(* 引数を全部評価してから、テストを全部調べる。成り立つ腕が 1 つならその腕、なければ else、2 つ以上なら止まる *)
+guard? arms k sc := _ -> vs |-> vs -> hits? arms ->? choose? k sc;
+hits? arms := _ -> vs |-> arms -> (:)? -> {
+  Up(a | rest) |-> a -> { GArm(t | args | x | body) |->
+    vs -> splitAt (args -> count) -> (mine | others) |-> mine -> test? t ->? keepHit? x body rest others } ;
+  Down |-> <> -> inU
+};
+keepHit? x body rest others := _ -> {
+  Holds(p) |-> others -> hits? rest ->? consTo (x | p | body) ;
+  Fails |-> others -> hits? rest
+};
+choose? k sc := _ -> hs |-> hs -> (:)? -> {
+  Up(h | more) |-> more -> (:)? -> {
+    Up(h2 | rest) |-> () -> Fault.Overlap -> fault ;
+    Down |-> h -> (x | p | body) |-> body -> eval? (sc -> bind x p)
+  } ;
+  Down |-> k -> eval? sc
+};
+
+(* ---- プログラム ----
+   定義の組を上から順に評価して、定義の名前の表を作る。
+   Rec の組は、値(関数)を先に作ってから表に入れる。関数の中の名前は呼ばれたときに引くので、たがいに呼べる *)
+
+bindInto : Str => Env => Value => Env;
+bindInto x g := _ -> v |-> g -> bindIn x v;
+
+rec definePlain? : Env => Def* => u'Env +| d'Fault
+and definePlainFrom? : Def* => Env => u'Env +| d'Fault;
+definePlain? g := _ -> (:)? -> {
+  Up(d | rest) |-> d -> { Def(x | c) |->
+    c -> eval? ((g | empty) -> Scope.Scope) ->? bindInto x g ->? definePlainFrom? rest } ;
+  Down |-> g -> inU
+};
+definePlainFrom? rest := _ -> g |-> rest -> definePlain? g;
+
+defineRec? : Env => Def* => u'Env +| d'Fault;
+rec defineRec? g := _ -> (:)? -> {
+  Up(d | rest) |-> d -> { Def(x | c) |-> c -> {
+    CLam(y | b) |-> rest -> defineRec? (g -> bindIn x ((y | b | empty) -> Value.VFun)) ;
+    else |-> x -> Fault.RecNotFunction -> inD
+  } } ;
+  Down |-> g -> inU
+};
+
+rec defineAll? : Env => Group* => u'Env +| d'Fault
+and defineAllFrom? : Group* => Env => u'Env +| d'Fault;
+defineAll? g := _ -> (:)? -> {
+  Up(gr | rest) |-> gr -> {
+    Plain(ds) |-> ds -> definePlain? g ->? defineAllFrom? rest ;
+    Rec(ds) |-> ds -> defineRec? g ->? defineAllFrom? rest
+  } ;
+  Down |-> g -> inU
+};
+defineAllFrom? rest := _ -> g |-> rest -> defineAll? g;
+
+mainOf? : Env => u'Value +| d'Fault;
+mainOf? := _ -> seek "main" -> { Up(v) |-> v -> inU ; Down |-> "main" -> Fault.Unbound -> fault };
+
+(* プログラムを動かして、main の値を返す *)
+run? : Group* => u'Value +| d'Fault;
+run? := _ -> defineAll? empty ->? mainOf?;
 
 (* ---- 試し: Core の木を手で組む ---- *)
 
@@ -199,43 +408,41 @@ capp : Core => Core => Core;
 capp f a := (f | a) -> Core.CApp;
 clet : Str => Core => Core => Core;
 clet x v k := (x | v | k) -> Core.CLet;
-crec : Str => Str => Core => Core;
-crec f x b := (f | x | b) -> Core.CRec;
-cswitch : Core => (Int | Str | Core)* => Core;
-cswitch s arms := (s | arms) -> Core.CSwitch;
-carith : Arith => Core => Core => Core;
-carith op a b := (op | a | b) -> Core.CArith;
-ccmp : Cmp => Core => Core => Core;
-ccmp op a b := (op | a | b) -> Core.CCmp;
-arm : Int => Str => Core => (Int | Str | Core);
-arm tag b body := (tag | b | body);
+clam : Str => Core => Core;
+clam x b := (x | b) -> Core.CLam;
+cprim : Prim => Core => Core => Core;
+cprim op a b := (op | <a, b>) -> Core.CPrim;
+plain : Str => Core => Group;
+plain x c := <(x | c) -> Def.Def> -> Group.Plain;
+recOne : Str => Core => Group;
+recOne x c := <(x | c) -> Def.Def> -> Group.Rec;
 
-(* 演算は、構成子を値にしたもの(構成子そのままだと関数になる) *)
-add := () -> Arith.Add;
-sub := () -> Arith.Sub;
-mul := () -> Arith.Mul;
-div := () -> Arith.Div;
-eq := () -> Cmp.Eq;
+add := () -> Prim.Add;
+sub := () -> Prim.Sub;
+mul := () -> Prim.Mul;
+div := () -> Prim.Div;
 
 (* let x = 3 + 4 in x * x *)
-square := clet "x" (carith add (cint 3) (cint 4)) (carith mul (cvar "x") (cvar "x"));
+square := clet "x" (cprim add (cint 3) (cint 4)) (cprim mul (cvar "x") (cvar "x"));
 
-(* rec f n := n = 0 なら 0、そうでなければ n + f (n - 1) *)
-zeroArm := arm 1 "u" (cint 0);
-stepArm := arm 2 "u" (carith add (cvar "n") (capp (cvar "f") (carith sub (cvar "n") (cint 1))));
-sumArms := <zeroArm, stepArm>;
-sumto := crec "f" "n" (cswitch (ccmp eq (cvar "n") (cint 0)) sumArms);
+(* rec sumto := n が 0 なら 0、そうでなければ n + sumto (n - 1)。0 と比べるのは Guard の腕 *)
+zeroArm := (() -> Test.Eq | <cvar "n", cint 0> | "u" | cint 0) -> GArm.GArm;
+stepBody := cprim add (cvar "n") (capp (cvar "sumto") (cprim sub (cvar "n") (cint 1)));
+sumto := recOne "sumto" (clam "n" ((<zeroArm> | stepBody) -> Core.CGuard));
+
+program : Core => Group*;
+program body := <sumto, plain "main" body>;
 
 (* うまくいかない例 *)
 unbound := cvar "zz";
 notFn := capp (cint 1) (cint 2);
-divZero := carith div (cint 1) (cint 0);
-badAdd := carith add (cint 1) (cstr "a");
+divZero := cprim div (cint 1) (cint 0);
+badAdd := cprim add (cint 1) (cstr "a");
 
-main := ( square -> eval? empty
-        | (capp sumto (cint 10)) -> eval? empty
-        | (capp sumto (cint 100)) -> eval? empty
-        | unbound -> eval? empty
-        | notFn -> eval? empty
-        | divZero -> eval? empty
-        | badAdd -> eval? empty );
+main := ( square -> program -> run?
+        | (capp (cvar "sumto") (cint 10)) -> program -> run?
+        | (capp (cvar "sumto") (cint 100)) -> program -> run?
+        | unbound -> program -> run?
+        | notFn -> program -> run?
+        | divZero -> program -> run?
+        | badAdd -> program -> run? );
