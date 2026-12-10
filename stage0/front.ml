@@ -215,7 +215,7 @@ let name st =
   | NAME x -> advance st; x
   | _ -> error (line st) "ここには名前が必要です"
 
-(* ( 名前 | 名前 ... ) |-> が続くか(流れてきた値を名前に受ける段) *)
+(* ( 名前 | 名前 ... ) |-> か 名前 |-> が続くか(流れてきた値を名前に受ける段) *)
 let recv_ahead st =
   let n = Array.length st.toks in
   let tok i = if st.pos + i < n then fst st.toks.(st.pos + i) else EOF in
@@ -228,7 +228,8 @@ let recv_ahead st =
          | _ -> false)
     | _ -> false
   in
-  tok 0 = SYM "(" && names 1
+  (tok 0 = SYM "(" && names 1)
+  || (match tok 0, tok 1 with NAME _, SYM "|->" -> true | _ -> false)
 
 let rec pipeline st =
   let head = comparison st in
@@ -411,10 +412,16 @@ and guard st =
   in
   clauses []
 
-(* (h | t) |-> 本体。受ける名前は、本体の中でだけ使える *)
+(* (h | t) |-> 本体、または x |-> 本体。受ける名前は、本体の中でだけ使える。
+   x |-> は (x) |-> と同じ(1 つの名前で、流れてきた値をそのまま受ける) *)
 and recv st =
   let l = line st in
-  expect st "(";
+  if peek2 st = SYM "|->" then begin
+    let x = name st in
+    expect st "|->";
+    Recv ([ x ], pipeline st, l)
+  end else
+  let () = expect st "(" in
   let rec go acc =
     let x = name st in
     if accept st "|" then go (x :: acc) else (expect st ")"; List.rev (x :: acc))
