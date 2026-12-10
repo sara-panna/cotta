@@ -27,7 +27,7 @@ type token =
 let symbols =
   (* 長いものを先に調べる *)
   [ "|->"; "->?"; "->"; ":="; "=>"; "+|"; "("; ")"; "{"; "}"; "<"; ">"; "|"; ";";
-    ":"; "?"; "#"; "+"; "-"; "*"; "/"; "="; "." ; ","]
+    ":"; "?"; "#"; "["; "]"; "+"; "-"; "*"; "/"; "="; "." ; ","]
 
 let lex (src : string) : (token * int) array =
   let n = String.length src in
@@ -166,6 +166,9 @@ type expr =
   | Ctor of string option * string * int
       (* 構成子。色.Red は Some 色(型を明示)、.Red は None(シグネチャなどの期待型で決める)。行 *)
   | Try of expr * int                (* ->? の段。成功側(Up)だけを進める。パイプの段としてだけ書ける *)
+  | Box of bool * expr * int
+      (* 箱。fn [ 本体 ] は入力を受ける関数(本体の _ が入力)、[ 本体 ] は札のない箱(() を受けて本体を評価する)。
+         矢印に乗せると開ける。fn [ x |-> 本体 ] のように、本体の頭で入力を名前に受けてもよい *)
   | Branch of (bpat * expr) list * (expr * int) option
       (* 枝(パターン, 本体)の列と、最後の else |-> 本体。名前は lower で表を引く *)
   | Guard of (expr * expr * int) list * expr   (* (条件, 式, 行) の列と else *)
@@ -229,7 +232,10 @@ let recv_ahead st =
     | _ -> false
   in
   (tok 0 = SYM "(" && names 1)
-  || (match tok 0, tok 1 with NAME _, SYM "|->" -> true | _ -> false)
+  || (match tok 0, tok 1, tok 2 with
+      | NAME _, SYM "|->", _ -> true
+      | SYM "(", SYM ")", SYM "|->" -> true   (* () |-> は、() を受ける(名前は付けない) *)
+      | _ -> false)
 
 let rec pipeline st =
   let head = comparison st in
@@ -343,6 +349,8 @@ and atom_head st =
       advance st; advance st;
       let c = name st in
       Ctor (Some x, c, l)
+  | NAME "fn" when peek2 st = SYM "[" -> advance st; box st true l
+  | SYM "[" -> box st false l
   | NAME x -> advance st; Name (x, l)
   | SYM ("<" | "<list") ->
       advance st;
@@ -383,6 +391,16 @@ and atom_head st =
       end
   | _ -> error l "式が必要です"
 
+(* [ 本体 ] と fn [ 本体 ]。本体の頭は、入力を名前に受ける形(x |->、(h | t) |->)でもよい *)
+and box st has_input l =
+  expect st "[";
+  let outer = st.in_list in
+  st.in_list <- false;
+  let body = if recv_ahead st then Pipe (Hole, [ (recv st, l) ]) else pipeline st in
+  st.in_list <- outer;
+  expect st "]";
+  Box (has_input, body, l)
+
 and guard st =
   let outer = st.in_list in
   st.in_list <- false;
@@ -422,6 +440,7 @@ and recv st =
     Recv ([ x ], pipeline st, l)
   end else
   let () = expect st "(" in
+  if accept st ")" then (expect st "|->"; Recv ([], pipeline st, l)) else
   let rec go acc =
     let x = name st in
     if accept st "|" then go (x :: acc) else (expect st ")"; List.rev (x :: acc))
@@ -595,7 +614,7 @@ let fresh base = incr counter; Printf.sprintf "%%%s%d" base !counter
 let rec uses_input = function
   | Hole -> true
   | Dot (e, _) -> uses_input e
-  | Name _ | Lit _ | ConsFn | ConsTest | Branch _ | Try _ | Recv _ | Ctor _ -> false
+  | Name _ | Lit _ | ConsFn | ConsTest | Branch _ | Try _ | Recv _ | Ctor _ | Box _ -> false
   | Pair es | ListLit es -> List.exists uses_input es
   | Cond (e, _) -> uses_input e
   | Apply (f, a) -> uses_input f || uses_input a
@@ -698,6 +717,13 @@ and lower_t scope input line = function
         else error l (x ^ " はまだ定義されていません");
       Var x
   | Lit c -> Const c
+  | Box (true, body, l) ->
+      let x = fresh "in" in
+      Lam (x, with_exp None (fun () -> lower scope (Some x) l body))
+  | Box (false, body, l) ->
+      if uses_input body then error l "札のない箱 [ ] では、入力の _ を使えません。入力を受けるなら fn [ … ] と書きます";
+      let x = fresh "u" in
+      Lam (x, with_exp None (fun () -> lower scope None l body))
   | Pair es -> Tuple (List.map (lower scope input line) es)
   | ListLit es -> List (List.map (lower scope input line) es)   (* 先頭から順に評価する *)
   | ConsFn ->
@@ -821,6 +847,14 @@ and stage scope x line = function
            let k = fresh "else" in
            let kv = lower scope (Some x) l body in
            Let (k, Lam (fresh "u", kv), branch_switch scope x line arms (Some (App (Var k, Tuple []))) ~top:true))
+  | Apply (Name ("uncons", l), Pair [ (Box (true, _, _) as yes); (Box (true, _, _) as no) ])
+    when not (Names.mem "uncons" scope) ->
+      (* xs -> uncons ( fn [ (h | t) |-> … ] | fn [ () |-> … ] ): リストに聞くテスト。
+         空でなければ上の腕に (先頭 | 残り) を、空なら下の腕に () を渡す。呼ばれなかった腕は走らない *)
+      let p = fresh "p" in
+      let yes = with_exp None (fun () -> lower scope None l yes)
+      and no = with_exp None (fun () -> lower scope None l no) in
+      Guard ([ { test = Uncons; args = [ Var x ]; gbind = p; gbody = App (yes, Var p) } ], App (no, Tuple []))
   | Cond (test, l) ->
       if not (uses_input test) then error l ("条件の中で _ を使っていません。x -> (_ = 0)? のように調べる値を流すか、"
                  ^ "{ (x = 0)? -> ... ; else -> ... } のガードを使ってください");
@@ -935,13 +969,15 @@ and branch_switch scope x line (arms : (bpat * expr) list) (els : core option) ~
               error line (m.cname ^ " の枝がありません"))
           (Prelude.members sm))
       (List.sort_uniq compare (List.map (fun ((c : Prelude.ctor), _, _) -> c.csum) resolved));
-  (* パイプの段に書いた分岐で、和が 1 つで、その構成子が全部そろっていれば、else に来るものはない。
-     入れ子の内側(下のレーンの中身)は、ほかの型の値も来うるので、else を残す *)
+  (* パイプの段に書いた分岐で、流れてくる値の型がその和だと分かっていて、構成子が全部そろっていれば、
+     else に来るものはない。入れ子の内側(下のレーンの中身)や、流れてくる型の分からないところ
+     (シグネチャのない Core を読み直したときなど)は、ほかの型の値も来うるので、else を残す *)
   let complete =
     match sums_here with
     | [ _ ] when top ->
         let sm = (match resolved with ((c : Prelude.ctor), _, _) :: _ -> c.csum | [] -> "") in
-        List.for_all
+        flowing = Some sm
+        && List.for_all
           (fun (m : Prelude.ctor) -> List.exists (fun (a : arm) -> a.sum = m.csumid && a.tag = m.ctag) core_arms)
           (Prelude.members sm)
     | _ -> false
@@ -979,7 +1015,8 @@ let body_of scope d args input =
 (* 定義 1 つ。rec なら、自分の名前を本体から呼べる(Core の rec の組になる) *)
 let lower_single scope is_rec d : Core.group =
   let args, input = arguments d in
-  if is_rec && args = [] then error d.line "rec は関数にだけ付けられます";
+  if is_rec && args = [] && (match d.rhs with Box (true, _, _) -> false | _ -> true) then
+    error d.line "rec は関数にだけ付けられます";
   let inner = if is_rec then Names.add d.dname scope else scope in
   let body = body_of inner d args input in
   { Core.recursive = is_rec; defs = [ { Core.name = d.dname; value = lambdas args body } ] }

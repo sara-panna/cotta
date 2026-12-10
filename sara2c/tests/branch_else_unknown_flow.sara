@@ -1,0 +1,7 @@
+(* 出力: main = ("a" | "そのほか") *)
+(* 流れてくる値の型が分からないところでは、和の構成子が全部そろっていても else を残す
+   (ParseErr の構成子は 1 つだけだが、EvalErr の値も来うる) *)
+type ParseErr := ParseErr Str;
+type EvalErr := DivZero +| Unbound Str;
+pick := _ -> { ParseErr(p) |-> p ; else |-> "そのほか" };
+main := ( "a" -> ParseErr.ParseErr -> pick | () -> EvalErr.DivZero -> pick );

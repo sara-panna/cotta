@@ -69,5 +69,21 @@ for f in sara2c/tests/errors/*.sara; do
     echo "   sara2c: $(cat "$TMP/ce") (終了コード $code2)"
   fi
 done
+# 往復のテスト。--core で書き出した Core を、そのまま sara として実行して、元と同じ結果になること
+# (Core は sara の一部分)。ROUNDTRIP_SKIP は、まだ読めない形が残っているもの(stage0/TODO.md)
+ROUNDTRIP_SKIP="core_eval group_spread mutual mutual_ja names"
+for f in sara2c/tests/*.sara; do
+  name=$(basename "$f" .sara)
+  case " $ROUNDTRIP_SKIP " in *" $name "*) continue ;; esac
+  "$ISARA" --core "$f" >"$TMP/rt.sara" 2>/dev/null || continue
+  want=$("$ISARA" "$f" 2>&1); want_code=$?
+  got=$("$ISARA" "$TMP/rt.sara" 2>&1); got_code=$?
+  if [ "$got" = "$want" ] && [ "$got_code" = "$want_code" ]; then ok=$((ok+1)); echo "ok   [roundtrip] $name"
+  else
+    bad=$((bad+1)); echo "FAIL [roundtrip] $name"
+    echo "   元:   $want (終了コード $want_code)"
+    echo "   Core: $got (終了コード $got_code)"
+  fi
+done
 echo "$ok passed, $bad failed"
 [ $bad = 0 ]

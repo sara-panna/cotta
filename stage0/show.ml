@@ -150,7 +150,15 @@ let rec has_let = function
 
 (* ---- 1 行に書く ---- *)
 
+(* リストに聞くテスト(腕が 1 つの Uncons のガード)は、仕様の書き方
+   xs -> uncons ( fn [ p |-> 上の腕 ] | fn [ () |-> 下の腕 ] ) で書く。Core の形はそのまま *)
+let uncons_view = function
+  | Guard ([ { test = Uncons; args = [ xs ]; gbind; gbody } ], e) ->
+      Some (App (App (Var "uncons", Tuple [ Lam (gbind, gbody); Lam ("()", e) ]), xs))
+  | _ -> None
+
 let rec flat e =
+  match uncons_view e with Some v -> flat v | None ->
   match e with
   | Var x -> nm x
   | Const (Int n) -> Int64.to_string n
@@ -222,6 +230,7 @@ let last_col ~col lines =
 let fits ~col e = (not (has_let e)) && col + len (flat e) <= width
 
 let rec block ~ind ~col e =
+  match uncons_view e with Some v -> block ~ind ~col v | None ->
   if fits ~col e then [ flat e ]
   else
     match e with
