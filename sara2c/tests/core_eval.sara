@@ -1,5 +1,6 @@
 (* Core のインタプリタを、sara で書いたもの。
-   stage0/core.ml の eval(約 100 行)と同じことを、Core の木を sara のデータとして持って行う。
+   正本は saralib-std の eval/core_eval.sara。cotta の sara2c/tests/core_eval.sara は、その写し(中身はいつも同じ)。
+   cotta の stage0/core.ml の eval(約 100 行)と同じことを、Core の木を sara のデータとして持って行う。
    セルフホストの芯。構文はまだ動くので、ここはコンパイラではなく、書き心地を見るための試金石。
 
    core.ml の写しにならないよう、sara らしく書き直した所:

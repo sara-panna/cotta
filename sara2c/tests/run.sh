@@ -11,6 +11,17 @@ S2C=_build/default/sara2c/sara2c.exe
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 ok=0; bad=0
+# core_eval.sara は saralib-std の eval/core_eval.sara の写し。隣に saralib-std があれば(SARALIB で変えられる)、同じかを確かめる
+SARALIB=${SARALIB:-../saralib-std}
+if [ -f "$SARALIB/eval/core_eval.sara" ]; then
+  if cmp -s "$SARALIB/eval/core_eval.sara" sara2c/tests/core_eval.sara; then
+    ok=$((ok+1)); echo "ok   [写し] core_eval は saralib-std と同じ"
+  else
+    bad=$((bad+1)); echo "FAIL [写し] core_eval が saralib-std の eval/core_eval.sara と違います(正本を先に変えて、写します)"
+  fi
+else
+  echo "skip: [写し] saralib-std がありません($SARALIB)"
+fi
 for cc in ${CCS:-gcc clang}; do
   command -v "$cc" >/dev/null 2>&1 || { echo "skip: $cc がありません"; continue; }
   for f in sara2c/tests/*.sara; do
