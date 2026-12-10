@@ -268,13 +268,17 @@ PN_API pn_val pn_apply(pn_val f, pn_val a) {
 PN_ARITH(pn_add, "add", if (ckd_add(&r, x, y)) pn_fail("整数があふれました");)
 PN_ARITH(pn_sub, "sub", if (ckd_sub(&r, x, y)) pn_fail("整数があふれました");)
 PN_ARITH(pn_mul, "mul", if (ckd_mul(&r, x, y)) pn_fail("整数があふれました");)
+/* ユークリッドの割り算: x = y·q + r、0 <= r < |y|。余りはいつも 0 以上(数学の mod と同じ。stage0 と同じ) */
 PN_ARITH(pn_div, "div",
          if (y == 0) pn_fail("0 で割りました");
          if (x == INT64_MIN && y == -1) pn_fail("整数があふれました");
-         r = x / y;)
+         r = (y == -1) ? -x : x / y;
+         int64_t m = (y == -1) ? 0 : x % y;
+         if (m < 0) r = (y > 0) ? r - 1 : r + 1;)
 PN_ARITH(pn_mod, "mod",
          if (y == 0) pn_fail("0 で割りました");
-         r = (y == -1) ? 0 : x % y;)
+         r = (y == -1) ? 0 : x % y;
+         if (r < 0) r = (y > 0) ? r + y : r - y;)
 
 PN_API int pn_str_cmp(pn_val a, pn_val b) {
   uint32_t m = a->n < b->n ? a->n : b->n;
@@ -283,12 +287,39 @@ PN_API int pn_str_cmp(pn_val a, pn_val b) {
   return a->n == b->n ? 0 : (a->n < b->n ? -1 : 1);
 }
 
+/* 構造の等しさ(借用)。関数を含まないデータなら、どの型でも比べられる。
+   型が違えば(別の和の構成子、Int と Str など)等しくない。関数に当たったら止まる。
+   左から順に調べ、最後の要素はループで調べる(長いリストでも C のスタックが深くならない)。stage0 の Core.equal と同じ順 */
+PN_API bool pn_equal(pn_val a, pn_val b) {
+  for (;;) {
+    if (a->kind == PN_FUN || b->kind == PN_FUN) pn_fail("関数は比べられません");
+    if (a->kind != b->kind) return false;
+    switch (a->kind) {
+      case PN_INT: return a->u.i == b->u.i;
+      case PN_STR: return pn_str_cmp(a, b) == 0;
+      case PN_UNIT: return true;
+      case PN_TUPLE:
+        if (a->n != b->n) return false;
+        if (a->n == 0) return true;
+        for (uint32_t i = 0; i + 1 < a->n; i++)
+          if (!pn_equal(a->f[i], b->f[i])) return false;
+        a = a->f[a->n - 1];
+        b = b->f[b->n - 1];
+        continue;
+      case PN_INJECT:
+        if (a->sum != b->sum || a->tag != b->tag) return false;
+        a = a->f[0];
+        b = b->f[0];
+        continue;
+      case PN_FUN: break;
+    }
+    pn_fail("比べられない値です");
+  }
+}
+
 /* a と b の所有権を受け取り、比較の結果を bool で返す */
 PN_API bool pn_eq_b(pn_val a, pn_val b) {
-  bool r;
-  if (a->kind == PN_INT && b->kind == PN_INT) r = a->u.i == b->u.i;
-  else if (a->kind == PN_STR && b->kind == PN_STR) r = pn_str_cmp(a, b) == 0;
-  else pn_arg_error("eq");
+  bool r = pn_equal(a, b);
   pn_drop(a);
   pn_drop(b);
   return r;

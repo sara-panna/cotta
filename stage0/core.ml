@@ -155,15 +155,38 @@ let arith p a b =
          || (a <> 0L && Int64.div r a <> b) then overflow ();
       r
   | Div | Mod ->
+      (* ユークリッドの割り算: a = b·q + r、0 <= r < |b|。余りはいつも 0 以上(数学の mod と同じ) *)
       if b = 0L then fail "0 で割りました";
       if p = Div && a = Int64.min_int && b = -1L then overflow ();
-      if p = Div then Int64.div a b else Int64.rem a b
+      let q = if b = -1L then Int64.neg a else Int64.div a b in
+      let r = if b = -1L then 0L else Int64.rem a b in
+      if r >= 0L then (if p = Div then q else r)
+      else if p = Div then (if b > 0L then Int64.pred q else Int64.succ q)
+      else if b > 0L then Int64.add r b
+      else Int64.sub r b
   | Eq | Lt -> fail "算術ではありません"
+
+(* 構造の等しさ。関数を含まないデータなら、どの型でも比べられる。
+   型が違えば(別の和の構成子、Int と Str など)等しくない。関数に当たったら止まる(関数の等しさは決められない)。
+   左から順に調べ、最後の要素はループで調べる(長いリストでもスタックが深くならない)。sara2c の pn_equal と同じ順 *)
+let rec equal a b =
+  match a, b with
+  | VFun _, _ | _, VFun _ -> fail "関数は比べられません"
+  | VInt x, VInt y -> Int64.equal x y
+  | VStr x, VStr y -> String.equal x y
+  | VUnit, VUnit -> true
+  | VTuple xs, VTuple ys ->
+      let n = Array.length xs in
+      n = Array.length ys
+      && (n = 0
+          || (let rec loop i = if i = n - 1 then equal xs.(i) ys.(i) else equal xs.(i) ys.(i) && loop (i + 1) in
+              loop 0))
+  | VInject (s, t, p), VInject (s', t', p') -> s = s' && t = t' && equal p p'
+  | _ -> false
 
 let prim p args =
   match p, args with
-  | Eq, [ VInt a; VInt b ] -> truth (Int64.equal a b)
-  | Eq, [ VStr a; VStr b ] -> truth (String.equal a b)
+  | Eq, [ a; b ] -> truth (equal a b)
   | Lt, [ VInt a; VInt b ] -> truth (Int64.compare a b < 0)
   | Lt, [ VStr a; VStr b ] -> truth (String.compare a b < 0)
   | (Add | Sub | Mul | Div | Mod), [ VInt a; VInt b ] -> VInt (arith p a b)
