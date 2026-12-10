@@ -87,17 +87,9 @@ let rec uses x = function
   | App (a, b) -> uses x a || uses x b
   | Tuple xs | Prim (_, xs) -> List.exists (uses x) xs
   | Inject (_, _, p) | Proj (_, p) -> uses x p
+  | Open (ys, t, k) -> uses x t || ((not (List.mem x ys)) && uses x k)
   | Switch (s, arms) -> uses x s || List.exists (fun a -> a.bind <> x && uses x a.body) arms
   | Lam (y, b) -> y <> x && uses x b
-
-(* Let は 1 行に詰めない(上から下へ読む) *)
-let rec has_let = function
-  | Let _ -> true
-  | Var _ | Const _ -> false
-  | App (a, b) -> has_let a || has_let b
-  | Tuple xs | Prim (_, xs) -> List.exists has_let xs
-  | Inject (_, _, p) | Proj (_, p) | Lam (_, p) -> has_let p
-  | Switch (s, arms) -> has_let s || List.exists (fun a -> has_let a.body) arms
 
 (* 流れの段。データ(頭)のあとに、することが並ぶ *)
 type stage =
@@ -128,6 +120,7 @@ let rec count x = function
   | App (a, b) -> count x a + count x b
   | Tuple xs | Prim (_, xs) -> List.fold_left (fun n e -> n + count x e) 0 xs
   | Inject (_, _, p) | Proj (_, p) -> count x p
+  | Open (ys, t, k) -> count x t + if List.mem x ys then 0 else count x k
   | Switch (s, arms) ->
       List.fold_left (fun n a -> n + if a.bind = x then 0 else count x a.body) (count x s) arms
   | Lam (y, b) -> if y = x then 0 else count x b
@@ -143,6 +136,33 @@ let pat a =
   then (Hashtbl.replace holes a.bind (); c)
   else c ^ "(" ^ nm a.bind ^ ")"
 
+let names xs = "(" ^ String.concat " | " (List.map nm xs) ^ ")"
+
+(* 受けてすぐ束を開くだけなら、受けるところで開く(CLet(%b) |-> %b -> (x | v) |-> は CLet(x | v) |->) *)
+let opens_at x = function
+  | Open (xs, Var y, k) when y = x && not (uses x k) -> Some (xs, k)
+  | _ -> None
+
+let arm_view a =
+  match opens_at a.bind a.body with
+  | Some (xs, k) -> (ctor a.sum a.tag ^ names xs, k)
+  | None -> (pat a, a.body)
+
+let lam_view x b =
+  match opens_at x b with
+  | Some (xs, k) -> (names xs, k)
+  | None -> (nm x, b)
+
+(* 名前付け(Let、束を開く)は 1 行に詰めない(上から下へ読む)。受けるところで開くものは数えない *)
+let rec has_let = function
+  | Let _ | Open _ -> true
+  | Var _ | Const _ -> false
+  | App (a, b) -> has_let a || has_let b
+  | Tuple xs | Prim (_, xs) -> List.exists has_let xs
+  | Inject (_, _, p) | Proj (_, p) -> has_let p
+  | Lam (x, b) -> has_let (snd (lam_view x b))
+  | Switch (s, arms) -> has_let s || List.exists (fun a -> has_let (snd (arm_view a))) arms
+
 (* ---- 1 行に書く ---- *)
 
 let rec flat e =
@@ -155,15 +175,16 @@ let rec flat e =
   | Proj (i, Var x) -> nm x ^ "." ^ string_of_int i
   | Prim (p, [ a; b ]) -> flat_atom a ^ " " ^ op p ^ " " ^ flat_atom b
   | Prim (p, xs) -> flat (Tuple xs) ^ " -> " ^ prim_name p
-  | Lam (x, b) -> "fn [ " ^ nm x ^ " |-> " ^ flat b ^ " ]"
-  | Let (x, v, k) -> flat v ^ " -> " ^ nm x ^ " |-> " ^ flat k
+  | Lam (x, b) -> let p, b = lam_view x b in "fn [ " ^ p ^ " |-> " ^ flat b ^ " ]"
+  | Let (x, v, k) -> flat_head v ^ " -> " ^ nm x ^ " |-> " ^ flat k
+  | Open (xs, t, k) -> flat_head t ^ " -> " ^ names xs ^ " |-> " ^ flat k
   | App _ | Inject _ | Proj _ | Switch _ ->
       let h, sts = chain e in
       String.concat " -> " (flat_head h :: List.map flat_stage sts)
 
 and flat_atom e = if is_atom e then flat e else "(" ^ flat e ^ ")"
 
-and flat_head h = match h with Prim _ | Let _ -> "(" ^ flat h ^ ")" | _ -> flat h
+and flat_head h = match h with Prim _ | Let _ | Open _ -> "(" ^ flat h ^ ")" | _ -> flat h
 
 and flat_stage = function
   | SFn (g, []) -> flat_atom g
@@ -172,7 +193,7 @@ and flat_stage = function
   | SProj i -> "_." ^ string_of_int i
   | SSwitch arms -> "{ " ^ String.concat " ; " (List.map flat_arm arms) ^ " }"
 
-and flat_arm a = pat a ^ " |-> " ^ flat a.body
+and flat_arm a = let p, b = arm_view a in p ^ " |-> " ^ flat b
 
 (* ---- 折り返す ----
    block ~ind ~col e は行の列を返す。1 行目は col の位置から続け(字下げは付けない)、
@@ -203,15 +224,15 @@ let rec block ~ind ~col e =
   if fits ~col e then [ flat e ]
   else
     match e with
-    | Let (x, v, k) ->
-        let vl = add (block ~ind ~col v) (" -> " ^ nm x ^ " |->") in
-        let kl = block ~ind ~col:ind k in
-        vl @ join [ pad ind ] kl
+    | Let (x, v, k) -> binding ~ind ~col v (nm x) k
+    | Open (xs, t, k) -> binding ~ind ~col t (names xs) k
     | Lam _ ->
         (* fn [ a |-> fn [ b |-> は 1 行目にまとめる *)
         let rec params e n acc =
           match e with
-          | Lam (x, b) -> params b (n + 1) (acc ^ (if n = 0 then "" else " ") ^ "fn [ " ^ nm x ^ " |->")
+          | Lam (x, b) ->
+              let p, b = lam_view x b in
+              params b (n + 1) (acc ^ (if n = 0 then "" else " ") ^ "fn [ " ^ p ^ " |->")
           | b -> (acc, n, b)
         in
         let head, n, body = params e 0 "" in
@@ -235,6 +256,11 @@ let rec block ~ind ~col e =
         List.fold_left (fun ls st -> stage ~ind ~col ls st) hl sts
     | _ -> [ flat e ]
 
+(* v -> x |-> の次の行に続き *)
+and binding ~ind ~col v x k =
+  let vl = add (head ~ind ~col v) (" -> " ^ x ^ " |->") in
+  vl @ join [ pad ind ] (block ~ind ~col:ind k)
+
 and operand ~ind ~col e =
   if is_atom e then block ~ind ~col e
   else if has_let e then
@@ -244,7 +270,7 @@ and operand ~ind ~col e =
 
 and head ~ind ~col h =
   match h with
-  | Prim _ | Let _ -> operand ~ind ~col h
+  | Prim _ | Let _ | Open _ -> operand ~ind ~col h
   | _ -> block ~ind ~col h
 
 (* 段を 1 つ足す。入れば同じ行に、入らなければ折る *)
@@ -254,7 +280,7 @@ and stage ~ind ~col ls st =
   let short =
     match st with
     | SFn (g, cs) -> not (List.exists has_let (g :: cs))
-    | SSwitch arms -> not (List.exists (fun a -> has_let a.body) arms)
+    | SSwitch arms -> not (List.exists (fun a -> has_let (snd (arm_view a))) arms)
     | _ -> true
   in
   if short && cur + 4 + len s <= width then add ls (" -> " ^ s)
@@ -263,10 +289,11 @@ and stage ~ind ~col ls st =
     | SSwitch arms ->
         let n = List.length arms in
         let arm i a =
-          let p = pad (ind + 2) ^ pat a ^ " |->" in
+          let pa, abody = arm_view a in
+          let p = pad (ind + 2) ^ pa ^ " |->" in
           let body =
-            match a.body with
-            | Let _ -> p :: join [ pad (ind + 4) ] (block ~ind:(ind + 4) ~col:(ind + 4) a.body)
+            match abody with
+            | Let _ | Open _ -> p :: join [ pad (ind + 4) ] (block ~ind:(ind + 4) ~col:(ind + 4) abody)
             | b -> join [ p ^ " " ] (block ~ind:(ind + 2) ~col:(len p + 1) b)
           in
           if i < n - 1 then add body " ;" else body
@@ -291,7 +318,9 @@ and stage ~ind ~col ls st =
 let def ~prefix { name; value } =
   reset_names ();
   let first = prefix ^ name ^ " := " in
-  add (join [ first ] (block ~ind:0 ~col:(len first) value)) ";"
+  (* fn [ … ] は ] を頭にそろえる。それ以外の続きの行は 1 段下げる *)
+  let ind = match value with Lam _ -> 0 | _ -> 2 in
+  add (join [ first ] (block ~ind ~col:(len first) value)) ";"
 
 (* rec の組: 仲間が 1 つなら rec name := …;、2 つ以上なら rec a and b; と組を宣言してから 1 つずつ *)
 let group_to_sara { recursive; defs } =

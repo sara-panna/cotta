@@ -703,7 +703,7 @@ and condition scope x line test =
 (* パイプの1段。x が手前から流れてきた値 *)
 and stage scope x line = function
   | Recv (names, body, l) ->
-      (* 流れてきた値 x を名前に受ける。名前が 1 つなら x そのもの、2 つ以上なら束の何番目か *)
+      (* 流れてきた値 x を名前に受ける。名前が 1 つなら x そのもの、2 つ以上なら束を開く(数が違えば止まる) *)
       List.iter
         (fun n ->
           if Prelude.reserved n then
@@ -717,10 +717,7 @@ and stage scope x line = function
       let k = lower scope' (Some x) l body in
       (match names with
        | [ n ] -> Let (n, Var x, k)
-       | ns ->
-           List.fold_right
-             (fun (i, n) k -> Let (n, Proj (i, Var x), k))
-             (List.mapi (fun i n -> (i + 1, n)) ns) k)
+       | ns -> Open (ns, Var x, k))
   | Try (s, l) ->
       (* 成功側(Up)だけを進める。Down は、何も評価せずそのまま通す。
          後ろに置けるのは関数(名前か呼び出し)だけ。名前が ? で終われば、成否はその関数が返す(flat)。

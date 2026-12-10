@@ -29,6 +29,7 @@ type core =
   | Inject of int * int * core             (* 和の番号(表示用の札), タグ(その和の中の位置), 中身 *)
   | Switch of core * arm list
   | Proj of int * core
+  | Open of string list * core * core      (* 名前の列, 束, 続き。t -> (x | y) |-> k。成分の数が名前の数と違えば止まる *)
   | Lam of string * core                   (* 引数, 本体 *)
   | Const of const
   | Prim of prim * core list
@@ -83,6 +84,7 @@ let rec to_sexp = function
   | Inject (s, t, p) -> node "inject" [ num s; num t; Atom (Prelude.name_of s t); to_sexp p ]   (* 枝と同じく 和 タグ 名前 *)
   | Switch (s, arms) -> node "switch" (to_sexp s :: List.map arm_to_sexp arms)
   | Proj (i, t) -> node "proj" [ num i; to_sexp t ]
+  | Open (xs, t, k) -> node "open" [ List (List.map (fun x -> Atom x) xs); to_sexp t; to_sexp k ]
   | Lam (x, b) -> node "lam" [ Atom x; to_sexp b ]
   | Const (Int n) -> node "const" [ Atom (Int64.to_string n) ]
   | Const (Str s) -> node "const" [ Atom (quote s) ]
@@ -217,7 +219,11 @@ type frame =
   | KInject of int * int
   | KSwitch of arm list * value Env.t
   | KProj of int
+  | KOpen of string list * core * value Env.t             (* 束を開いて名前を付け、続きを評価する *)
   | KPrim of prim * value list * core list * value Env.t   (* 評価済みの引数(逆順)と、残り *)
+
+let open_mismatch n m =
+  Printf.sprintf "束の成分の数が合いません: %d つの名前で、%d つの束を開こうとしました" n m
 
 type start = Eval of value Env.t * core | Call of value * value
 
@@ -244,6 +250,7 @@ let exec (start : start) : value =
     | Inject (s, t, p) -> push (KInject (s, t)); go env p
     | Switch (s, arms) -> push (KSwitch (arms, env)); go env s
     | Proj (i, t) -> push (KProj i); go env t
+    | Open (xs, t, k) -> push (KOpen (xs, k, env)); go env t
     | Lam (x, b) -> ret (VFun (x, b, env))
     | Const (Int n) -> ret (VInt n)
     | Const (Str s) -> ret (VStr s)
@@ -273,6 +280,12 @@ let exec (start : start) : value =
              (match v with
               | VTuple xs when i >= 1 && i <= Array.length xs -> ret xs.(i - 1)
               | _ -> fail "射影できません")
+         | KOpen (xs, k, env) ->
+             (match v with
+              | VTuple vs when Array.length vs = List.length xs ->
+                  go (List.fold_left2 (fun env x v -> Env.add x v env) env xs (Array.to_list vs)) k
+              | VTuple vs -> fail (open_mismatch (List.length xs) (Array.length vs))
+              | _ -> fail "束でない値は開けません")
          | KPrim (p, done_, [], _) -> ret (prim p (List.rev (v :: done_)))
          | KPrim (p, done_, x :: xs, env) -> push (KPrim (p, v :: done_, xs, env)); go env x)
   and call f a =

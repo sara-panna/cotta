@@ -28,6 +28,7 @@ let rec fv = function
       List.fold_left
         (fun acc a -> S.union acc (S.remove a.bind (fv a.body)))
         (fv s) arms
+  | Open (xs, t, k) -> S.union (fv t) (S.diff (fv k) (S.of_list xs))
   | Lam (x, b) -> S.remove x (fv b)
 
 (* ---- 生成の状態 ---- *)
@@ -210,6 +211,11 @@ let rec expr g fc env (e : core) : string =
       let t = fresh g "t" in
       emit fc "pn_val %s = pn_proj(%s, %d);" t tt i;
       t
+  | Open (xs, t, k) ->
+      let env', ts = open_tuple g fc env xs t in
+      let r = expr g fc env' k in
+      List.iter (fun t -> emit fc "pn_drop(%s);" t) ts;
+      r
   | Prim (p, [ a; b ]) ->
       let ta = expr g fc env a in
       let tb = expr g fc env b in
@@ -219,6 +225,22 @@ let rec expr g fc env (e : core) : string =
   | Prim (p, _) -> error ("演算の引数の数が合いません: " ^ prim_name p)
   | Lam (x, b) -> closure g fc env ~param:x ~body:b
   | Switch (s, arms) -> switch g fc env ~tail:false s arms
+
+(* 束を開いて、成分を 1 つずつ名前に持つ(数が違えば実行時に止まる) *)
+and open_tuple g fc env xs t =
+  let tt = expr g fc env t in
+  emit fc "pn_open_check(%s, %d);" tt (List.length xs);
+  let ts =
+    List.mapi
+      (fun i _ ->
+        let v = fresh g "t" in
+        emit fc "pn_val %s = pn_dup(pn_field(%s, %d));" v tt (i + 1);
+        v)
+      xs
+  in
+  emit fc "pn_drop(%s);" tt;
+  let vars = List.fold_left2 (fun m x v -> M.add x v m) env.vars xs ts in
+  ({ vars; owned = List.rev_append ts env.owned }, ts)
 
 (* 関数の末尾の位置。どの道も return で終わる *)
 and tail_expr g fc env (e : core) : unit =
@@ -231,6 +253,9 @@ and tail_expr g fc env (e : core) : unit =
   | Let (x, v, k) ->
       let tv = expr g fc env v in
       tail_expr g fc { vars = M.add x tv env.vars; owned = tv :: env.owned } k
+  | Open (xs, t, k) ->
+      let env', _ = open_tuple g fc env xs t in
+      tail_expr g fc env' k
   | Switch (s, arms) -> ignore (switch g fc env ~tail:true s arms)
   | _ ->
       let r = expr g fc env e in

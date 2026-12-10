@@ -222,6 +222,20 @@ PN_API pn_val pn_proj(pn_val t, uint32_t i) {
   return r;
 }
 
+/* 束を開く: t -> (x | y) |-> 。成分の数が名前の数と違えば止まる */
+PN_API void pn_open_check(pn_val t, uint32_t n) {
+  if (t->kind != PN_TUPLE) pn_fail("束でない値は開けません");
+  if (t->n != n) {
+    char msg[128];
+    snprintf(msg, sizeof msg, "束の成分の数が合いません: %u つの名前で、%u つの束を開こうとしました",
+             (unsigned)n, (unsigned)t->n);
+    pn_fail(msg);
+  }
+}
+
+/* 借用。束 t が drop される前に dup すること。番号 i は 1 始まり */
+PN_API inline pn_val pn_field(pn_val t, uint32_t i) { return t->f[i - 1]; }
+
 /* ---- 呼び出し ---- */
 
 #define PN_TAILCALL ((pn_val)1)
