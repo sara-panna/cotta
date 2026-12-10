@@ -509,7 +509,7 @@ let rec uses_input = function
       uses_input fallback
       || List.exists (fun (t, b, _) -> uses_input t || uses_input b) clauses
 
-(* 糖衣の展開は、標準(prelude.pn)の定義の呼び出しにする。展開は opt.ml *)
+(* 糖衣の展開は、標準(prelude.sara)の定義の呼び出しにする。展開は opt.ml *)
 let std_nil = Var "std'nil"
 let std_call name args = List.fold_left (fun f a -> App (f, a)) (Var ("std'" ^ name)) args
 

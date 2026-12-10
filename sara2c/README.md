@@ -67,7 +67,7 @@ dune build && CCS="gcc-13 gcc-14 clang-18 clang-19 clang-20" sh sara2c/tests/run
 
 ### 構成子と型
 
-- `Up` / `Down` は、パーサー・Core・ランタイムに埋め込まず、標準(`stage0/prelude.pn`)の `type 二択 A B := Up A +| Down B;` で定義する。別名(`上`、`下`、`inU`、`inD`)も標準の中で `上 := Up;` と書く。
+- `Up` / `Down` は、パーサー・Core・ランタイムに埋め込まず、標準(`stage0/prelude.sara`)の `type 二択 A B := Up A +| Down B;` で定義する。別名(`上`、`下`、`inU`、`inD`)も標準の中で `上 := Up;` と書く。
 - 利用者も `type` で和を作れる。タグは和ごとに 1 から振り直す。別の型に同名の構成子を持てる。裸の名前は位置(枝の集まり、署名の結果の型)でだけ決まり、決まらないところはエラー。`色.Red` か `.Red` と書く。詳しくは `../stage0/README.md`。
 - 値には「和の番号」(宣言順)を持たせる。タグだけでは、どの和の値か分からず、`show` が名前を引けないため。分岐には使わない表示用の札。
 
@@ -76,11 +76,11 @@ dune build && CCS="gcc-13 gcc-14 clang-18 clang-19 clang-20" sh sara2c/tests/run
 - 基本形は、和の構成子ごとに 1 つずつ枝を書く `s -> { A |-> a ; B |-> b ; C |-> c }`。Core では、名前つきの枝の `Switch` 1 つ。以前あった `Dispatch`(相互再帰の選択用)は、独自の 7 つ目の節だったので外した。`rec ... and ...` の組は、`Inject`(何番目の仲間か) と `Switch` で表す。
 - 2 択のテスト `(条件)? -> …`、ガード、リストの `(:)?` は、この基本形の糖衣。
 
-### 糖衣の展開は標準(prelude.pn)に書く
+### 糖衣の展開は標準(prelude.sara)に書く
 
-手書きの仕様では、Core(6 原子)以外はすべて Core から導出できる糖衣です。cotta では、その展開を OCaml の `lower` に埋め込まず、`stage0/prelude.pn` に sara で書きます。
+手書きの仕様では、Core(6 原子)以外はすべて Core から導出できる糖衣です。cotta では、その展開を OCaml の `lower` に埋め込まず、`stage0/prelude.sara` に sara で書きます。
 
-| 糖衣 | 標準の定義(prelude.pn) |
+| 糖衣 | 標準の定義(prelude.sara) |
 |---|---|
 | `<a, b>`、`<>` | `std'cons a (std'cons b std'nil)`。`std'nil := () -> Down;` `std'cons h t := (h \| t) -> Up;` |
 | `(:)`、`(:)?` | `std'consfn := _ -> Up;` `std'cons_test := _;` |

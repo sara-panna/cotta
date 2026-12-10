@@ -1,6 +1,6 @@
 (* prelude.ml -- 構成子の登録簿。
    パーサーは構成子の名前(Up、Down など)を知らない。名前は、type 宣言を読んだときにここへ登録される。
-   標準(prelude.pn)が最初に読まれて、最初の和(二択)の 1 番目と 2 番目が Up と Down になる。
+   標準(prelude.sara)が最初に読まれて、最初の和(二択)の 1 番目と 2 番目が Up と Down になる。
 
    タグは、その和の中の位置(1 始まり。左上から、右へ、下へ増える)。和ごとに 1 から振り直す。
    コンパイラが自分で作る2択(比較、条件、->? など)は、最初の和の 1 番目(成り立つ)と
@@ -17,7 +17,7 @@ type ctor = {
   ctag : int;                     (* その和の中の位置(1 始まり) *)
   born : int;                     (* 宣言された順(上から下へ。これより上の位置からは見えない) *)
   mutable alias_born : (string * int) list;  (* 別名と、その宣言された順 *)
-  mutable std_aliases : string list; (* そのうち、標準(prelude.pn)が付けたもの *)
+  mutable std_aliases : string list; (* そのうち、標準(prelude.sara)が付けたもの *)
 }
 
 let ctors : ctor list ref = ref []   (* 宣言順 *)

@@ -1,14 +1,14 @@
 ; stage0: さらさら記法の最小処理系(字句・構文 → Core → インタプリタ)
-; 標準(prelude.pn)は、ソースの文字列として実行ファイルに埋め込む
+; 標準(prelude.sara)は、ソースの文字列として実行ファイルに埋め込む
 (rule
  (targets stdsrc.ml)
- (deps prelude.pn)
+ (deps prelude.sara)
  (action
   (with-stdout-to
    stdsrc.ml
    (progn
     (echo "let source = {pnstd|")
-    (cat prelude.pn)
+    (cat prelude.sara)
     (echo "|pnstd}\n")))))
 
 (library

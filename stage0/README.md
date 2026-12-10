@@ -19,9 +19,9 @@ dune build
 
 Core を ISO C23 に変換するコンパイラは [`../sara2c`](../sara2c/README.md) にあります。
 
-## 構成子と標準(prelude.pn)
+## 構成子と標準(prelude.sara)
 
-パーサー・Core・ランタイムは、`Up` / `Down` という名前を知りません。名前は `stage0/prelude.pn`(実行ファイルに埋め込まれ、利用者のソースより先に読まれる)の中の `type` 宣言と別名で決まります。
+パーサー・Core・ランタイムは、`Up` / `Down` という名前を知りません。名前は `stage0/prelude.sara`(実行ファイルに埋め込まれ、利用者のソースより先に読まれる)の中の `type` 宣言と別名で決まります。
 
 ```
 type 二択 A B := Up A +| Down B;   (* 1 番目が Up、2 番目が Down *)
