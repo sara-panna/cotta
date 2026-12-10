@@ -151,6 +151,8 @@ type item =
   | Signature of string * string option list
       (* 名前, => で区切った各部分の型(型の名前ひとつのときだけ Some)。最後が結果、それより前が引数 *)
   | Group of bool * definition list  (* rec か, 定義の組 *)
+  | Declare of string list * int     (* rec a : 型 and b : 型; の組の宣言(仲間の名前, 行)。仲間は下で定義する *)
+  | Sigs of (string * string option list) list * int   (* 読んでいる途中だけ使う。Signature と Declare に分ける *)
   | Type of string * string list     (* type 宣言(登録は読んだ時点で済んでいる) *)
   | Alias of string                  (* 別名の定義(同上) *)
   | Vis of int                       (* この項目から見える宣言の番号(上から下へ) *)
@@ -440,19 +442,35 @@ let program (toks : (token * int) array) : item list =
       if is_rec then advance st;
       let item =
         match peek st, peek2 st with
-        | NAME n, SYM ":" ->
-            (* シグネチャは => で区切って、各部分が名前ひとつなら、その型として覚える(あとで型の検査に使う) *)
-            advance st; advance st;
-            let segs = ref [] and cur = ref [] in
-            while peek st <> SYM ";" && peek st <> EOF do
-              (match peek st with
-               | SYM "=>" -> segs := !cur :: !segs; cur := []
-               | NAME t -> cur := !cur @ [ t ]
-               | _ -> cur := !cur @ [ "" ]);
-              advance st
-            done;
-            segs := !cur :: !segs;
-            Signature (n, List.rev_map (function [ t ] when t <> "" -> Some t | _ -> None) !segs)
+        | NAME _, SYM ":" ->
+            (* シグネチャは => で区切って、各部分が名前ひとつなら、その型として覚える(あとで型の検査に使う)。
+               rec a : 型 and b : 型 と and でつなぐと、たがいに呼び合う組の宣言になる *)
+            let l = line st in
+            let one () =
+              let n = name st in
+              expect st ":";
+              let segs = ref [] and cur = ref [] in
+              while peek st <> SYM ";" && peek st <> NAME "and" && peek st <> EOF do
+                (match peek st with
+                 | SYM "=>" -> segs := !cur :: !segs; cur := []
+                 | NAME t -> cur := !cur @ [ t ]
+                 | _ -> cur := !cur @ [ "" ]);
+                advance st
+              done;
+              segs := !cur :: !segs;
+              (n, List.rev_map (function [ t ] when t <> "" -> Some t | _ -> None) !segs)
+            in
+            let rec more acc =
+              if peek st = NAME "and" then (advance st; match peek st, peek2 st with
+                | NAME _, SYM ":" -> more (one () :: acc)
+                | _ -> error (line st) "and の後には、仲間のシグネチャ(名前 : 型)を書きます")
+              else List.rev acc
+            in
+            (match more [ one () ] with
+             | [ (n, segs) ] -> Signature (n, segs)
+             | sigs ->
+                 if not is_rec then error l "and でつなぐシグネチャ(呼び合う組の宣言)には rec が必要です";
+                 Sigs (sigs, l))
         | NAME "type", NAME sum when not is_rec ->
             let l = line st in
             advance st; advance st;
@@ -475,6 +493,9 @@ let program (toks : (token * int) array) : item list =
               else List.rev (d :: acc)
             in
             (match group [] with
+             | _ :: d2 :: _ ->
+                 error d2.line
+                   ("呼び合う定義は、先に rec " ^ "a : 型 and b : 型; と組を宣言してから、a := …; b := …; と 1 つずつ定義します")
              | [ { dname; params = []; rhs = Ctor (Some s, t, _); line = l } ]
                when (not is_rec) && Prelude.ctor_in s t <> None ->
                  (* 色.Red のように型を明示した構成子の別名 *)
@@ -484,7 +505,12 @@ let program (toks : (token * int) array) : item list =
              | ds -> Group (is_rec, ds))
       in
       expect st ";";
-      items (item :: Vis !Prelude.step :: acc)
+      let item =
+        match item with
+        | Sigs (sigs, l) -> List.map (fun (n, segs) -> Signature (n, segs)) sigs @ [ Declare (List.map fst sigs, l) ]
+        | i -> [ i ]
+      in
+      items (List.rev_append item (Vis !Prelude.step :: acc))
     end
   in
   items []
@@ -514,6 +540,9 @@ let std_nil = Var "std'nil"
 let std_call name args = List.fold_left (fun f a -> App (f, a)) (Var ("std'" ^ name)) args
 
 module Names = Set.Make (String)
+
+(* rec … and … で宣言して、組の全員がまだ定義されていない名前。組の外からは、全員そろうまで使えない *)
+let waiting : Names.t ref = ref Names.empty
 
 (* input: 穴が指す Core の名前。scope: 使える名前 *)
 (* シグネチャの結果の型(和の名前)。定義の「結果の位置」にある構成子は、この型の構成子とみなす。
@@ -595,7 +624,9 @@ and lower_t scope input line = function
       Lam (x, Inject (c.Prelude.csumid, c.Prelude.ctag, Var x))
   | Name (x, l) ->
       if not (Names.mem x scope) then
-        error l (x ^ " はまだ定義されていません");
+        if Names.mem x !waiting then
+          error l (x ^ " は rec の組の仲間です。組の外からは、組の全員を定義するまで使えません")
+        else error l (x ^ " はまだ定義されていません");
       Var x
   | Lit c -> Const c
   | Pair es -> Tuple (List.map (lower scope input line) es)
@@ -820,22 +851,8 @@ let lower_single scope is_rec d : Core.group =
   let body = body_of inner d args input in
   { Core.recursive = is_rec; defs = [ { Core.name = d.dname; value = lambdas args body } ] }
 
-(* rec a ... and b ... は、たがいに名前で呼び合う定義の組(連立方程式)。
-   Core でも組のまま持つ。仲間を選ぶための和や、仲間の包みは作らない *)
-let lower_group scope (ds : definition list) : Core.group =
-  let inner = List.fold_left (fun s d -> Names.add d.dname s) scope ds in
-  let one d =
-    let args, input = arguments d in
-    if args = [] then error d.line "and の組にできるのは関数だけです";
-    { Core.name = d.dname; value = lambdas args (body_of inner d args input) }
-  in
-  { Core.recursive = true; defs = List.map one ds }
-
 (* 項目の列を展開する。シグネチャは、項目の列の中だけで効く *)
-let run_items ~is_std scope items =
-  let signed =
-    List.filter_map (function Signature (n, _) -> Some n | _ -> None) items
-  in
+let run_items ?(pending_ok = false) ~is_std scope items =
   (* シグネチャの結果の型が、宣言した和の名前なら、その定義の結果の位置の構成子はその型 *)
   result_sums :=
     List.filter_map
@@ -854,46 +871,72 @@ let run_items ~is_std scope items =
             Some (n, List.map (function Some t when List.mem t (Prelude.sums ()) -> t | _ -> "") args)
         | _ -> None)
       items;
-  List.fold_left
-    (fun (scope, acc) item ->
-      match item with
-      | Vis n -> Prelude.limit := n; (scope, acc)
-      | Signature _ | Type _ | Alias _ -> (scope, acc)
-      | Group (is_rec, ds) ->
-          List.iter
-            (fun d ->
-              List.iter
-                (fun n ->
-                  if Prelude.reserved n then
-                    error d.line ("「" ^ n ^ "」は標準の構成子の名前です(名前には使えません)");
-                  if (not is_std) && String.starts_with ~prefix:"std'" n then
-                    error d.line ("「" ^ n ^ "」は標準が使う名前です(std' で始まる名前は使えません)"))
-                (d.dname :: d.params);
-              if Names.mem d.dname scope then
-                error d.line (d.dname ^ " は定義済みです"))
-            ds;
-          let out =
-            match ds with
-            | [ d ] -> [ lower_single scope is_rec d ]
-            | _ ->
-                if not is_rec then
-                  error (List.hd ds).line "and の組には rec が必要です";
-                List.iter
-                  (fun d ->
-                    if not (List.mem d.dname signed) then
-                      error d.line (d.dname ^ " に型のシグネチャがありません"))
-                  ds;
-                [ lower_group scope ds ]
-          in
-          let scope =
-            List.fold_left (fun s d -> Names.add d.dname s) scope ds
-          in
-          (scope, acc @ out))
-    (scope, []) items
+  (* rec a : 型 and b : 型; で宣言して、まだ全員を定義していない組 *)
+  let pending : (string list * int * (string * Core.def) list ref) list ref = ref [] in
+  let check_names d is_rec =
+    List.iter
+      (fun n ->
+        if Prelude.reserved n then
+          error d.line ("「" ^ n ^ "」は標準の構成子の名前です(名前には使えません)");
+        if (not is_std) && String.starts_with ~prefix:"std'" n then
+          error d.line ("「" ^ n ^ "」は標準が使う名前です(std' で始まる名前は使えません)"))
+      (d.dname :: d.params);
+    ignore is_rec
+  in
+  let scope, out =
+    List.fold_left
+      (fun (scope, acc) item ->
+        match item with
+        | Vis n -> Prelude.limit := n; (scope, acc)
+        | Signature _ | Type _ | Alias _ | Sigs _ -> (scope, acc)
+        | Declare (names, l) ->
+            List.iteri
+              (fun i n ->
+                if Names.mem n scope then error l (n ^ " は定義済みです");
+                if List.exists (fun (ns, _, _) -> List.mem n ns) !pending || List.mem n (List.filteri (fun j _ -> j < i) names)
+                then error l (n ^ " は、もう組の仲間として宣言してあります"))
+              names;
+            pending := !pending @ [ (names, l, ref []) ];
+            waiting := List.fold_left (fun s n -> Names.add n s) !waiting names;
+            (scope, acc)
+        | Group (is_rec, ds) ->
+            let d = match ds with [ d ] -> d | _ -> error (List.hd ds).line "定義の組が読めません" in
+            check_names d is_rec;
+            if Names.mem d.dname scope then error d.line (d.dname ^ " は定義済みです");
+            (match List.find_opt (fun (ns, _, _) -> List.mem d.dname ns) !pending with
+             | None -> (Names.add d.dname scope, acc @ [ lower_single scope is_rec d ])
+             | Some ((names, _, got) as g) ->
+                 (* 組の仲間。本体からは、組の全員を呼べる *)
+                 if is_rec then
+                   error d.line (d.dname ^ " は rec の組で宣言してあります。定義には rec を付けません");
+                 if List.mem_assoc d.dname !got then error d.line (d.dname ^ " は定義済みです");
+                 let inner = List.fold_left (fun s n -> Names.add n s) scope names in
+                 let args, _ = arguments d in
+                 if args = [] then error d.line (d.dname ^ " は rec の組の仲間なので、関数として定義します");
+                 let one = lower_single inner false d in
+                 got := (d.dname, List.hd one.Core.defs) :: !got;
+                 if List.for_all (fun n -> List.mem_assoc n !got) names then begin
+                   (* 全員そろったら、宣言の順に 1 つの組にする *)
+                   pending := List.filter (fun x -> x != g) !pending;
+                   waiting := List.fold_left (fun s n -> Names.remove n s) !waiting names;
+                   let group = { Core.recursive = true; defs = List.map (fun n -> List.assoc n !got) names } in
+                   (List.fold_left (fun s n -> Names.add n s) scope names, acc @ [ group ])
+                 end
+                 else (scope, acc)))
+      (scope, []) items
+  in
+  (match !pending with
+   | (names, l, got) :: _ when not pending_ok ->
+       let missing = List.filter (fun n -> not (List.mem_assoc n !got)) names in
+       error l (String.concat "、" missing ^ " の定義がありません(rec … and … で宣言した仲間は、下で 1 つずつ定義します)")
+   | _ -> ());
+  pending := [];
+  waiting := Names.empty;
+  (scope, out)
 
 (* check: シグネチャを頼りに、定義の型を検査する(Types.check_source)。REPL で式を評価するときは false
    (REPL は値と型のヒントを並べて見せるので、型が合わなくても値を出す) *)
-let compile ?(check = true) (src : string) : Core.group list =
+let compile ?(check = true) ?(pending_ok = false) (src : string) : Core.group list =
   (* 標準を先に読んで、構成子と定義を登録する。そのあとで利用者のソースを読む
      (標準の中の Up / Down は、利用者の type より先に決まる) *)
   Prelude.reset ();
@@ -905,7 +948,7 @@ let compile ?(check = true) (src : string) : Core.group list =
     List.concat_map (fun (g : Core.group) -> List.map (fun (d : Core.def) -> (d.name, d.value)) g.defs) std_defs;
   Prelude.limit := max_int;
   let items = program (lex src) in
-  let _, defs = run_items ~is_std:false std_scope items in
+  let _, defs = run_items ~pending_ok ~is_std:false std_scope items in
   Prelude.limit := max_int;
   (if check then
      match Types.check_source src with

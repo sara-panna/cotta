@@ -85,7 +85,7 @@
 #show regex("\p{Han}+"): set text(baseline: 1.47pt)
 
 #sara-sig($ "rec" "even" colon "Int" arrow.r.double "Str" $)
-#sara-sig($ "rec" "odd" colon "Int" arrow.r.double "Str" $)
-#sara-def($ "rec" "even" colon.eq & hole arr ( hole = 0 ) class("closing", "?") arr rail(bb(T), bb(F), "“偶数”", ( hole - 1 ) arr "odd") $)
-#sara-def($ "and" "odd" colon.eq & hole arr ( hole = 0 ) class("closing", "?") arr rail(bb(T), bb(F), "“奇数”", ( hole - 1 ) arr "even") $)
+#sara-sig($ "and" "odd" colon "Int" arrow.r.double "Str" $)
+#sara-def($ "even" colon.eq & hole arr ( hole = 0 ) class("closing", "?") arr rail(bb(T), bb(F), "“偶数”", ( hole - 1 ) arr "odd") $)
+#sara-def($ "odd" colon.eq & hole arr ( hole = 0 ) class("closing", "?") arr rail(bb(T), bb(F), "“奇数”", ( hole - 1 ) arr "even") $)
 #sara-def($ "main" colon.eq & bundle(lr(chevron.l 1 comma 2 comma 3 chevron.r) arr "reverse"; 1000001 arr "even";) $)

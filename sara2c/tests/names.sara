@@ -1,6 +1,6 @@
 (* 仲間の名前が C 側の名前(EOF、PN_UP)とぶつかっても通る *)
-rec eof : Int => Str;
-rec up  : Int => Str;
-rec eof := _ -> (_ = 0)? -> { Up |-> "eof" ; Down |-> (_ - 1) -> up }
-and up := _ -> (_ = 0)? -> { Up |-> "up" ; Down |-> (_ - 1) -> eof };
+rec eof : Int => Str
+and up  : Int => Str;
+eof := _ -> (_ = 0)? -> { Up |-> "eof" ; Down |-> (_ - 1) -> up };
+up  := _ -> (_ = 0)? -> { Up |-> "up" ; Down |-> (_ - 1) -> eof };
 main := ( 4 -> eof | 5 -> eof );

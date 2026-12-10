@@ -120,17 +120,17 @@ proj? i := _ -> {
 
 (* ---- 本体 ---- *)
 
-rec eval? : Env => Core => Value +| Fault;
-rec evalAll? : Env => Core* => Value* +| Fault;
-rec consRest? : Core* => Env => Value => Value* +| Fault;
-rec bindThen? : Str => Core => Env => Value => Value +| Fault;
-rec applyTo? : Core => Env => Value => Value +| Fault;
-rec apply? : Value => Value => Value +| Fault;
-rec chooseArm? : Core* => Env => Value => Value +| Fault;
-rec enterArm? : Env => Value => (Str | Core) => Value +| Fault;
-rec withRight? : Core => Env => Value => (Value | Value) +| Fault;
+rec eval? : Env => Core => Value +| Fault
+and evalAll? : Env => Core* => Value* +| Fault
+and consRest? : Core* => Env => Value => Value* +| Fault
+and bindThen? : Str => Core => Env => Value => Value +| Fault
+and applyTo? : Core => Env => Value => Value +| Fault
+and apply? : Value => Value => Value +| Fault
+and chooseArm? : Core* => Env => Value => Value +| Fault
+and enterArm? : Env => Value => (Str | Core) => Value +| Fault
+and withRight? : Core => Env => Value => (Value | Value) +| Fault;
 
-rec eval? env := _ -> {
+eval? env := _ -> {
   CVar(x) |-> env -> lookup? x ;
   CLet(x | v | k) |-> v -> eval? env ->? bindThen? x k env ;
   CApp(f | a) |-> f -> eval? env ->? applyTo? a env ;
@@ -144,27 +144,27 @@ rec eval? env := _ -> {
   CStr(s) |-> s -> Value.VStr -> inU ;
   CArith(op | a | b) |-> a -> eval? env ->? withRight? b env ->? arith? op ;
   CCmp(op | a | b) |-> a -> eval? env ->? withRight? b env ->? compare? op
-}
-and evalAll? env := _ -> (:)? -> {
+};
+evalAll? env := _ -> (:)? -> {
   Up(h | t) |-> h -> eval? env ->? consRest? t env ;
   Down |-> <> -> inU
-}
-and consRest? t env := _ -> (v) |-> t -> evalAll? env ->? cons v
-and bindThen? x k env := _ -> (r) |-> k -> eval? (env -> extend x r)
-and applyTo? a env := _ -> (fv) |-> a -> eval? env ->? apply? fv
-and apply? f := _ -> (a) |-> f -> {
+};
+consRest? t env := _ -> (v) |-> t -> evalAll? env ->? cons v;
+bindThen? x k env := _ -> (r) |-> k -> eval? (env -> extend x r);
+applyTo? a env := _ -> (fv) |-> a -> eval? env ->? apply? fv;
+apply? f := _ -> (a) |-> f -> {
   VFun(x | b | e) |-> b -> eval? (e -> extend x a) ;
   VRec(s | x | b | e) |-> b -> eval? (e -> extend s f -> extend x a) ;
   VInt |-> notFunction ; VStr |-> notFunction ;
   VTuple |-> notFunction ; VInj |-> notFunction
-}
-and chooseArm? arms env := _ -> {
+};
+chooseArm? arms env := _ -> {
   VInj(t | p) |-> arms -> findArm? t ->? enterArm? env p ;
   VInt |-> notTagged ; VStr |-> notTagged ;
   VTuple |-> notTagged ; VFun |-> notTagged ; VRec |-> notTagged
-}
-and enterArm? env p := _ -> (b | body) |-> body -> eval? (env -> extend b p)
-and withRight? b env := _ -> (x) |-> b -> eval? env ->? pairWith x;
+};
+enterArm? env p := _ -> (b | body) |-> body -> eval? (env -> extend b p);
+withRight? b env := _ -> (x) |-> b -> eval? env ->? pairWith x;
 
 (* ---- 試し: Core の木を手で組む ---- *)
 

@@ -5,14 +5,14 @@ rec rev acc := _ -> (:)? -> {
 };
 
 (* 呼び合う2つの関数 *)
-rec even : Int => Str;
-rec odd  : Int => Str;
+rec even : Int => Str
+and odd  : Int => Str;
 
-rec even := _ -> (_ = 0)? -> {
+even := _ -> (_ = 0)? -> {
   Up   |-> "偶数" ;
   Down |-> (_ - 1) -> odd
-}
-and odd := _ -> (_ = 0)? -> {
+};
+odd := _ -> (_ = 0)? -> {
   Up   |-> "奇数" ;
   Down |-> (_ - 1) -> even
 };

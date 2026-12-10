@@ -461,6 +461,15 @@ let read_sig env (toks : tok array) : env =
        { env with sigs = (n, t) :: List.remove_assoc n env.sigs })
   | _ -> env
 
+(* rec a : A and b : B を、シグネチャ 1 つずつに分ける *)
+let sig_parts (st : tok array) : tok array list =
+  let ands = List.filter (fun i -> is_word "and" st.(i)) (List.init (Array.length st) Fun.id) in
+  let rec go lo = function
+    | [] -> [ sub_toks st lo (Array.length st) ]
+    | p :: tl -> sub_toks st lo p :: go (p + 1) tl
+  in
+  go 0 ands
+
 (* シグネチャの文が読めるか。読めなければ理由を返す(REPL で、入れたときに見せる) *)
 let sig_error (src : string) : string option =
   let toks = tokenize src in
@@ -468,7 +477,7 @@ let sig_error (src : string) : string option =
     (fun (lo, hi) ->
       let st = sub_toks toks lo hi in
       if Array.length st = 0 then None
-      else try ignore (read_sig empty st); None with Parse m -> Some m)
+      else try List.iter (fun part -> ignore (read_sig empty part)) (sig_parts st); None with Parse m -> Some m)
     (statements toks)
 
 (* ソースの文字列から、シグネチャと type の宣言を読み足す。読めない文は飛ばす *)
@@ -482,7 +491,7 @@ let add_source (env : env) (src : string) : env =
         try
           if is_word "type" st.(0) then read_decl env st
           else if Array.exists (fun t -> t.k = Punct && t.s = ":=") st && top_positions st ":" = [] then env
-          else read_sig env st
+          else List.fold_left (fun env part -> read_sig env part) env (sig_parts st)
         with Parse _ -> env)
     env (statements toks)
 

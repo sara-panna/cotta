@@ -256,6 +256,7 @@ type def = {
 type item =
   | Note of string                                   (* 独立したコメント *)
   | Sig of bool * string * binder list * ty          (* rec か, 名前, 引数, 型 *)
+  | AndSig of string * binder list * ty              (* rec a : 型 and b : 型 の、2 つめ以降(呼び合う組の宣言) *)
   | Defs of bool * def list                          (* rec か, 定義の組 *)
   | TypeDecl of string * string list * ty
   | Expr of expr                                     (* 式だけの項目 *)
@@ -662,6 +663,7 @@ let program (src : string) : item list =
     in
     take [] !pending
   in
+  let pushed = ref [] in
   let rec items acc =
     let first = (peek st).idx in
     let notes = notes_before first in
@@ -683,7 +685,21 @@ let program (src : string) : item list =
           let bs = if name = "" then [] else binders st in
           if name <> "" && is_sym st ":" then begin
             advance st;
-            Sig (is_rec, name, bs, ty_expr st)
+            let first = Sig (is_rec, name, bs, ty_expr st) in
+            let rec more acc =
+              if tok st = ID "and" then begin
+                advance st;
+                let n = head_name st in
+                let bs = binders st in
+                expect st ":";
+                let t = ty_expr st in
+                more (AndSig (n, bs, t) :: acc)
+              end
+              else acc
+            in
+            (match more [] with
+             | [] -> first
+             | rest -> pushed := rest; first)
           end else if name = "" || not (is_sym st ":=" ) then begin
             st.pos <- save;
             Expr (lam st)
@@ -699,7 +715,9 @@ let program (src : string) : item list =
         end
       in
       if tok st <> EOF then expect st ";";
-      items (item :: acc)
+      let extra = !pushed in
+      pushed := [];
+      items (extra @ (item :: acc))
     end
   in
   let its = items [] in

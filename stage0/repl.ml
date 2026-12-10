@@ -117,8 +117,14 @@ let complete (src : string) : bool =
   done;
   let t = String.trim src in
   let ends p = let l = String.length p and m = String.length t in m >= l && String.sub t (m - l) l = p in
+  (* rec のシグネチャは、and で仲間が続くかもしれないので、; で閉じるまで待つ *)
+  let starts p = String.length t >= String.length p && String.sub t 0 (String.length p) = p in
+  let has s = let l = String.length s in
+    let rec go k = k + l <= String.length t && (String.sub t k l = s || go (k + 1)) in go 0 in
+  let open_rec_sig = starts "rec " && has ":" && not (has ":=") && not (ends ";") in
   not !in_str && !comment = 0 && !depth <= 0
   && not (List.exists ends [ "->"; "→"; ":="; "↦" ])
+  && not open_rec_sig
 
 (* 表示用に、改行や続く空白を1つの空白にまとめる(評価には使わない) *)
 let collapse (s : string) : string =
@@ -384,7 +390,7 @@ let words (src : string) : string list =
 (* 式をひとつ評価する *)
 let eval (s : session) (expr : string) : outcome =
   guard s.limit (fun () ->
-      let defs = Front.compile ~check:false (s.defs ^ "\nit := " ^ expr ^ " ;\n") in
+      let defs = Front.compile ~check:false ~pending_ok:true (s.defs ^ "\nit := " ^ expr ^ " ;\n") in
       (* 読み込んだファイルの main は走らせない(式が main を使うときだけ走る) *)
       let uses_main = List.mem "main" (words expr) in
       let defs =
@@ -411,7 +417,7 @@ let try_define (s : session) (src : string) : (string, string) result =
   match (if is_signature src then Types.sig_error src else None) with
   | Some m -> Error ("型が読めません: " ^ m)
   | None ->
-  match with_timeout s.limit (fun () -> ignore (Front.compile next)) with
+  match with_timeout s.limit (fun () -> ignore (Front.compile ~pending_ok:true next)) with
   | () -> Ok next
   | exception Front.Compile_error m -> Error (strip_line m)
   | exception Timeout -> Error "時間切れ"
