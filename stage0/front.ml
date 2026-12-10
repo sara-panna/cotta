@@ -1148,7 +1148,7 @@ let compile ?(check = true) ?(core_check = true) ?(pending_ok = false) (src : st
   (* Core は型の検査を必要とする(sara-lang の core-and-execution-model.md「Core の型」)。
      どのプログラムも、Core にしたあとで、わからないものを通さずに確かめる *)
   (if check && core_check then
-     match Ccheck.check_groups ~strict:true src out with
+     match Ccheck.check_groups src out with
      | Some (l, m) -> error l m
      | None -> ());
   out

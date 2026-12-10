@@ -6,8 +6,12 @@
      ほかの型と取り替えられない固い名前として扱う。
    - 定義を使うところでは、シグネチャの型変数に、渡された型を当てはめる(List A に List Int なら A は Int)。
    - fn [ x |-> … ] の x の型は、外から決める(定義の頭ならシグネチャ、uncons の腕なら (先頭 | 残り))。
-   - シグネチャのない定義は検査しない。使うところでは「わからない」として通す。
-   わからないもの(型変数のまま)は、何とでも合うものとして通す。エラーにするのは、確実に合わないときだけ。 *)
+   - わからないものは通さない(Core は検査を必要とする)。
+
+   形は正本と同じ「集めて、解く」。集める(gather)は、式の型と、確かめること(item)の列を返して、失敗しない。
+   解く(solve)は、確かめることを並んだ順に見て、最初に見つかったことで止まる。
+   正本は型変数を生まれた場所で名付けるが、ここは ref の型変数(Types.fresh)のままにしている。
+   集めるあいだは何も当てはめないので、どちらでも同じ順に同じことが起きる。 *)
 
 open Core
 open Types
@@ -61,42 +65,11 @@ let rec fits want got =
                                                   | _ -> lane_fits wd gd)
   | _ -> unify_or_error want got
 
-(* 枝ごとの結果を 1 つにまとめる。2 レールなら、上は同じ型、下は並びを足し合わせる *)
-let join (ts : ty list) : ty =
-  match List.filter (fun t -> match prune t with TVar _ -> false | _ -> true) ts with
-  | [] -> (match ts with t :: _ -> t | [] -> fresh ())
-  | known ->
-      if List.for_all (fun t -> match prune t with TSum _ -> true | _ -> false) known then begin
-        let up = fresh () in
-        let downs = ref [] in
-        List.iter
-          (fun t ->
-            match prune t with
-            | TSum (u, d) ->
-                unify_or_error up u;
-                (match prune d with TVar _ -> () | d -> downs := d :: !downs)
-            | _ -> ())
-          known;
-        let down = match !downs with [] -> fresh () | ds -> mk_lane ds in
-        let r = TSum (up, down) in
-        List.iter (fun t -> match prune t with TVar _ -> unify t r | _ -> ()) ts;
-        r
-      end else begin
-        let r = List.hd known in
-        List.iter (fun t -> unify_or_error r t) ts;
-        r
-      end
-
 (* 構成子の型(中身 => 和)。和の番号とタグから名前を引く *)
 let ctor_type env s t =
   match List.find_opt (fun (c : Prelude.ctor) -> c.csumid = s && c.ctag = t) !Prelude.ctors with
   | None -> None
   | Some c -> Option.map instantiate (List.assoc_opt (c.csum ^ "." ^ c.cname) env.ctors)
-
-(* strict: Core は検査を必要とする(わからないものは通さない)。false は、ふつうのファイルの試し(わからないものは通す) *)
-type scope = { env : env; locals : (string * ty) list; known : (string * ty) list; strict : bool }
-
-let unknown sc what = if sc.strict then raise (Error what) else fresh ()
 
 (* 型に関数が入っているか(関数は比べられない) *)
 let rec has_fun t =
@@ -124,143 +97,225 @@ let missing_arms ts (arms : arm list) : string option =
   | TLane l -> List.find_map (fun t -> match prune t with TCon (n, _) -> of_sum n | _ -> None) l
   | _ -> None
 
-let rec synth sc e : ty =
+(* 枝の型 ts を 1 つにまとめて、r にする。up と down は、2 レールのときに使う型変数 *)
+let join (ts : ty list) r up down =
+  let is_var t = match prune t with TVar _ -> true | _ -> false in
+  match List.filter (fun t -> not (is_var t)) ts with
+  | [] -> (match ts with t :: _ -> unify_or_error r t | [] -> ())
+  | known ->
+      if List.for_all (fun t -> match prune t with TSum _ -> true | _ -> false) known then begin
+        let downs = ref [] in
+        List.iter
+          (fun t ->
+            match prune t with
+            | TSum (u, d) ->
+                unify_or_error up u;
+                if not (is_var d) then downs := d :: !downs
+            | _ -> ())
+          known;
+        let sum = TSum (up, (match !downs with [] -> down | ds -> mk_lane ds)) in
+        unify_or_error r sum;
+        List.iter (fun t -> if is_var t then unify_or_error t sum) ts
+      end else begin
+        let k = List.hd known in
+        List.iter (fun t -> unify_or_error k t) ts;
+        unify_or_error r k
+      end
+
+(* ---- 集める ---- *)
+
+(* 確かめること。解くときに、並んだ順に見る *)
+type item =
+  | Same of ty * ty                                    (* 同じ型 *)
+  | Fits of ty * ty                                    (* 受ける側の型に、式の型が入る *)
+  | Fail of string                                     (* 集めるときに見つかったこと *)
+  | Pick of int * ty * ty                              (* 束の i 番目 *)
+  | Unpack of int * ty * ty list                       (* 束を開く *)
+  | Call of ty * ty * ty                               (* 呼ぶ: 関数、引数、結果 *)
+  | Compare of test * ty * ty                          (* 比べる *)
+  | Shape of ty * ty list * ty list * arm list * bool  (* 分ける: 値、枝の和、構成子の和の並び、枝、else がないか *)
+  | Join of ty list * ty * ty * ty                     (* まとめる: 枝の型、結果、上、下 *)
+
+type scope = { env : env; locals : (string * ty) list; known : (string * ty) list }
+
+let with_local sc x t = { sc with locals = (x, t) :: sc.locals }
+
+let lam_unknown x = Fail ("fn [ " ^ x ^ " |-> … ] の引数の型が、外から決まりません")
+
+let rec gather sc e : ty * item list =
   match e with
   | Var x ->
       (match List.assoc_opt x sc.locals with
-       | Some t -> t
+       | Some t -> (t, [])
        | None ->
            (match List.assoc_opt x sc.known with
-            | Some t -> instantiate t
-            | None -> unknown sc (x ^ " の型が決まりません(関数にはシグネチャが要ります)")))
-  | Const (Int _) -> int
-  | Const (Str _) -> str
-  | Let (x, v, k) -> let tv = synth sc v in synth { sc with locals = (x, tv) :: sc.locals } k
+            | Some t -> (instantiate t, [])
+            | None -> (fresh (), [ Fail (x ^ " の型が決まりません(関数にはシグネチャが要ります)") ])))
+  | Const (Int _) -> (int, [])
+  | Const (Str _) -> (str, [])
+  | Let (x, v, k) ->
+      let tv, iv = gather sc v in
+      let tk, ik = gather (with_local sc x tv) k in
+      (tk, iv @ ik)
   | App (Lam (x, b), a) ->
       (* その場で呼ぶ fn: 引数の型が、fn の引数の型になる(let と同じ) *)
-      let ta = synth sc a in
-      synth { sc with locals = (x, ta) :: sc.locals } b
+      let ta, ia = gather sc a in
+      let tb, ib = gather (with_local sc x ta) b in
+      (tb, ia @ ib)
   | App (f, a) ->
-      (match prune (synth sc f) with
-       | TFun (p, r) -> check sc a p; r
-       | tf ->
-           if sc.strict then raise (Error "呼ぶ関数の型が決まりません");
-           let ta = synth sc a and r = fresh () in
-           unify_or_error tf (TFun (ta, r));
-           r)
-  | Tuple xs -> TTup (List.map (fun x -> (None, synth sc x)) xs)
+      let tf, ifn = gather sc f in
+      (match prune tf with
+       | TFun (p, r) -> (r, ifn @ check sc a p)
+       | _ ->
+           let ta, ia = gather sc a in
+           let r = fresh () in
+           (r, ifn @ ia @ [ Call (tf, ta, r) ]))
+  | Tuple xs ->
+      let ts, is = gather_all sc xs in
+      (TTup (List.map (fun t -> (None, t)) ts), is)
   | List xs ->
       let el = fresh () in
-      List.iter (fun x -> unify_or_error el (synth sc x)) xs;
-      TList el
+      (TList el, List.concat_map (fun x -> let t, i = gather sc x in i @ [ Same (el, t) ]) xs)
   | Inject (s, t, p) ->
-      (match ctor_type sc.env s t with
-       | Some (TFun (pt, res)) -> check sc p pt; res
-       | _ -> ignore (synth sc p); fresh ())
+      (match Option.map prune (ctor_type sc.env s t) with
+       | Some (TFun (pt, res)) -> (res, check sc p pt)
+       | _ -> let _, ip = gather sc p in (fresh (), ip))
   | Proj (i, t) ->
-      (match prune (synth sc t) with
-       | TTup l when i >= 1 && i <= List.length l -> snd (List.nth l (i - 1))
-       | TTup l -> raise (Error (Printf.sprintf "%d 番目を取ろうとしましたが、束の成分は %d つです" i (List.length l)))
-       | TVar _ -> unknown sc "成分を取る束の型が決まりません"
-       | t -> mismatch (TTup []) t)
+      let tt, it = gather sc t in
+      let r = fresh () in
+      (r, it @ [ Pick (i, tt, r) ])
   | Open (xs, t, k) ->
-      let tt = synth sc t in
-      let parts =
-        match prune tt with
-        | TTup l when List.length l = List.length xs -> List.map snd l
-        | TTup l ->
-            raise (Error (Printf.sprintf "%d つの名前で、%d つの束を開こうとしました" (List.length xs) (List.length l)))
-        | TVar _ when xs = [] -> unify tt (TTup []); []
-        | TVar _ ->
-            if sc.strict then raise (Error "開く束の型が決まりません");
-            let ps = List.map (fun _ -> fresh ()) xs in
-            unify tt (TTup (List.map (fun p -> (None, p)) ps));
-            ps
-        | t -> mismatch (TTup (List.map (fun _ -> (None, fresh ())) xs)) t
-      in
-      synth { sc with locals = List.combine xs parts @ sc.locals } k
+      let tt, it = gather sc t in
+      let vs = List.map (fun _ -> fresh ()) xs in
+      let tk, ik = gather { sc with locals = List.combine xs vs @ sc.locals } k in
+      (tk, it @ [ Unpack (List.length xs, tt, vs) ] @ ik)
   | Lam (x, Open ([], Var y, k)) when x = y ->
       (* fn [ () |-> … ]: () で受けるので、引数の型が決まる *)
-      TFun (TTup [], synth { sc with locals = (x, TTup []) :: sc.locals } k)
-  | Lam (x, b) ->
-      if sc.strict then raise (Error ("fn [ " ^ x ^ " |-> … ] の引数の型が、外から決まりません"));
-      let tx = fresh () in
-      TFun (tx, synth { sc with locals = (x, tx) :: sc.locals } b)
-  | Prim ((Add | Sub | Mul | Div | Mod), [ a; b ]) -> check sc a int; check sc b int; int
+      let tk, ik = gather (with_local sc x (TTup [])) k in
+      (TFun (TTup [], tk), ik)
+  | Lam (x, _) -> (fresh (), [ lam_unknown x ])
+  | Prim ((Add | Sub | Mul | Div | Mod), [ a; b ]) -> (int, check sc a int @ check sc b int)
   | Prim (Cons, [ h; t ]) ->
-      let th = synth sc h in
-      check sc t (TList th);
-      TList th
-  | Prim (_, xs) -> List.iter (fun x -> ignore (synth sc x)) xs; fresh ()
+      let th, ih = gather sc h in
+      (TList th, ih @ check sc t (TList th))
+  | Prim (_, xs) -> let _, is = gather_all sc xs in (fresh (), is)
   | Switch (s, arms, fb) ->
-      let ts = synth sc s in
-      let results = List.map (fun (a : arm) -> arm_type sc ts a) arms in
-      (* 2 つ以上の和の構成子が並ぶなら、流れてくる値はそれらの型の並び(下のレーンの中身) *)
-      let ress =
-        List.filter_map (fun (a : arm) -> Option.map (function TFun (_, r) -> r | r -> r) (ctor_type sc.env a.sum a.tag)) arms
-      in
-      let sums = List.sort_uniq compare (List.map (fun (a : arm) -> a.sum) arms) in
-      (match sums, prune ts with
-       | [ _ ], TLane _ -> lane_fits ts (mk_lane ress)   (* 下のレーンの並びの一部を分ける(残りは else) *)
-       | [ _ ], _ -> List.iter (fun r -> unify_or_error ts r) (match ress with r :: _ -> [ r ] | [] -> [])
-       | _, TVar _ -> unify ts (mk_lane ress)
-       | _ -> lane_fits ts (mk_lane ress));
-      (match prune ts with
-       | TVar _ -> ignore (unknown sc "分ける値の型が決まりません")
-       | _ -> ());
-      (if fb = None then
-         match missing_arms ts arms with
-         | Some c -> raise (Error (c ^ " の枝がありません"))
-         | None -> ());
-      let bodies = List.map (fun f -> f ()) results in
-      let e = match fb with Some f -> [ synth { sc with locals = (f.ebind, ts) :: sc.locals } f.ebody ] | None -> [] in
-      join (bodies @ e)
+      let ts, is = gather sc s in
+      let sums, ress, bodies, ib = switch_arms sc arms in
+      let r = fresh () and up = fresh () and down = fresh () in
+      (match fb with
+       | Some f ->
+           let te, ie = gather (with_local sc f.ebind ts) f.ebody in
+           (r, is @ [ Shape (ts, sums, ress, arms, false) ] @ ib @ ie @ [ Join (bodies @ [ te ], r, up, down) ])
+       | None -> (r, is @ [ Shape (ts, sums, ress, arms, true) ] @ ib @ [ Join (bodies, r, up, down) ]))
   | Guard (arms, e) ->
-      let bodies =
+      let parts =
         List.map
           (fun g ->
-            let bind =
-              match g.test, g.args with
-              | (Eq | Lt), [ a; b ] ->
-                  let ta = synth sc a and tb = synth sc b in
-                  (try unify ta tb
-                   with Mismatch _ ->
-                     let ctx = new_names () in
-                     raise (Error (Printf.sprintf "型の違う値は比べられません: %s と %s" (show ctx ta) (show ctx tb))));
-                  (match g.test, prune ta with
-                   | _, TVar _ -> ignore (unknown sc "比べる値の型が決まりません")
-                   | Eq, t when has_fun t -> raise (Error "関数は比べられません")
-                   | Lt, TCon (("Int" | "Str"), []) -> ()
-                   | Lt, t when List.mem (match t with TCon (n, _) -> n | _ -> "") numeric -> ()
-                   | Lt, t -> raise (Error ("< で比べられるのは Int と Str だけです(" ^ show (new_names ()) t ^ ")"))
-                   | _ -> ());
-                  TTup []
-              | Uncons, [ xs ] ->
-                  let el = fresh () in
-                  check sc xs (TList el);
-                  TTup [ (None, el); (None, TList el) ]
-              | _, args -> List.iter (fun a -> ignore (synth sc a)) args; fresh ()
-            in
-            synth { sc with locals = (g.gbind, bind) :: sc.locals } g.gbody)
+            let bt, ia = bind_of sc g.test g.args in
+            let tb, ib = gather (with_local sc g.gbind bt) g.gbody in
+            (tb, ia @ ib))
           arms
       in
-      join (bodies @ [ synth sc e ])
-
-(* 枝 1 つ。構成子の中身の型で受けて、本体の型を返す(本体は、和の型が決まってから見る) *)
-and arm_type sc ts (a : arm) : unit -> ty =
-  match ctor_type sc.env a.sum a.tag with
-  | Some (TFun (pt, res)) ->
-      (match prune ts, prune res with
-       | (TSum _ as s), (TSum _ as r) -> unify_or_error s r
-       | _ -> ());
-      fun () -> synth { sc with locals = (a.bind, pt) :: sc.locals } a.body
-  | _ -> fun () -> synth { sc with locals = (a.bind, unknown sc "枝の構成子の型が決まりません") :: sc.locals } a.body
+      let te, ie = gather sc e in
+      let r = fresh () and up = fresh () and down = fresh () in
+      (r, List.concat_map snd parts @ ie @ [ Join (List.map fst parts @ [ te ], r, up, down) ])
 
 (* 期待する型 want に合わせて見る。fn は、引数の型を外から決める *)
-and check sc e want =
+and check sc e want : item list =
   match e, prune want with
-  | Lam (x, b), TFun (p, r) -> check { sc with locals = (x, p) :: sc.locals } b r
-  | _ -> fits want (synth sc e)
+  | Lam (x, b), TFun (p, r) -> check (with_local sc x p) b r
+  | _ -> let t, is = gather sc e in is @ [ Fits (want, t) ]
+
+and gather_all sc xs =
+  let parts = List.map (gather sc) xs in
+  (List.map fst parts, List.concat_map snd parts)
+
+(* Switch の枝。枝の和の型、構成子の和の並び、本体の型、確かめること *)
+and switch_arms sc (arms : arm list) =
+  List.fold_right
+    (fun (a : arm) (sums, ress, bodies, is) ->
+      let ress =
+        match ctor_type sc.env a.sum a.tag with
+        | Some c -> (match c with TFun (_, r) -> r | r -> r) :: ress
+        | None -> ress
+      in
+      match Option.map prune (ctor_type sc.env a.sum a.tag) with
+      | Some (TFun (pt, res)) ->
+          let tb, ib = gather (with_local sc a.bind pt) a.body in
+          (res :: sums, ress, tb :: bodies, ib @ is)
+      | _ -> (sums, ress, fresh () :: bodies, Fail "枝の構成子の型が決まりません" :: is))
+    arms ([], [], [], [])
+
+(* 腕が受け取るものの型。比べるテストは ()、Uncons は (先頭 | 残り) *)
+and bind_of sc test args =
+  match test, args with
+  | Uncons, [ xs ] ->
+      let el = fresh () in
+      (TTup [ (None, el); (None, TList el) ], check sc xs (TList el))
+  | (Eq | Lt), [ a; b ] ->
+      let ta, ia = gather sc a in
+      let tb, ib = gather sc b in
+      (TTup [], ia @ ib @ [ Compare (test, ta, tb) ])
+  | _ -> let _, is = gather_all sc args in (fresh (), is)
+
+(* ---- 解く ---- *)
+
+let is_var t = match prune t with TVar _ -> true | _ -> false
+let is_sum t = match prune t with TSum _ -> true | _ -> false
+
+let step item =
+  match item with
+  | Same (a, b) -> unify_or_error a b
+  | Fits (w, g) -> fits w g
+  | Fail m -> raise (Error m)
+  | Pick (i, tt, r) ->
+      (match prune tt with
+       | TTup l when i >= 1 && i <= List.length l -> unify_or_error r (snd (List.nth l (i - 1)))
+       | TTup l -> raise (Error (Printf.sprintf "%d 番目を取ろうとしましたが、束の成分は %d つです" i (List.length l)))
+       | TVar _ -> raise (Error "成分を取る束の型が決まりません")
+       | t -> mismatch (TTup []) t)
+  | Unpack (n, tt, vs) ->
+      (match prune tt with
+       | TTup l when List.length l = n -> unify_or_error (TTup (List.map (fun v -> (None, v)) vs)) (TTup l)
+       | TTup l -> raise (Error (Printf.sprintf "%d つの名前で、%d つの束を開こうとしました" n (List.length l)))
+       | TVar _ when n = 0 -> unify_or_error tt (TTup [])
+       | TVar _ -> raise (Error "開く束の型が決まりません")
+       | t -> mismatch (TTup (List.map (fun v -> (None, v)) vs)) t)
+  | Call (tf, ta, r) ->
+      (match prune tf with
+       | TFun (p, res) -> fits p ta; unify_or_error r res
+       | _ -> raise (Error "呼ぶ関数の型が決まりません"))
+  | Compare (test, ta, tb) ->
+      (try unify ta tb
+       with Mismatch _ ->
+         let ctx = new_names () in
+         raise (Error (Printf.sprintf "型の違う値は比べられません: %s と %s" (show ctx ta) (show ctx tb))));
+      (match test, prune ta with
+       | _, TVar _ -> raise (Error "比べる値の型が決まりません")
+       | Eq, t when has_fun t -> raise (Error "関数は比べられません")
+       | Lt, TCon (n, xs) when List.mem n numeric || (n = "Str" && xs = []) -> ()
+       | Lt, t -> raise (Error ("< で比べられるのは Int と Str だけです(" ^ show (new_names ()) t ^ ")"))
+       | _ -> ())
+  | Shape (ts, sums, ress, arms, need_all) ->
+      (* 2 レールの和なら、分ける値の型を、枝の構成子の和の型にそろえる *)
+      List.iter (fun res -> if is_sum ts && is_sum res then unify_or_error ts res) sums;
+      (* 2 つ以上の和の構成子が並ぶなら、流れてくる値はそれらの型の並び(下のレーンの中身) *)
+      let one_sum = match arms with a :: rest -> List.for_all (fun (b : arm) -> b.sum = a.sum) rest | [] -> false in
+      (if one_sum then
+         match prune ts with
+         | TLane _ -> lane_fits ts (mk_lane ress)   (* 下のレーンの並びの一部を分ける(残りは else) *)
+         | _ -> (match ress with r :: _ -> unify_or_error ts r | [] -> ())
+       else if is_var ts then unify_or_error ts (mk_lane ress)
+       else lane_fits ts (mk_lane ress));
+      if is_var ts then raise (Error "分ける値の型が決まりません");
+      if need_all then
+        (match missing_arms ts arms with
+         | Some c -> raise (Error (c ^ " の枝がありません"))
+         | None -> ())
+  | Join (ts, r, up, down) -> join ts r up down
+
+let solve items = List.iter step items
 
 (* 定義の行(エラーの場所)。ソースの中で「[rec] 名前 引数… :=」の行を探す *)
 let line_of_def src name =
@@ -278,13 +333,13 @@ let line_of_def src name =
 
 (* 定義を上から順に確かめる。(行, メッセージ)
    - シグネチャのある定義は、本体をシグネチャの型で確かめる。
-   - シグネチャのない値の定義は、式から型を組み立てて、下の定義で使う。
-   - strict(Core は検査を必要とする)では、シグネチャのない関数はエラー *)
-let check_groups ?(strict = false) (src : string) (groups : Core.group list) : (int * string) option =
+   - シグネチャのない関数(と、呼び合う組の定義)は、それだけでエラー(関数にはシグネチャが要る)。
+   - シグネチャのない値の定義は、式から型を組み立てて、下の定義で使う。 *)
+let check_groups (src : string) (groups : Core.group list) : (int * string) option =
   let env = add_source (Lazy.force std_env) src in
   let user = add_source empty src in
   let known = ref user.sigs in
-  let sc () = { env; locals = []; known = !known; strict } in
+  let sc () = { env; locals = []; known = !known } in
   let is_fun = function Lam _ -> true | _ -> false in
   List.find_map
     (fun (g : Core.group) ->
@@ -292,15 +347,14 @@ let check_groups ?(strict = false) (src : string) (groups : Core.group list) : (
         (fun (d : Core.def) ->
           let at m = Some (line_of_def src d.name, d.name ^ ": " ^ m) in
           match List.assoc_opt d.name user.sigs with
-          | Some t ->
-              (try check (sc ()) d.value (rigid t); None with Error m -> at m)
-          | None when is_fun d.value || g.recursive ->
-              if strict then at "関数にはシグネチャが要ります" else None
+          | Some t -> (try solve (check (sc ()) d.value (rigid t)); None with Error m -> at m)
+          | None when is_fun d.value || g.recursive -> at "関数にはシグネチャが要ります"
           | None ->
               (try
-                 let t = synth (sc ()) d.value in
+                 let t, is = gather (sc ()) d.value in
+                 solve is;
                  known := (d.name, t) :: !known;
                  None
-               with Error m -> if strict then at m else None))
+               with Error m -> at m))
         g.defs)
     groups

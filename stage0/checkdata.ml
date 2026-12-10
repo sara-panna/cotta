@@ -10,10 +10,11 @@ let str = Coredata.str
 let list = Coredata.list
 let tup = Coredata.tup
 
-(* 型。決まっていない型変数は、検査の中で作る番号(0 から)とぶつからないよう、負の番号にする *)
+(* 型。決まっていない型変数は、検査の中で生まれる場所(2 つ以上の番号の列)とぶつからないよう、
+   負の番号 1 つの列にする *)
 let rec ty t =
   match prune t with
-  | TVar { contents = Unbound n } -> ctor "Ty" "TVar" ("(0 - " ^ string_of_int (n + 1) ^ ")")
+  | TVar { contents = Unbound n } -> ctor "Ty" "TVar" ("<0 - " ^ string_of_int (n + 1) ^ ">")
   | TVar _ -> assert false
   | TGen n -> ctor "Ty" "TGen" (str n)
   | TCon (n, xs) -> ctor "Ty" "TCon" (tup [ str n; list (List.map ty xs) ])
@@ -76,7 +77,7 @@ let differential src groups =
   in
   let sigs = List.map (fun (n, t) -> tup [ str n; ty t ]) user.sigs in
   let want =
-    match Ccheck.check_groups ~strict:true src groups with
+    match Ccheck.check_groups src groups with
     | None -> Some "(() -> inU)"
     | Some (_, m) -> failure m
     | exception Mismatch _ -> None
