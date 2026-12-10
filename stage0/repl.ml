@@ -130,11 +130,26 @@ let collapse (s : string) : string =
     s;
   Buffer.contents b
 
+(* 署名 `name : 型` の形か(名前のあとの最初の記号が : )。`(++) : …` や `(:)? : …` のような記号の名前も *)
+let is_signature (src : string) : bool =
+  let toks = Types.tokenize src in
+  let n = Array.length toks in
+  let is_colon i = i < n && toks.(i).Types.k = Types.Punct && toks.(i).Types.s = ":" in
+  n >= 2
+  && (match toks.(0) with
+      | { Types.k = Types.Word; _ } -> is_colon 1
+      | { Types.k = Types.Punct; s = "("; _ } ->
+        (* (記号) または (記号)? の直後に : *)
+        let j = Types.match_close toks 0 in
+        j > 0 && (is_colon (j + 1) || (j + 1 < n && toks.(j + 1).Types.s = "?" && is_colon (j + 2)))
+      | _ -> false)
+
 (* 定義か式か。:= が一番外側にあるか、rec / type / mod で始まれば定義 *)
 let is_definition (src : string) : bool =
   let t = String.trim src in
   let starts p = String.length t >= String.length p && String.sub t 0 (String.length p) = p in
   starts "rec " || starts "type " || starts "mod "
+  || is_signature t
   ||
   let n = String.length src in
   let depth = ref 0 and in_str = ref false and found = ref false in
@@ -150,7 +165,10 @@ let is_definition (src : string) : bool =
 
 (* ---- 評価 ---- *)
 
-type outcome = Value of string * string | Err of string | Slow | Skipped  (* Value は 値と、その型のヒント *)
+type outcome =
+  | Value of string * string   (* 値と、その型のヒント *)
+  | TypeOnly of string         (* 値はないが、型は決まっている(実行できない段) *)
+  | Err of string | Slow | Skipped
 
 exception Timeout
 
@@ -406,7 +424,9 @@ let rows (s : session) (input : string) : row list =
   let eval_ty t = match eval s t with Value (_, ty) -> ty | _ -> "" in
   List.mapi
     (fun i st ->
-      let text = if i = 0 then "  " ^ collapse st else "    -> " ^ collapse st in
+      (* ->? の段は、stages では "? f" になっている *)
+      let is_rail = String.length st > 0 && st.[0] = '?' in
+      let text = if i = 0 then "  " ^ collapse st else if is_rail then "    ->" ^ collapse st else "    -> " ^ collapse st in
       let static = statics.(i) in
       let static_ghost =
         match static.Types.error, static.Types.fn_type with
@@ -420,9 +440,18 @@ let rows (s : session) (input : string) : row list =
         else fn_hint_with (if types then eval_ty else fun _ -> "") infos st ~flow_ty:(if types && i > 0 then !prev_ty else None)
       in
       if !stop || st = "" then
-        { text; out = Skipped; ghost = (if static_ghost <> "" then static_ghost else runtime_hint ~types:false) }
+        let out =
+          match static.Types.out_type with
+          | Some t when st <> "" && static.Types.error = None -> TypeOnly t
+          | _ -> Skipped
+        in
+        { text; out; ghost = (if static_ghost <> "" then static_ghost else runtime_hint ~types:false) }
       else begin
-        let prefix = String.concat " -> " (List.filteri (fun j _ -> j <= i) sts) in
+        let prefix =
+          List.filteri (fun j _ -> j <= i) sts
+          |> List.mapi (fun j x -> if j = 0 then x else if String.length x > 0 && x.[0] = '?' then " ->" ^ x else " -> " ^ x)
+          |> String.concat ""
+        in
         let out = eval s prefix in
         (match out with Err _ | Slow -> stop := true | _ -> ());
         (* ヒントは、この段の値で prev_ty を書き換える前に作る *)
@@ -491,6 +520,7 @@ let render ?(color = false) ?paint ?(cols = 0) (rs : row list) : string list =
         | Value (v, ty) -> ("= " ^ v, (if last then p.final else p.hint), ty)
         | Err m -> ("! " ^ m, p.error, "")
         | Slow -> ("… 時間がかかっています", p.error, "")
+        | TypeOnly t -> (": " ^ t, p.hint, "")
         | Skipped -> ("", Fun.id, "")
       in
       let paint_ghost g = if String.length g >= 2 && String.sub g 0 2 = "! " then p.error g else p.hint g in

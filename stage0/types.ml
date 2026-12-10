@@ -117,7 +117,9 @@ let rec show ctx ?(prec = 0) t =
   | TCon (n, xs) -> paren (prec >= 2) (n ^ " " ^ String.concat " " (List.map (show ctx ~prec:2) xs))
   | TList a -> show ctx ~prec:2 a ^ "*"
   | TFun (a, b) -> paren (prec >= 1) (show ctx ~prec:1 a ^ " => " ^ show ctx ~prec:0 b)
-  | TSum (a, b) -> paren (prec >= 2) (show ctx ~prec:1 a ^ " +| " ^ show ctx ~prec:1 b)
+  | TSum (a, b) ->
+    let left = match prune a with TSum _ | TFun _ -> "(" ^ show ctx a ^ ")" | _ -> show ctx ~prec:1 a in
+    paren (prec >= 2) (left ^ " +| " ^ show ctx ~prec:1 b)
   | TTup l ->
     "("
     ^ String.concat " | "
@@ -290,9 +292,9 @@ and ty_atom st =
 
 (* ---- 環境: 署名と構成子 ---- *)
 
-type env = { sigs : (string * ty) list; ctors : (string * ty) list }
+type env = { sigs : (string * ty) list; ctors : (string * ty) list; locals : (string * ty) list }
 
-let empty = { sigs = []; ctors = [] }
+let empty = { sigs = []; ctors = []; locals = [] }
 
 (* 一番外側の ; で文に分ける。(始まり, 終わり) の添字 *)
 let statements (toks : tok array) : (int * int) list =
@@ -340,7 +342,11 @@ let read_decl env (toks : tok array) : env =
     let body = Array.of_list body in
     if Array.length body = 0 || (body.(0).k = Punct && body.(0).s = "(") then env  (* 束の別名は、名前だけの型として扱う *)
     else begin
-      let result = TCon (name, List.map (fun p -> TGen p) params) in
+      let result =
+        match name, params with
+        | "二択", [ a; b ] -> TSum (TGen a, TGen b)   (* A +| B: Up が左、Down が右 *)
+        | _ -> TCon (name, List.map (fun p -> TGen p) params)
+      in
       let is_var w = List.mem w params in
       let seps = top_positions body "+|" in
       let bounds =
@@ -389,6 +395,8 @@ let read_sig env (toks : tok array) : env =
       if Array.length head = 1 && head.(0).k = Word then Some head.(0).s
       else if Array.length head >= 3 && head.(0).s = "(" && head.(Array.length head - 1).s = ")" then
         Some ("(" ^ String.concat "" (List.map (fun t -> t.s) (Array.to_list (sub_toks head 1 (Array.length head - 1)))) ^ ")")
+      else if Array.length head >= 4 && head.(0).s = "(" && head.(Array.length head - 2).s = ")" && head.(Array.length head - 1).s = "?" then
+        Some ("(" ^ String.concat "" (List.map (fun t -> t.s) (Array.to_list (sub_toks head 1 (Array.length head - 2)))) ^ ")?")
       else None
     in
     (match name with
@@ -424,6 +432,13 @@ type Res A E := Ok A +| Err E;
 type Index := FromStart Int +| FromEnd Int +| Invalid;
 type Bound A := Closed A +| Open A;
 
+inU : A => A +| B;
+inD : B => A +| B;
+上  : A => A +| B;
+下  : B => A +| B;
+(:)  : (A | A*) => A*;
+(:)? : A* => (A | A*) +| ();
+
 (++)  : (A* | A*) => A*;
 (mod) : (Num | Num) => Num;
 partition : (A => B +| C) => A* => ( kept: B* | dropped: C* );
@@ -456,6 +471,9 @@ nfd           : Str => Str;
 let std_env = lazy (add_source empty std_source)
 
 let lookup env name : ty option =
+  match List.assoc_opt name env.locals with
+  | Some t -> Some t
+  | None ->
   match List.assoc_opt name env.sigs with
   | Some t -> Some (instantiate t)
   | None -> (match List.assoc_opt name env.ctors with Some t -> Some (instantiate t) | None -> None)
@@ -464,21 +482,26 @@ let lookup env name : ty option =
 
 type result = { fn : ty option; out : ty; err : string option }
 
+exception Type_error of string
+
+(* toks.(i) が ( [ { < のどれかのとき、対応する閉じの位置。なければ -1 *)
+let match_close (toks : tok array) (i : int) : int =
+  let opener = toks.(i).s in
+  let closer = match opener with "(" -> ")" | "[" -> "]" | "{" -> "}" | _ -> ">" in
+  let d = ref 0 and j = ref i and found = ref (-1) in
+  while !found < 0 && !j < Array.length toks do
+    let t = toks.(!j) in
+    if t.k = Punct && t.s = opener then incr d
+    else if t.k = Punct && t.s = closer then (decr d; if !d = 0 then found := !j);
+    incr j
+  done;
+  !found
+
 (* 式の中の、閉じた1まとまり(原子)に切る。中置の演算子などがあれば None(型はわからないとする) *)
 let atoms_of (src : string) (toks : tok array) (from : int) : string list option =
   let n = Array.length toks in
   let slice a b = String.sub src toks.(a).a (toks.(b).b - toks.(a).a) in
-  let rec group i opener closer =
-    (* toks.(i) が opener。対応する closer の位置を返す *)
-    let d = ref 0 and j = ref i and found = ref (-1) in
-    while !found < 0 && !j < n do
-      let t = toks.(!j) in
-      if t.k = Punct && t.s = opener then incr d
-      else if t.k = Punct && t.s = closer then (decr d; if !d = 0 then found := !j);
-      incr j
-    done;
-    !found
-  and go i acc =
+  let rec go i acc =
     if i >= n then Some (List.rev acc)
     else
       let t = toks.(i) in
@@ -486,63 +509,189 @@ let atoms_of (src : string) (toks : tok array) (from : int) : string list option
       | Word | Num | Str | Chr -> go (i + 1) (slice i i :: acc)
       | Punct ->
         (match t.s with
-         | "(" | "[" | "{" ->
-           let closer = (match t.s with "(" -> ")" | "[" -> "]" | _ -> "}") in
-           let j = group i t.s closer in
+         | "(" | "[" | "{" | "<" ->
+           let j = match_close toks i in
            if j < 0 then None else go (j + 1) (slice i j :: acc)
          | "<>" -> go (i + 1) (slice i i :: acc)
-         | "<" ->
-           let j = group i "<" ">" in
-           if j < 0 then None else go (j + 1) (slice i j :: acc)
          | _ -> None)
   in
   go from []
 
 let keywords = [ "rec"; "and"; "mod"; "where"; "else"; "type" ]
 
+(* Down の型を連ねる: E に F を足す。(E1 +| E2) に足すときは、末尾に足す *)
+let rec down_add (e : ty) (f : ty) : ty =
+  match prune e with
+  | TSum (a, b) -> TSum (a, down_add b f)
+  | e' -> TSum (e', f)
+
+(* 関数の型 t0 に、引数を順に当て、最後に流れてくる値を当てる *)
+let apply_to (t0 : ty) (args : ty list) (flow : ty option) : result =
+  let t = ref t0 in
+  let apply_arg at =
+    match prune !t with
+    | TFun (p, r) -> unify p at; t := r
+    | TVar _ -> let r = fresh () in unify !t (TFun (at, r)); t := r
+    | _ -> raise (Mismatch (!t, TFun (at, fresh ())))
+  in
+  List.iter apply_arg args;
+  (match flow with Some f -> apply_arg f | None -> ());
+  { fn = Some t0; out = !t; err = None }
+
 (* 段(パイプラインの1つの式)の型。flow は流れてくる値の型(最初の段では None) *)
 let rec typed (env : env) (text : string) ~(flow : ty option) : result =
   let toks = tokenize text in
-  let unknown () = { fn = None; out = fresh (); err = None } in
-  if Array.length toks = 0 then unknown ()
+  if Array.length toks = 0 then { fn = None; out = fresh (); err = None }
   else
-    try
-      let head = toks.(0) in
-      let named = if head.k = Word && not (List.mem head.s keywords) then lookup env head.s else None in
-      match atoms_of text toks (if named <> None then 1 else 0) with
-      | None -> unknown ()
-      | Some atoms ->
-        (match named with
-         | Some t0 ->
-           (* 関数: 引数を順に当てて、最後に流れてくる値を当てる *)
-           let t = ref t0 in
-           let apply_arg (at : ty) =
-             match prune !t with
-             | TFun (p, r) -> unify p at; t := r
-             | TVar _ -> let r = fresh () in unify !t (TFun (at, r)); t := r
-             | _ -> raise Exit
-           in
-           (try
-              List.iter (fun a -> apply_arg (atom env a)) atoms;
-              (match flow with Some f -> apply_arg f | None -> ())
-            with
-            | Exit ->
-              raise (Mismatch (!t, TFun (fresh (), fresh ()))));
-           { fn = Some t0; out = !t; err = None }
-         | None ->
-           (match atoms with
-            | [ a ] when flow = None -> { fn = None; out = atom env a; err = None }
-            | _ -> unknown ()))
-    with Mismatch (a, b) ->
+    try typed_toks env text toks ~flow with
+    | Mismatch (a, b) ->
       let ctx = new_names () in
-      let sa = show ctx a and sb = show ctx b in
-      { fn = None; out = fresh ();
-        err = Some (Printf.sprintf "型が合いません: %s と %s" sa sb) }
+      let sa = show ctx a in
+      let sb = show ctx b in
+      { fn = None; out = fresh (); err = Some (Printf.sprintf "型が合いません: %s と %s" sa sb) }
+    | Type_error m -> { fn = None; out = fresh (); err = Some m }
+
+and typed_toks env text toks ~flow : result =
+  let unknown () = { fn = None; out = fresh (); err = None } in
+  let n = Array.length toks in
+  let head = toks.(0) in
+  let trimmed = String.trim text in
+  if head.k = Punct && head.s = "?" then rail env text toks ~flow
+  else if List.mem_assoc trimmed env.sigs then
+    (* (:) や (:)? のように、記号の名前の関数 *)
+    apply_to (instantiate (List.assoc trimmed env.sigs)) [] flow
+  else if head.k = Punct && head.s = "(" && match_close toks 0 = n - 2 && toks.(n - 1).k = Punct && toks.(n - 1).s = "?" then begin
+    (* 条件 (…)? は、入力そのものを成功にも失敗にも返す: A => A +| A *)
+    let a = match flow with Some f -> f | None -> fresh () in
+    let t = TFun (a, TSum (a, a)) in
+    match flow with
+    | Some f -> { fn = Some t; out = TSum (f, f); err = None }
+    | None -> { fn = None; out = t; err = None }
+  end
+  else if head.k = Punct && head.s = "{" && match_close toks 0 = n - 1 then branch env text toks ~flow
+  else begin
+    let named = if head.k = Word && not (List.mem head.s keywords) then lookup env head.s else None in
+    match atoms_of text toks (if named <> None then 1 else 0) with
+    | None -> unknown ()
+    | Some atoms ->
+      (match named with
+       | Some t0 ->
+         if atoms = [] && flow = None then { fn = None; out = t0; err = None }
+         else apply_to t0 (List.map (atom env) atoms) flow
+       | None ->
+         (match atoms with
+          | [ a ] when flow = None -> { fn = None; out = atom env a; err = None }
+          | _ -> unknown ()))
+  end
+
+(* x ->? f: 左辺は 2 レール (T +| E)。f は T を受け取る。
+   f の結果が和(U +| F)なら、そのまま Down を連ねる(E +| F)。和でなければ inU で包む(U +| E) *)
+and rail env text toks ~flow : result =
+  let f = match flow with Some f -> f | None -> fresh () in
+  let up = fresh () and dn = fresh () in
+  (try unify f (TSum (up, dn)) with Mismatch _ ->
+     raise (Type_error ("->? の左辺が2レールではありません: " ^ show (new_names ()) f)));
+  let inner = String.trim (String.sub text toks.(0).b (String.length text - toks.(0).b)) in
+  let r = typed env inner ~flow:(Some up) in
+  if r.err <> None then r
+  else
+    let out =
+      match prune r.out with
+      | TSum (u, f2) -> TSum (u, down_add dn f2)
+      | _ when r.fn = None -> fresh ()
+      | o -> TSum (o, dn)
+    in
+    { r with out }
+
+(* { Up |-> a ; Down |-> b }: 枝の名前から、受け取る中身の型が決まる。枝の本体の型は、たがいに合う *)
+and branch env text toks ~flow : result =
+  let s = match flow with Some f -> f | None -> fresh () in
+  let last = Array.length toks - 1 in
+  let inner = String.trim (String.sub text toks.(0).b (toks.(last).a - toks.(0).b)) in
+  let arms = List.filter (fun a -> a <> "") (split_text inner ";") in
+  let res = fresh () in
+  List.iter
+    (fun arm ->
+      let at = tokenize arm in
+      match top_positions at "|->" with
+      | p :: _ ->
+        let pat = String.sub arm 0 at.(p).a in
+        let body = String.sub arm at.(p).b (String.length arm - at.(p).b) in
+        let payload, binds = pattern env s pat in
+        let env' = { env with locals = (("_", payload) :: binds) @ env.locals } in
+        unify res (expr env' body)
+      | [] -> ())
+    arms;
+  { fn = Some (TFun (s, res)); out = res; err = None }
+
+(* 枝の左辺(Up、Down#メモ、Cons(head: h | tail: t) など)。タグを1枚はがした中身の型と、束縛する名前を返す *)
+and pattern env (s : ty) (pat : string) : ty * (string * ty) list =
+  let toks = tokenize pat in
+  if Array.length toks = 0 then (fresh (), [])
+  else begin
+    let w0 = toks.(0).s in
+    let sides () =
+      match prune s with
+      | TSum (l, r) -> (l, r)
+      | _ -> let l = fresh () and r = fresh () in unify s (TSum (l, r)); (l, r)
+    in
+    let payload =
+      match w0 with
+      | "Up" | "上" -> fst (sides ())
+      | "Down" | "下" -> snd (sides ())
+      | c ->
+        (match lookup env c with
+         | Some t ->
+           (match prune t with
+            | TFun (p, res) -> unify s res; p
+            | res -> unify s res; TUnit)
+         | None -> fresh ())
+    in
+    (* 名前の束縛: ( … ) の中 *)
+    let binds =
+      let opens = ref (-1) in
+      Array.iteri (fun i t -> if !opens < 0 && t.k = Punct && t.s = "(" then opens := i) toks;
+      if !opens < 0 then []
+      else begin
+        let close = match_close toks !opens in
+        if close < 0 then []
+        else begin
+          let inner = String.trim (String.sub pat toks.(!opens).b (toks.(close).a - toks.(!opens).b)) in
+          let parts = split_text inner "|" in
+          let items = match prune payload with TTup l -> Some l | _ -> None in
+          let one idx part =
+            let pt = tokenize part in
+            let var, label =
+              match Array.to_list pt with
+              | [ { k = Word; s = v; _ } ] -> (Some v, None)
+              | [ { k = Word; s = l; _ }; { k = Punct; s = ":"; _ }; { k = Word; s = v; _ } ] -> (Some v, Some l)
+              | _ -> (None, None)
+            in
+            match var with
+            | None | Some "_" -> []
+            | Some v ->
+              let t =
+                match items with
+                | Some l when List.length parts > 1 ->
+                  (match label with
+                   | Some lb -> (match List.find_opt (fun (n, _) -> n = Some lb) l with Some (_, t) -> t | None -> fresh ())
+                   | None -> (match List.nth_opt l idx with Some (_, t) -> t | None -> fresh ()))
+                | _ -> if List.length parts = 1 then payload else fresh ()
+              in
+              [ (v, t) ]
+          in
+          List.concat (List.mapi one parts)
+        end
+      end
+    in
+    (payload, binds)
+  end
 
 (* 原子(リテラル、名前、括弧、リスト)の型 *)
 and atom env (text : string) : ty =
   let toks = tokenize text in
   if Array.length toks = 0 then fresh ()
+  else if List.mem_assoc (String.trim text) env.sigs then instantiate (List.assoc (String.trim text) env.sigs)
   else
     let t = toks.(0) in
     match t.k with
