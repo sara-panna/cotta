@@ -1,8 +1,10 @@
 #!/bin/sh
 # sara2c の差分テスト。リポジトリのルートで: dune build && sh sara2c/tests/run.sh
+#   使うコンパイラは CCS で変えられる(既定は gcc clang)。例: CCS="gcc-14 clang-19 clang-20" sh sara2c/tests/run.sh
 #   - 各 tests/*.pn を stage0 のインタプリタで実行した結果と、
 #     sara2c で C23 に変換して gcc / clang でビルドした結果を比べる(標準出力・エラー出力・終了コード)。
 #   - 正常終了するものは PN_STATS=1 で live=0(メモリを残さない)も確かめる。
+#   - errors/*.pn はコンパイルエラーのテスト(下を参照)。コンパイラに依らないので 1 回だけ実行する。
 #   - err_stack.pn だけは、インタプリタ側が OCaml のスタックあふれでセグフォルトするので、
 #     期待する出力を直接書いてある。
 cd "$(dirname "$0")/../.." || exit 2
@@ -11,7 +13,7 @@ S2C=_build/default/sara2c/sara2c.exe
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 ok=0; bad=0
-for cc in gcc clang; do
+for cc in ${CCS:-gcc clang}; do
   command -v "$cc" >/dev/null 2>&1 || { echo "skip: $cc がありません"; continue; }
   for f in sara2c/tests/*.pn; do
     name=$(basename "$f" .pn)
@@ -43,6 +45,27 @@ for cc in gcc clang; do
       echo "   実際: out='$got_out' err='$got_err' code=$got_code $stats"
     fi
   done
+done
+# コンパイルエラーのテスト。errors/*.pn の 1 行目の (* 期待: メッセージ *) が、
+# インタプリタ(pn)と変換器(sara2c)のどちらの標準エラー出力とも一致して、終了コードが 1 であること。
+# メッセージはそのまま仕様の一部なので、行番号と文面まで一致を見る。
+for f in sara2c/tests/errors/*.pn; do
+  name=errors/$(basename "$f" .pn)
+  want=$(head -1 "$f" | sed -n 's/^(\* 期待: \(.*\) \*)$/\1/p')
+  if [ -z "$want" ]; then echo "FAIL $name: 1 行目に (* 期待: … *) がありません"; bad=$((bad+1)); continue; fi
+  good=1
+  "$PN" "$f" >"$TMP/eo" 2>"$TMP/ee"; code=$?
+  [ "$code" = 1 ] && [ ! -s "$TMP/eo" ] && [ "$(cat "$TMP/ee")" = "$want" ] || good=0
+  "$S2C" "$f" -o "$TMP/e.c" >/dev/null 2>"$TMP/ce"; code2=$?
+  [ "$code2" = 1 ] && [ "$(cat "$TMP/ce")" = "$want" ] && [ ! -e "$TMP/e.c" -o ! -s "$TMP/e.c" ] || good=0
+  rm -f "$TMP/e.c"
+  if [ $good = 1 ]; then ok=$((ok+1)); echo "ok   [compile-error] $name"
+  else
+    bad=$((bad+1)); echo "FAIL [compile-error] $name"
+    echo "   期待: $want"
+    echo "   pn:     $(cat "$TMP/ee") (終了コード $code)"
+    echo "   sara2c: $(cat "$TMP/ce") (終了コード $code2)"
+  fi
 done
 echo "$ok passed, $bad failed"
 [ $bad = 0 ]

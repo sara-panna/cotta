@@ -1,0 +1,17 @@
+(* ->? は、左の Up の中身だけに関数を適用する。Down は何も評価せずそのまま通る。
+   関数の名前が ? で終われば、成否はその関数が返す(flat)。そうでなければ、結果を Up で包む(lift)。
+   標準の std'try_flat / std'try_lift に展開する。 *)
+half? := _ -> {
+  (_ mod 2 = 0)? -> _ / 2 -> 二択.Up ;
+  else -> "奇数" -> 二択.Down
+};
+inc := _ + 1;
+add a b := a + b;
+boom a := a / 0;
+
+main := ( 20 -> 二択.Up ->? half? ->? half? ->? inc
+        | 7 -> 二択.Up ->? half? ->? inc
+        | 20 -> 二択.Up ->? add 5
+        | 20 -> 二択.Up ->? half? ->? half? ->? half?
+        | ("早期" -> 二択.Down) ->? boom 5
+        | ("早期" -> 二択.Down) ->? half? ->? inc );

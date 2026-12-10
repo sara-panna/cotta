@@ -1,0 +1,8 @@
+(* 期待: コンパイルエラー: 7行目: Red は、位置から型が決まりません。署名の結果の型を書くか、型を明示して 型.Red と書きます *)
+type 色 := Red +| Green +| Blue;
+type 信号 := Red +| Yellow;
+rec g : Int => Int;
+g x := 1;
+rec f : Int => 色;
+f x := () -> Red -> g;
+main := 1;

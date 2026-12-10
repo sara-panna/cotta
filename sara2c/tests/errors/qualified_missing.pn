@@ -1,0 +1,3 @@
+(* 期待: コンパイルエラー: 3行目: 色 に Purple はありません *)
+type 色 := Red +| Green;
+main := () -> 色.Purple;

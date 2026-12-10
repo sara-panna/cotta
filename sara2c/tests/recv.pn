@@ -1,0 +1,18 @@
+(* (h | t) |-> 本体: 流れてきた値を名前に受ける段。Core の束縛(Let と射影)そのもの。
+   枝の名前 Up(h | t) |-> 本体 は、Up |-> _ -> (h | t) |-> 本体 の糖衣。 *)
+swap := _ -> (a | b) |-> (b | a);
+total := _ -> (a | b | c) |-> a + b + c;
+one := _ -> (x) |-> x + 1;
+
+rec len acc := _ -> (:)? -> {
+  Up(_ | t) |-> t -> len (acc + 1) ;
+  Down |-> acc
+};
+
+rec sum acc := _ -> (:)? -> {
+  Up |-> _ -> (h | t) |-> t -> sum (h + acc) ;
+  Down |-> acc
+};
+
+main := ( (1 | 2) -> swap | (1 | 2 | 3) -> total | 5 -> one
+        | <7, 8, 9> -> len 0 | <7, 8, 9> -> sum 0 );

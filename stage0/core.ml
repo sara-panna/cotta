@@ -2,10 +2,14 @@
    型検査はしないので、型の注釈は持ちません。
 
    値の約束
-   - Up はタグ 0、Down はタグ 1
+   - Up はタグ 1、Down はタグ 2。0 はどのタグでもない(使わない)
    - リストは Up (先頭, 残り) または Down ()   なので (:)? は何もしないで済む
-   - 射影の番号は 0 始まり(PN の ① は proj 0)
-   - 比較の演算は Up () か Down () を返す *)
+   - 射影の番号は 1 始まり(PN の ① は proj 1)
+   - 比較の演算は Up () か Down () を返す
+   - 和を受けて、構成子ごとに枝を分けるのは Switch だけ(s -> { A |-> a ; B |-> b })。
+     タグは、和の中の構成子の位置で、1 始まり(Up = 1, Down = 2)。
+     左上を原点にして、右へ、下へ増える。0 はどのタグでもない。
+     rec の組(相互再帰)の「どの仲間か」も、仲間の和に対する Switch で選ぶ *)
 
 type const =
   | Int of int64
@@ -21,7 +25,7 @@ type core =
   | App of core * core
   | Unit
   | Tuple of core list
-  | Inject of int * core                   (* タグ, 中身 *)
+  | Inject of int * int * core             (* 和の番号(表示用の札), タグ(その和の中の位置), 中身 *)
   | Switch of core * arm list
   | Proj of int * core
   | Lam of string * core                   (* 引数, 本体 *)
@@ -29,12 +33,17 @@ type core =
   | Const of const
   | Prim of prim * core list
 
-and arm = { tag : int; bind : string; body : core }
+(* name は構成子の名前(Up、Down、組の仲間の名前など)。読み手向けの札で、評価には使わない *)
+and arm = { tag : int; name : string; bind : string; body : core }
 
 type def = { name : string; value : core }
 
-let up = 0
-let down = 1
+(* 和の構成子のタグは、構成子の位置(1 始まり)。コンパイラが自分で作る2択(比較、条件、->? など)は、
+   1 番目(成り立つ。Up)と 2 番目(成り立たない。Down)を使う。名前ではなく位置の約束 *)
+(* 最初の和(標準の二択)の番号。コンパイラが作る2択は、この和の 1 番目と 2 番目 *)
+let sum1 = 1
+let tag1 = 1
+let tag2 = 2
 
 let prim_name = function
   | Add -> "add" | Sub -> "sub" | Mul -> "mul" | Div -> "div" | Mod -> "mod"
@@ -67,7 +76,7 @@ let rec to_sexp = function
   | App (f, a) -> node "app" [ to_sexp f; to_sexp a ]
   | Unit -> node "unit" []
   | Tuple xs -> node "tuple" (List.map to_sexp xs)
-  | Inject (t, p) -> node "inject" [ num t; to_sexp p ]
+  | Inject (_, t, p) -> node "inject" [ num t; to_sexp p ]
   | Switch (s, arms) -> node "switch" (to_sexp s :: List.map arm_to_sexp arms)
   | Proj (i, t) -> node "proj" [ num i; to_sexp t ]
   | Lam (x, b) -> node "lam" [ Atom x; to_sexp b ]
@@ -77,8 +86,8 @@ let rec to_sexp = function
   | Prim (p, args) ->
       node "prim" (Atom (prim_name p) :: List.map to_sexp args)
 
-and arm_to_sexp { tag; bind; body } =
-  List [ num tag; Atom bind; to_sexp body ]
+and arm_to_sexp { tag; name; bind; body } =
+  List [ num tag; Atom name; Atom bind; to_sexp body ]
 
 (* 短い式は1行、長い式は折り返して字下げする *)
 let rec flat = function
@@ -115,7 +124,7 @@ type value =
   | VStr of string
   | VUnit
   | VTuple of value array
-  | VInject of int * value
+  | VInject of int * int * value           (* 和の番号, タグ, 中身 *)
   | VFun of string option * string * core * value Env.t
       (* 自分の名前(rec のとき), 引数, 本体, 定義時の環境 *)
 
@@ -123,7 +132,7 @@ exception Runtime_error of string
 
 let fail msg = raise (Runtime_error msg)
 
-let truth b = VInject ((if b then up else down), VUnit)
+let truth b = VInject (sum1, (if b then tag1 else tag2), VUnit)
 
 let overflow () = fail "整数があふれました"
 
@@ -171,17 +180,17 @@ let rec eval env = function
       apply f a
   | Unit -> VUnit
   | Tuple xs -> VTuple (Array.of_list (List.map (eval env) xs))
-  | Inject (t, p) -> VInject (t, eval env p)
+  | Inject (s, t, p) -> VInject (s, t, eval env p)
   | Switch (s, arms) ->
       (match eval env s with
-       | VInject (t, payload) ->
+       | VInject (_, t, payload) ->
            (match List.find_opt (fun a -> a.tag = t) arms with
             | Some a -> eval (Env.add a.bind payload env) a.body
             | None -> fail "合う枝がありません")
        | _ -> fail "タグのない値は分岐できません")
   | Proj (i, t) ->
       (match eval env t with
-       | VTuple xs when i >= 0 && i < Array.length xs -> xs.(i)
+       | VTuple xs when i >= 1 && i <= Array.length xs -> xs.(i - 1)
        | _ -> fail "射影できません")
   | Lam (x, b) -> VFun (None, x, b, env)
   | Rec (self, x, b) -> VFun (Some self, x, b, env)
@@ -205,8 +214,8 @@ let run (defs : def list) =
 (* Up (先頭, 残り) が Down () まで続くものは <...> と表示する *)
 let rec show v =
   let rec items acc = function
-    | VInject (0, VTuple [| h; t |]) -> items (h :: acc) t
-    | VInject (1, VUnit) -> Some (List.rev acc)
+    | VInject (s, tag, VTuple [| h; t |]) when s = sum1 && tag = tag1 -> items (h :: acc) t
+    | VInject (s, tag, VUnit) when s = sum1 && tag = tag2 -> Some (List.rev acc)
     | _ -> None
   in
   match v with
@@ -216,8 +225,8 @@ let rec show v =
   | VTuple xs ->
       "(" ^ String.concat " | " (Array.to_list (Array.map show xs)) ^ ")"
   | VFun _ -> "<関数>"
-  | VInject (t, p) ->
+  | VInject (s, t, p) ->
       (match items [] v with
        | Some xs -> "<" ^ String.concat ", " (List.map show xs) ^ ">"
-       | None -> (if t = up then "Up " else "Down ") ^ show p)
+       | None -> Prelude.name_of s t ^ " " ^ show p)
 

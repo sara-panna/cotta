@@ -22,7 +22,7 @@ let rec fv = function
   | Let (x, v, k) -> S.union (fv v) (S.remove x (fv k))
   | App (a, b) -> S.union (fv a) (fv b)
   | Tuple xs | Prim (_, xs) -> List.fold_left (fun s e -> S.union s (fv e)) S.empty xs
-  | Inject (_, p) -> fv p
+  | Inject (_, _, p) -> fv p
   | Proj (_, t) -> fv t
   | Switch (s, arms) ->
       List.fold_left
@@ -39,6 +39,7 @@ type g = {
   const_decls : Buffer.t;
   const_inits : Buffer.t;
   protos : Buffer.t;
+  members : Buffer.t; (* rec の組の仲間の番号の名前 *)
   fns : Buffer.t;
   mutable globals : (string * string) list; (* 定義の名前 → C の名前 *)
 }
@@ -60,18 +61,74 @@ let emit fc fmt =
       Buffer.add_char fc.buf '\n')
     fmt
 
-(* バイト列を C の文字列リテラルにする。ASCII の印字文字以外は8進で書く *)
+(* バイト列を C の文字列リテラルにする。
+   正しい UTF-8 の字は、そのまま書く(日本語の文字列が、生成した C でも読める)。
+   次のものだけ、8進(か \ つきの書き方)で書く: 二重引用符と \、制御文字、不正な UTF-8 のバイト、
+   見えない書式文字(右から左への切り替え U+202E など。読み手を惑わせるので)。
+   ? はそのまま書くが、2つ続くときは2つめを \? にする。三字語(??= など)は C23 で規格から
+   消えたけれど、gcc と clang は ??= を見ると警告する(-Wall -Werror で落ちる) *)
+(* C23 の識別子は、名前と同じ XID_Start / XID_Continue(UAX #31)。' や末尾の ? は sara だけの字 *)
+let ident_ok n =
+  let ok = ref (n <> "") and first = ref true and i = ref 0 in
+  while !ok && !i < String.length n do
+    let d = String.get_utf_8_uchar n !i in
+    let cp = Uchar.to_int (Uchar.utf_decode_uchar d) in
+    if not (Uchar.utf_decode_is_valid d)
+       || not (if !first then Unicode_ident.is_start cp else Unicode_ident.is_continue cp)
+    then ok := false;
+    first := false;
+    i := !i + Uchar.utf_decode_length d
+  done;
+  !ok
+
+(* 位置 t(1 始まり)の構成子の、C での名前。標準が別名を付けていればその最初のもの(上 / 下)、
+   なければ PN_ と大文字の名前(PN_UP)。標準の構成子の名前は、パーサーにも C の字句にも決め打ちしない *)
+let upper_label t =
+  let n = String.uppercase_ascii (Prelude.name_of_tag t) in
+  if ident_ok n then "PN_" ^ n else Printf.sprintf "PN_TAG_%d" t
+
+let tag_label t =
+  match List.find_opt (fun (c : Prelude.ctor) -> c.csumid = sum1 && c.ctag = t) !Prelude.ctors with
+  | Some c ->
+      (match List.filter ident_ok c.std_aliases with a :: _ -> a | [] -> upper_label t)
+  | None -> upper_label t
+
+let seen_enums : (string, unit) Hashtbl.t = Hashtbl.create 8
+
 let c_string s =
   let b = Buffer.create (String.length s + 2) in
+  let n = String.length s in
+  let oct i len =
+    for k = 0 to len - 1 do
+      Buffer.add_string b (Printf.sprintf "\\%03o" (Char.code s.[i + k]))
+    done
+  in
+  let invisible u =
+    (u >= 0x80 && u <= 0x9F)
+    || (u >= 0x200B && u <= 0x200F)
+    || (u >= 0x2028 && u <= 0x202E)
+    || (u >= 0x2066 && u <= 0x2069)
+    || u = 0xFEFF
+  in
   Buffer.add_char b '"';
-  String.iter
-    (fun c ->
-      match c with
-      | '"' -> Buffer.add_string b "\\\""
-      | '\\' -> Buffer.add_string b "\\\\"
-      | ' ' .. '~' when c <> '?' -> Buffer.add_char b c
-      | c -> Buffer.add_string b (Printf.sprintf "\\%03o" (Char.code c)))
-    s;
+  let i = ref 0 in
+  let prev_q = ref false in
+  while !i < n do
+    let d = String.get_utf_8_uchar s !i in
+    let len = Uchar.utf_decode_length d in
+    (if Uchar.utf_decode_is_valid d then begin
+       let u = Uchar.to_int (Uchar.utf_decode_uchar d) in
+       if u = 0x22 then Buffer.add_string b "\\\""
+       else if u = 0x5C then Buffer.add_string b "\\\\"
+       else if u = 0x3F then Buffer.add_string b (if !prev_q then "\\?" else "?")
+       else if u >= 0x20 && u < 0x7F then Buffer.add_char b (Char.chr u)
+       else if u < 0x80 || invisible u then oct !i len
+       else Buffer.add_substring b s !i len
+     end
+     else oct !i len);
+    prev_q := (len = 1 && s.[!i] = '?');
+    i := !i + len
+  done;
   Buffer.add_char b '"';
   Buffer.contents b
 
@@ -146,12 +203,12 @@ let rec expr g fc env (e : core) : string =
       emit fc "pn_val %s = pn_tuple(%d, (pn_val[]){ %s });" t (List.length ts)
         (String.concat ", " ts);
       t
-  | Inject (tag, Unit) when tag = up -> "pn_up0"
-  | Inject (tag, Unit) when tag = down -> "pn_down0"
-  | Inject (tag, p) ->
+  | Inject (s, tag, Unit) when s = sum1 && tag = tag1 -> "pn_tag1_unit"
+  | Inject (s, tag, Unit) when s = sum1 && tag = tag2 -> "pn_tag2_unit"
+  | Inject (s, tag, p) ->
       let tp = expr g fc env p in
       let t = fresh g "t" in
-      emit fc "pn_val %s = pn_inject(%d, %s);" t tag tp;
+      emit fc "pn_val %s = pn_inject(%d, %d, %s);" t s tag tp;
       t
   | Proj (i, tup) ->
       let tt = expr g fc env tup in
@@ -186,43 +243,112 @@ and tail_expr g fc env (e : core) : unit =
       drop_owned fc env;
       emit fc "return %s;" r
 
-(* eq / lt を直接分岐するときは、Up () / Down () を作らずに C の比較で分ける *)
+(* 構成子の名前を、C の enum の名前にする: even → PN_EVEN。組ごとに enum を1つ出す。
+   C の名前にならない字(' や末尾の ? など)を含むときや、同じ名前になってしまうとき
+   (even と Even など)、PN_UP / PN_DOWN とぶつかるときは、PN_MEMBER_2 のように番号だけにする。
+   stdio.h の EOF のようなマクロとぶつからないよう、PN_ を前につける *)
+and member_labels g (arms : arm list) : arm -> string =
+  let upper = List.map (fun (a : arm) -> String.uppercase_ascii a.name) arms in
+  let taken x = List.length (List.filter (( = ) x) upper) > 1 || x = String.uppercase_ascii (Prelude.name_of_tag tag1)
+                                                                  || x = String.uppercase_ascii (Prelude.name_of_tag tag2) in
+  (* この枝の組が、どの型の構成子か(rec の組なら None) *)
+  let owner =
+    List.find_opt
+      (fun s ->
+        List.for_all
+          (fun (a : arm) ->
+            List.exists (fun (c : Prelude.ctor) -> c.cname = a.name && c.ctag = a.tag) (Prelude.members s))
+          arms)
+      (Prelude.sums ())
+  in
+  (* 宣言した型の構成子は、いつも PN_色_RED のように型の名前を前につける。
+     同じ名前の別の型があるかどうかで名前が変わらないようにする(位置や他の宣言に左右されない) *)
+  let base (a : arm) =
+    let u = String.uppercase_ascii a.name in
+    let u =
+      match owner with
+      | Some s when ident_ok s -> String.uppercase_ascii s ^ "_" ^ u
+      | _ -> u
+    in
+    if ident_ok a.name && not (taken u) then u else Printf.sprintf "MEMBER_%d" a.tag
+  in
+  let label (a : arm) = "PN_" ^ base a in
+  let decl =
+    Printf.sprintf "enum PN_AUTOGEN_%s : uint32_t { %s };\n"
+      (String.concat "_" (List.map base arms))
+      (String.concat ", " (List.map (fun (a : arm) -> Printf.sprintf "%s = %d" (label a) a.tag) arms))
+  in
+  (* type で宣言した和は、使う場所ごとに同じ enum が出るので、1回だけ出す *)
+  if not (Hashtbl.mem seen_enums decl) then begin
+    Hashtbl.add seen_enums decl ();
+    Buffer.add_string g.members decl
+  end;
+  label
+
+(* 和を受けて、構成子ごとに枝を分ける。
+   Up と Down の2枝なら if / else、それ以外は switch。
+   Up / Down の枝は、C では 上 / 下 と書く(生成するコードの先頭で PN_UP / PN_DOWN の別名にする)。
+   組の仲間などの枝は、名前から作った enum(PN_EVEN など)で書く。
+   eq / lt を直接分岐するときは、Up () / Down () を作らずに C の比較で分ける。
+   定数を左に置く(どの行も聞いているのは tag だから、上か下かを目で拾いやすい) *)
 and switch g fc env ~tail s arms : string =
-  let tag_expr, payload_expr, scrut =
+  let cond, tag_expr, payload_expr, scrut =
     match s with
     | Prim (((Eq | Lt) as p), [ a; b ]) ->
         let ta = expr g fc env a in
         let tb = expr g fc env b in
         let c = fresh g "c" in
         emit fc "bool %s = %s_b(%s, %s);" c (prim_fn p) ta tb;
-        (Printf.sprintf "(%s ? 0 : 1)" c, "pn_unit", None)
+        (c, Printf.sprintf "(%s ? %s : %s)" c (tag_label tag1) (tag_label tag2), "pn_unit", None)
     | _ ->
         let ts = expr g fc env s in
-        (Printf.sprintf "pn_tag(%s)" ts, Printf.sprintf "pn_payload(%s)" ts, Some ts)
+        let tg = Printf.sprintf "pn_tag(%s)" ts in
+        (Printf.sprintf "%s == %s" (tag_label tag1) tg, tg, Printf.sprintf "pn_payload(%s)" ts, Some ts)
   in
   let r = fresh g "r" in
   if not tail then emit fc "pn_val %s = nullptr;" r;
-  emit fc "switch (%s) {" tag_expr;
-  List.iter
-    (fun arm ->
-      emit fc "case %d: {" arm.tag;
-      fc.ind <- fc.ind + 1;
-      let b = fresh g "b" in
-      emit fc "pn_val %s = pn_dup(%s);" b payload_expr;
-      Option.iter (fun ts -> emit fc "pn_drop(%s);" ts) scrut;
-      let env' = { vars = M.add arm.bind b env.vars; owned = b :: env.owned } in
-      if tail then tail_expr g fc env' arm.body
-      else begin
-        let v = expr g fc env' arm.body in
-        emit fc "pn_drop(%s);" b;
-        emit fc "%s = %s;" r v;
-        emit fc "break;"
-      end;
-      fc.ind <- fc.ind - 1;
-      emit fc "}")
-    arms;
-  emit fc "default: pn_fail(\"合う枝がありません\");";
-  emit fc "}";
+  (* 1つの枝の中身。switch では末尾に break が要る *)
+  let arm_body ~brk arm =
+    let b = fresh g "b" in
+    emit fc "pn_val %s = pn_dup(%s);" b payload_expr;
+    Option.iter (fun ts -> emit fc "pn_drop(%s);" ts) scrut;
+    let env' = { vars = M.add arm.bind b env.vars; owned = b :: env.owned } in
+    if tail then tail_expr g fc env' arm.body
+    else begin
+      let v = expr g fc env' arm.body in
+      emit fc "pn_drop(%s);" b;
+      emit fc "%s = %s;" r v;
+      if brk then emit fc "break;"
+    end
+  in
+  let indented f = fc.ind <- fc.ind + 1; f (); fc.ind <- fc.ind - 1 in
+  let find t = List.find_opt (fun a -> a.tag = t) arms in
+  let builtin =
+    List.for_all
+      (fun (a : arm) -> (a.tag = tag1 || a.tag = tag2) && a.name = Prelude.name_of_tag a.tag)
+      arms
+  in
+  (match (builtin, arms, find tag1, find tag2) with
+   | true, [ _; _ ], Some u, Some d ->
+       emit fc "if (%s) {" cond;
+       indented (fun () -> arm_body ~brk:false u);
+       emit fc "} else {";
+       indented (fun () -> arm_body ~brk:false d);
+       emit fc "}"
+   | _ ->
+       let label =
+         if builtin then (fun (a : arm) -> tag_label a.tag)
+         else member_labels g arms
+       in
+       emit fc "switch (%s) {" tag_expr;
+       List.iter
+         (fun arm ->
+           emit fc "case %s: {" (label arm);
+           indented (fun () -> arm_body ~brk:true arm);
+           emit fc "}")
+         arms;
+       emit fc "default: pn_fail(\"合う枝がありません\");";
+       emit fc "}");
   if tail then begin
     emit fc "unreachable();";
     ""
@@ -272,6 +398,7 @@ and closure g fc env ~self ~param ~body : string =
 (* ---- プログラム全体 ---- *)
 
 let generate ~(source : string) (defs : def list) : string =
+  Hashtbl.reset seen_enums;
   let g =
     {
       uid = 0;
@@ -279,6 +406,7 @@ let generate ~(source : string) (defs : def list) : string =
       const_decls = Buffer.create 256;
       const_inits = Buffer.create 256;
       protos = Buffer.create 256;
+      members = Buffer.create 256;
       fns = Buffer.create 4096;
       globals = [];
     }
@@ -290,7 +418,8 @@ let generate ~(source : string) (defs : def list) : string =
     (fun i d ->
       let tv = expr g init empty d.value in
       let gname = Printf.sprintf "g%d" i in
-      let label = String.map (fun c -> match c with 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> c | _ -> '_') d.name in
+      (* コメントの中なので、名前はそのまま書ける(UTF-8 も)。コメントを閉じる字だけ避ける *)
+      let label = String.map (function '*' | '/' -> '_' | c -> c) d.name in
       Buffer.add_string global_decls (Printf.sprintf "static pn_val %s; /* %s */\n" gname label);
       emit init "%s = %s;" gname tv;
       g.globals <- (d.name, gname) :: g.globals)
@@ -305,9 +434,22 @@ let generate ~(source : string) (defs : def list) : string =
   add (Printf.sprintf "/* sara2c が %s から生成した ISO C23 のコード */\n" source);
   add "/* ビルド: cc -std=c2x -O2 prog.c -o prog */\n\n";
   add Runtime.header;
+  (* 1 番目と 2 番目の構成子の名前(標準が決める)。別名(標準が付けたもの)も同じ値の名前にする *)
+  add (Printf.sprintf "\n/* 1 番目と 2 番目の構成子(%s と %s)の名前 */\nenum : uint8_t { %s = PN_TAG_1, %s = PN_TAG_2 };\n"
+         (Prelude.name_of_tag tag1) (Prelude.name_of_tag tag2) (upper_label tag1) (upper_label tag2));
+  (let alias t =
+     match tag_label t with l when l = upper_label t -> None | l -> Some (l, upper_label t)
+   in
+   match List.filter_map alias [ tag1; tag2 ] with
+   | [] -> ()
+   | xs ->
+       add (Printf.sprintf "enum : uint8_t { %s };\n"
+              (String.concat ", " (List.map (fun (a, u) -> a ^ " = " ^ u) xs))));
   add "\n/* ---- 定数と大域変数 ---- */\n";
   Buffer.add_buffer b g.const_decls;
   Buffer.add_buffer b global_decls;
+  add "\n/* ---- rec の組の仲間の番号 ---- */\n";
+  Buffer.add_buffer b g.members;
   add "\n/* ---- 関数 ---- */\n";
   Buffer.add_buffer b g.protos;
   add "\n";
@@ -321,7 +463,17 @@ let generate ~(source : string) (defs : def list) : string =
   add "static void sara_cleanup(void) {\n";
   List.iteri (fun i _ -> add (Printf.sprintf "  pn_drop(g%d);\n" i)) defs;
   add "}\n\n";
-  add "int main(void) {\n";
+  add "/* ---- 構成子の名前の表(和ごと。0 番目は使わない) ---- */\n";
+  List.iteri
+    (fun i sum ->
+      add (Printf.sprintf "static const char *const pn_names_%d[] = { nullptr%s };\n" (i + 1)
+             (String.concat ""
+                (List.map (fun (c : Prelude.ctor) -> ", " ^ c_string c.cname) (Prelude.members sum)))))
+    (Prelude.sums ());
+  add "\nint main(void) {\n";
+  (* 構成子の名前の表(pn_show が使う): 和ごとに、タグ(1 始まり)で引く *)
+  List.iteri (fun i _ -> add (Printf.sprintf "  pn_sum_names[%d] = pn_names_%d;\n" (i + 1) (i + 1)))
+    (Prelude.sums ());
   add "  pn_init();\n  sara_consts();\n  sara_init();\n";
   add (Printf.sprintf "  fputs(\"main = \", stdout);\n  pn_show(stdout, %s);\n  fputc('\\n', stdout);\n"
          main_global);

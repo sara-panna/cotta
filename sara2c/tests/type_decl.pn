@@ -1,0 +1,17 @@
+(* type で宣言した和。構成子のタグは、その和の中の位置(1 始まり)。和ごとに 1 から振り直す。
+   Circle はタグ 1 で、Up と同じだが、Up (先頭 | 残り) のリストとは別物として表示される。
+   別名は、定義が構成子の名前だけのとき。 *)
+type 色 := Red +| Green +| Blue;
+type 形 A := Circle A +| Square A;
+緑 := 色.Green;
+
+rec 名前 : 色 => Str;
+名前 := _ -> { Red |-> "赤" ; Green |-> "緑" ; Blue |-> "青" };
+
+rec 面積 : 形 => Int;
+面積 := _ -> { Circle(r) |-> r * r * 3 ; Square(s) |-> s * s };
+
+main := ( () -> 色.Red -> 名前 | () -> 緑 -> 名前 | () -> 色.Blue -> 名前
+        | 5 -> 形.Circle -> 面積 | 5 -> 形.Square -> 面積
+        | () -> 色.Green | 7 -> 形.Circle | 2 -> 二択.Up | 2 -> 二択.Down
+        | (1 | <>) -> 形.Circle | <(1 | <>) -> 形.Circle, 3 -> 形.Square> );
