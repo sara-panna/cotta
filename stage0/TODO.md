@@ -232,7 +232,7 @@ REPL とファイル実行ができる。これを、sara そのもので書き�
      map、fold_left、fold_right は prelude.sara に rec の定義として書いた。rec の付いた標準の定義は展開せず、使うものだけを Core に足す
      (--core の表示では書かない)。fold_left は `fold_left 初期値 一歩`、一歩の束は `(h | r)`。fold_right は `( 一歩 | 空のとき )`。
      fold_right の腕の引数の型を決めるため、ccheck.ml の check で、束の期待する型を成分ごとに渡すようにした。
-     まだ: saralib-std の core/check.sara にはこの規則がないので、fold_right を使うプログラムは検査の差分テストを飛ばす(fold_right と f"…" を一緒に使うテストだけ)。
+     まだ: saralib-std の core/check.sara にはこの規則がないので、fold_right を使うプログラムは検査の差分テストを飛ばす(checkdata.ml)。
      まだ: fold_right の腕に遅延箱 `[ 0 ]` を渡せるか(sara-lang の open-issues.md)。
      済(2026-12-11): fn [ ] を引数に渡すときはカッコで包む(map (fn [ … ]))。カッコなしはエラー。show.ml もカッコを付けて書く。
      sara2typst はいまも 1次元の `*[ ]` `/[ ]` `\[ ]` を読んで屋根に組んでいる。名前から屋根に組むように直す。
