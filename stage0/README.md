@@ -1,6 +1,6 @@
 # stage0(sara)
 
-OCaml 製の sara の最小処理系(字句・構文 → Core 展開 → 評価)。`pn-stage0.zip` から取り込み。
+OCaml 製の sara の最小処理系(字句・構文 → Core 展開 → 評価)。
 
 - `core.ml`: Core(最小コア)の型、S式表示(機械で比べる用)、評価器
 - `show.ml`: Core を sara の順で見せる(`isara --core`)

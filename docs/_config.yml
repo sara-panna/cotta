@@ -1,0 +1,12 @@
+# GitHub Pages (publish from docs/). Not published yet.
+title: cotta
+lang: ja
+url: https://sara-panna.github.io
+baseurl: /cotta
+theme: jekyll-theme-minimal
+plugins:
+  - jekyll-optional-front-matter
+  - jekyll-relative-links
+relative_links:
+  enabled: true
+  collections: false
