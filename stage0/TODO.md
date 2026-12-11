@@ -223,6 +223,7 @@ REPL とファイル実行ができる。これを、sara そのもので書き�
      まだ: 書かない定義の「f x は結果がまだ関数のときだけ」(仕様にあるが、まだ確かめていない)。
    - まだ(2026-12-11): 1次元の map と畳み込みは名前の関数(map、foldl、foldr)にした。stage0 の標準にはまだない。
      sara2typst はいまも 1次元の `*[ ]` `/[ ]` `\[ ]` を読んで屋根に組んでいる。名前から屋根に組むように直す。
+     foldl と foldr の形(一歩の束の並び、引数の順、foldr を分岐の形にするか)は未決。sara-lang の docs/open-issues.md。
 2. tsubaki2sara: nyanrus/tsubaki(Julia に似た言語)のプログラムを sara に変換して、std.lang の対応づけ(Alignment)の実力を見る。
 3. ほかの言語へ(下)。
 
