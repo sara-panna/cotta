@@ -991,6 +991,25 @@ and lower_t scope input line = function
         | Name (v, _) when Names.mem v scope -> List.assoc_opt v !arg_types
         | _ -> None
       in
+      (* eachLane f は、束の成分の数がわかるときだけ展開できる。数は、手前の束の式か、次の段の (x | y) |-> から知る *)
+      let arr = Array.of_list stages in
+      let width_of = function Pair es when List.length es >= 2 -> Some (List.length es) | _ -> None in
+      let lane_width = Array.make (n + 1) None in
+      lane_width.(0) <- width_of head;
+      Array.iteri
+        (fun k (s, _) ->
+          let i = k + 1 in
+          lane_width.(i) <-
+            (match s with
+             | Apply (Name ("eachLane", _), _) when not (Names.mem "eachLane" scope) ->
+                 (match lane_width.(i - 1) with
+                  | Some w -> Some w
+                  | None ->
+                      (match if i < n then Some (fst arr.(i)) else None with
+                       | Some (Recv (names, _, _)) when List.length names >= 2 -> Some (List.length names)
+                       | _ -> None))
+             | s -> width_of s))
+        arr;
       let _, v =
         List.fold_left
           (fun (i, value) (s, l) ->
@@ -999,7 +1018,21 @@ and lower_t scope input line = function
             let old = !flow in
             flow := (if i = 1 then head_type else None);
             let r =
-              try with_exp (if i = n then exp else None) (fun () -> stage scope x l s)
+              try
+                match s with
+                | Apply (Name ("eachLane", l2), f) when not (Names.mem "eachLane" scope) ->
+                    (* eachLane f: 束の各レーンに f をかける。(a | b | c) -> eachLane f は (a -> f | b -> f | c -> f) *)
+                    let w =
+                      match lane_width.(i) with
+                      | Some w -> w
+                      | None ->
+                          error l2 ("eachLane は、束の成分の数がわかるところで使います。"
+                                    ^ "(a | b) -> eachLane f のように束に続けるか、eachLane f -> (x | y) |-> のように受けます")
+                    in
+                    (* f はレーンごとに書く(その場で呼ぶ fn なら、引数の型がレーンの型から決まる) *)
+                    let xs = List.init w (fun _ -> fresh "x") in
+                    Open (xs, Var x, Tuple (List.map (fun xi -> App (with_exp None (fun () -> lower scope input l f), Var xi)) xs))
+                | _ -> with_exp (if i = n then exp else None) (fun () -> stage scope x l s)
               with ex -> flow := old; raise ex
             in
             flow := old;

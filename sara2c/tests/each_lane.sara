@@ -1,0 +1,11 @@
+(* 出力: main = ("yes" | "no" | (2 | 4 | 6) | (2 | 4) | (2 | 3)) *)
+(* eachLane f は、束の各レーンに f をかける(リストの map とは別の名前) *)
+digit : Char => Str;
+digit := _ -> c |-> (c | '0' | '9') -> eachLane codePoint -> (x | lo | hi) |-> {
+  (x < lo)? -> "no" ;
+  (hi < x)? -> "no" ;
+  else -> "yes"
+};
+twice : Int => Int;
+twice := _ -> _ * 2;
+main := ('5' -> digit | 'a' -> digit | (1 | 2 | 3) -> eachLane twice | ("a" | "bc") -> eachLane lenBytes -> eachLane twice | (1 | 2) -> eachLane (fn [ _ + 1 ]));
