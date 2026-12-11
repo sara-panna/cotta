@@ -702,6 +702,12 @@ let program (toks : (token * int) array) : item list =
             (* 型の引数は読み飛ばす *)
             while peek st <> SYM ":=" && peek st <> EOF do advance st done;
             expect st ":=";
+            if peek st = SYM "(" then begin
+              (* 束の別名: type 名前 引数… := ( 欄: 型 | … );。構成子は作らない。
+                 中身の型は types.ml が読む。ここでは ; まで読み飛ばす *)
+              while peek st <> SYM ";" && peek st <> EOF do advance st done;
+              Type (sum, [])
+            end else
             (* 構成子は上から順に。各構成子の先頭の名前だけを使い、引数の型は読み飛ばす *)
             let rec ctors acc =
               let c = name st in

@@ -297,6 +297,31 @@ let sig_var w =
 (* シグネチャを読むあいだだけ、一番右の [ データ => 結果 ] を受ける *)
 let allow_bracket = ref false
 
+(* 束の別名: type 名前 引数… := ( 欄: 型 | … );。名前 → (引数, 中身の型)。
+   型の言葉を読むときに、名前をその場で中身に開く(別名どうしの区別は持たない) *)
+let aliases : (string, string list * ty) Hashtbl.t = Hashtbl.create 8
+
+let rec subst_gen tbl t =
+  match t with
+  | TGen n -> (match List.assoc_opt n tbl with Some u -> u | None -> t)
+  | TCon (n, xs) -> TCon (n, List.map (subst_gen tbl) xs)
+  | TList x -> TList (subst_gen tbl x)
+  | TFun (a, b) -> TFun (subst_gen tbl a, subst_gen tbl b)
+  | TSum (a, b) -> TSum (subst_gen tbl a, subst_gen tbl b)
+  | TTup l -> TTup (List.map (fun (l, x) -> (l, subst_gen tbl x)) l)
+  | TLane l -> TLane (List.map (subst_gen tbl) l)
+  | TVar _ -> t
+
+(* 名前が束の別名なら、引数を当てはめた中身にする。引数を書かないところは、わからない型にする *)
+let expand_alias n args =
+  match Hashtbl.find_opt aliases n with
+  | None -> if args = [] then TCon (n, []) else TCon (n, args)
+  | Some (params, body) ->
+    if List.length args > List.length params then
+      raise (Parse (n ^ " の引数が多すぎます(" ^ string_of_int (List.length params) ^ " つまで)"));
+    let tbl = List.mapi (fun i p -> (p, match List.nth_opt args i with Some a -> a | None -> fresh ())) params in
+    subst_gen tbl body
+
 let rec ty_fun st =
   let a = ty_sum st in
   if is_p st "=>" then (advance st; TFun (a, ty_fun st)) else a
@@ -344,7 +369,7 @@ and ty_app st =
     let inner =
       if rest = "" then ty_post st
       else begin
-        let a = ref (if st.is_var rest then TGen rest else TCon (rest, [])) in
+        let a = ref (if st.is_var rest then TGen rest else expand_alias rest []) in
         while is_p st "*" do advance st; a := TList !a done;
         !a
       end
@@ -358,11 +383,13 @@ and ty_app st =
     while (match peek st with Some { k = Word; _ } -> true | Some { k = Punct; s = "("; _ } -> true | _ -> false) do
       args := ty_post st :: !args
     done;
-    if !args = [] then head else TCon (n, List.rev !args)
+    expand_alias n (List.rev !args)
   | _ -> head
 
 and ty_post st =
   let a = ref (ty_atom st) in
+  (* A* の A が束の別名なら、ここで開く(引数の付く形は ty_app で開く) *)
+  (match !a with TCon (n, []) when is_p st "*" -> a := expand_alias n [] | _ -> ());
   while is_p st "*" do advance st; a := TList !a done;
   !a
 
@@ -459,7 +486,15 @@ let read_decl env (toks : tok array) : env =
     in
     let params, body = split_params [] rest in
     let body = Array.of_list body in
-    if Array.length body = 0 || (body.(0).k = Punct && body.(0).s = "(") then env  (* 束の別名は、名前だけの型として扱う *)
+    if Array.length body = 0 then env
+    else if body.(0).k = Punct && body.(0).s = "(" then begin
+      (* 束の別名。中身を読んで、表に入れる *)
+      let st = { toks = body; pos = 0; is_var = (fun w -> List.mem w params) } in
+      let t = ty_fun st in
+      if st.pos < Array.length body then raise (Parse "束の別名の後ろに、余分なものがあります");
+      Hashtbl.replace aliases name (params, t);
+      env
+    end
     else begin
       let result =
         match name, params with

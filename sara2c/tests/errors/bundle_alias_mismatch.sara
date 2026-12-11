@@ -1,0 +1,5 @@
+(* 期待: コンパイルエラー: 4行目: 値: 型が合いません: Int と Str *)
+type SpanItem A := ( span: Int* | value: A );
+値 : SpanItem Str => Int;
+値 := _ -> _.2;
+main := ( <> | "今日" ) -> 値;
