@@ -1,0 +1,3 @@
+(* 出力: main = (Up 'A' | Up 'あ' | Down () | Down () | "あ" | "xy😀") *)
+(* fromCodePoint? は番号から Char(サロゲートと範囲の外は Down)、toStr は Char を 1 字の Str に *)
+main := (65 -> fromCodePoint? | 12354 -> fromCodePoint? | 55296 -> fromCodePoint? | 1114112 -> fromCodePoint? | 'あ' -> toStr | <"x", 'y' -> toStr, '😀' -> toStr> -> concat);

@@ -257,7 +257,7 @@ let rec expr g fc env (e : core) : string =
       let t = fresh g "t" in
       emit fc "pn_val %s = %s(%s, %s);" t (prim_fn p) ta tb;
       t
-  | Prim ((Concat | CodePoint | LenBytes) as p, [ a ]) ->
+  | Prim ((Concat | CodePoint | LenBytes | ToStr) as p, [ a ]) ->
       let ta = expr g fc env a in
       let t = fresh g "t" in
       emit fc "pn_val %s = %s(%s);" t (prim_fn p) ta;
@@ -444,6 +444,11 @@ and guard g fc env ~tail (arms : garm list) e : string =
             emit fc "pn_val %s = pn_slice_span(%s, %s);" sl ts tsp;
             emit fc "bool %s = %s != nullptr;" c sl;
             (a, c, Some sl)
+        | FromCodePoint, [ tn ] ->
+            let ch = fresh g "ch" in
+            emit fc "pn_val %s = pn_from_code_point(%s);" ch tn;
+            emit fc "bool %s = %s != nullptr;" c ch;
+            (a, c, Some ch)
         | _ -> error ("テストの引数の数が合いません: " ^ test_name a.test))
       (split arms ts)
   in
@@ -468,7 +473,7 @@ and guard g fc env ~tail (arms : garm list) e : string =
       (fun (a, _, tx) ->
         match tx with
         | Some t when Some t <> keep ->
-            if a.test = SliceSpan then emit fc "if (%s) pn_drop(%s);" t t else emit fc "pn_drop(%s);" t
+            if a.test = SliceSpan || a.test = FromCodePoint then emit fc "if (%s) pn_drop(%s);" t t else emit fc "pn_drop(%s);" t
         | _ -> ())
       tested
   in
@@ -479,7 +484,7 @@ and guard g fc env ~tail (arms : garm list) e : string =
           drop_others tx;
           match tx with
           | None -> finish { env with vars = M.add a.gbind "pn_unit" env.vars } [] a.gbody
-          | Some tx when a.test = SliceSpan ->
+          | Some tx when a.test = SliceSpan || a.test = FromCodePoint ->
               finish { env with vars = M.add a.gbind tx env.vars; owned = tx :: env.owned } [ tx ] a.gbody
           | Some tx when a.test = UnconsScalar ->
               let b = fresh g "b" in

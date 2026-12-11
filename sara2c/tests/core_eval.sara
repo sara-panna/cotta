@@ -31,13 +31,14 @@ type Arm := Arm (Int | Int | Str | Core);
 (* Switch の else。ないときは、合う枝がなければ止まる *)
 type Fallback := Stop +| Fall (Str | Core);
 
-(* Concat は Str* をつなぐ。CodePoint は Char の番号、LenBytes は Str の UTF-8 のバイト数 *)
-type Prim := Add +| Sub +| Mul +| Div +| Mod +| Cons +| Concat +| CodePoint +| LenBytes;
+(* Concat は Str* をつなぐ。CodePoint は Char の番号、LenBytes は Str の UTF-8 のバイト数、ToStr は Char を 1 字の Str にする *)
+type Prim := Add +| Sub +| Mul +| Div +| Mod +| Cons +| Concat +| CodePoint +| LenBytes +| ToStr;
 
 (* Guard の腕: テスト、その引数、成り立ったときに受け取るものの名前、本体。
    腕は並列で、順番はない *)
-(* UnconsScalar は Str の先頭の 1 字(Char)と残り、SliceSpan は (Str | (start | end)) のバイトの区間を切り出す *)
-type Test := Eq +| Lt +| Uncons +| UnconsScalar +| SliceSpan;
+(* UnconsScalar は Str の先頭の 1 字(Char)と残り、SliceSpan は (Str | (start | end)) のバイトの区間を切り出す、
+   FromCodePoint は番号の Char(サロゲートと範囲の外は成り立たない) *)
+type Test := Eq +| Lt +| Uncons +| UnconsScalar +| SliceSpan +| FromCodePoint;
 type GArm := GArm (Test | Core* | Str | Core);
 
 (* プログラムは、定義の組の列。Rec の組の定義は、たがいに(自分も)名前で呼べる *)
@@ -146,10 +147,10 @@ two := _ -> (:)? -> {
 
 primName : Prim => Str;
 primName := _ -> { Add |-> "add" ; Sub |-> "sub" ; Mul |-> "mul" ; Div |-> "div" ; Mod |-> "mod" ; Cons |-> "cons"
-                    ; Concat |-> "concat" ; CodePoint |-> "codePoint" ; LenBytes |-> "lenBytes" };
+                    ; Concat |-> "concat" ; CodePoint |-> "codePoint" ; LenBytes |-> "lenBytes" ; ToStr |-> "toStr" };
 
 testName : Test => Str;
-testName := _ -> { Eq |-> "eq" ; Lt |-> "lt" ; Uncons |-> "uncons" ; UnconsScalar |-> "unconsScalar" ; SliceSpan |-> "sliceSpan" };
+testName := _ -> { Eq |-> "eq" ; Lt |-> "lt" ; Uncons |-> "uncons" ; UnconsScalar |-> "unconsScalar" ; SliceSpan |-> "sliceSpan" ; FromCodePoint |-> "fromCodePoint" };
 
 (* ---- 演算 ---- *)
 
@@ -252,6 +253,10 @@ concatValue? := _ -> { VList(xs) |-> xs -> strsOf? ->? joined ; else |-> "concat
 codePointOf? : Value => u'Value +| d'Fault;
 codePointOf? := _ -> { VChar(c) |-> c -> Value.VInt -> inU ; else |-> "codePoint" -> Fault.BadArgs -> fault };
 
+toStrOf? : Value => u'Value +| d'Fault;
+toStrOf? := _ -> { VChar(c) |-> c -> fromCodePoint? -> { Up(ch) |-> ch -> toStr -> Value.VStr -> inU ; Down |-> "toStr" -> Fault.BadArgs -> fault } ;
+                   else |-> "toStr" -> Fault.BadArgs -> fault };
+
 lenBytesOf? : Value => u'Value +| d'Fault;
 lenBytesOf? := _ -> { VStr(s) |-> s -> lenBytes -> Value.VInt -> inU ; else |-> "lenBytes" -> Fault.BadArgs -> fault };
 
@@ -261,6 +266,7 @@ prim? op := _ -> vs |-> op -> {
   Concat |-> vs -> one -> { Up(v) |-> v -> concatValue? ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
   CodePoint |-> vs -> one -> { Up(v) |-> v -> codePointOf? ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
   LenBytes |-> vs -> one -> { Up(v) |-> v -> lenBytesOf? ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
+  ToStr |-> vs -> one -> { Up(v) |-> v -> toStrOf? ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
   else |-> vs -> two -> { Up(p) |-> p -> ints? op ; Down |-> op -> primName -> Fault.BadArgs -> fault }
 };
 
@@ -377,13 +383,21 @@ sliceOf? := _ -> (x | y) |-> x -> {
   else |-> () -> Test.SliceSpan -> badTest
 };
 
+(* 番号の Char。サロゲートと範囲の外は、成り立たない *)
+charOf? : Value => u'Hit +| d'Fault;
+charOf? := _ -> {
+  VInt(n) |-> n -> fromCodePoint? -> { Up(c) |-> c -> codePoint -> Value.VChar -> Hit.Holds -> inU ; Down |-> () -> Hit.Fails -> inU } ;
+  else |-> () -> Test.FromCodePoint -> badTest
+};
+
 test? : Test => Value* => u'Hit +| d'Fault;
 test? t := _ -> vs |-> t -> {
   Eq |-> vs -> two -> { Up(x | y) |-> y -> equal? x ->? holdsIf ; Down |-> t -> badTest } ;
   Lt |-> vs -> two -> { Up(p) |-> p -> less? ; Down |-> t -> badTest } ;
   Uncons |-> vs -> unconsList? ;
   UnconsScalar |-> vs -> one -> { Up(v) |-> v -> scalarOf? ; Down |-> t -> badTest } ;
-  SliceSpan |-> vs -> two -> { Up(p) |-> p -> sliceOf? ; Down |-> t -> badTest }
+  SliceSpan |-> vs -> two -> { Up(p) |-> p -> sliceOf? ; Down |-> t -> badTest } ;
+  FromCodePoint |-> vs -> one -> { Up(v) |-> v -> charOf? ; Down |-> t -> badTest }
 };
 
 (* ---- 本体 ---- *)

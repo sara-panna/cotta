@@ -202,6 +202,7 @@ let rec gather sc e : ty * item list =
       (TList th, ih @ check sc t (TList th))
   | Prim (Concat, [ a ]) -> (str, check sc a (TList str))
   | Prim (CodePoint, [ a ]) -> (int, check sc a chr)
+  | Prim (ToStr, [ a ]) -> (str, check sc a chr)
   | Prim (LenBytes, [ a ]) -> (int, check sc a str)
   | Prim (_, xs) -> let _, is = gather_all sc xs in (fresh (), is)
   | Switch (s, arms, fb) ->
@@ -262,6 +263,7 @@ and bind_of sc test args =
       let el = fresh () in
       (TTup [ (None, el); (None, TList el) ], check sc xs (TList el))
   | UnconsScalar, [ s ] -> (TTup [ (None, chr); (None, str) ], check sc s str)
+  | FromCodePoint, [ n ] -> (chr, check sc n int)
   | SliceSpan, [ s; sp ] -> (str, check sc s str @ check sc sp (TTup [ (None, int); (None, int) ]))
   | (Eq | Lt), [ a; b ] ->
       let ta, ia = gather sc a in

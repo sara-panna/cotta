@@ -921,14 +921,16 @@ and lower_t scope input line = function
       let x = fresh "x" in
       Lam (x, Inject (c.Prelude.csumid, c.Prelude.ctag, Var x))
   | Name ("concat", _) when not (Names.mem "concat" scope) -> lower scope input line ConcatFn
-  | Name (("codePoint" | "lenBytes") as f, _) when not (Names.mem f scope) ->
-      (* codePoint : Char => Int、lenBytes : Str => Int(Core の演算) *)
+  | Name (("codePoint" | "lenBytes" | "toStr") as f, _) when not (Names.mem f scope) ->
+      (* codePoint : Char => Int、lenBytes : Str => Int、toStr : Char => Str(Core の演算) *)
       let x = fresh "x" in
-      Lam (x, Prim ((if f = "codePoint" then CodePoint else LenBytes), [ Var x ]))
-  | Name ("unconsScalar?", _) when not (Names.mem "unconsScalar?" scope) ->
-      (* unconsScalar? : Str => u'(Char | Str) +| d'()。先頭の 1 字と残り *)
+      Lam (x, Prim ((match f with "codePoint" -> CodePoint | "lenBytes" -> LenBytes | _ -> ToStr), [ Var x ]))
+  | Name (("unconsScalar?" | "fromCodePoint?") as f, _) when not (Names.mem f scope) ->
+      (* unconsScalar? : Str => u'(Char | Str) +| d'()。先頭の 1 字と残り。
+         fromCodePoint? : Int => u'Char +| d'()。番号の Char(サロゲートと範囲の外は Down) *)
       let x = fresh "x" and p = fresh "p" in
-      Lam (x, Guard ([ { test = UnconsScalar; args = [ Var x ]; gbind = p; gbody = Inject (sum1, tag1, Var p) } ],
+      let test = if f = "unconsScalar?" then UnconsScalar else FromCodePoint in
+      Lam (x, Guard ([ { test; args = [ Var x ]; gbind = p; gbody = Inject (sum1, tag1, Var p) } ],
                      Inject (sum1, tag2, Tuple [])))
   | Name ("sliceSpan?", _) when not (Names.mem "sliceSpan?" scope) ->
       (* sliceSpan? : (Str | Span) => u'Str +| d'()。Span はバイトの半開区間で、両端が字の境目でなければ Down *)
@@ -1121,14 +1123,19 @@ and stage scope x line = function
       let yes = with_exp None (fun () -> lower scope None l yes)
       and no = with_exp None (fun () -> lower scope None l no) in
       Guard ([ { test = Uncons; args = [ Var x ]; gbind = p; gbody = App (yes, Var p) } ], App (no, Tuple []))
-  | Apply (Name (("unconsScalar" | "sliceSpan") as f, l), Pair [ (Box (true, _, _) as yes); (Box (true, _, _) as no) ])
+  | Apply (Name (("unconsScalar" | "sliceSpan" | "fromCodePoint") as f, l), Pair [ (Box (true, _, _) as yes); (Box (true, _, _) as no) ])
     when not (Names.mem f scope) ->
       (* s -> unconsScalar ( fn [ (c | rest) |-> … ] | fn [ () |-> … ] ) と
          (s | span) -> sliceSpan ( fn [ t |-> … ] | fn [ () |-> … ] ): Str に聞くテスト(Core を書き出した形) *)
       let p = fresh "p" in
       let yes = with_exp None (fun () -> lower scope None l yes)
       and no = with_exp None (fun () -> lower scope None l no) in
-      let test, args = if f = "unconsScalar" then (UnconsScalar, [ Var x ]) else (SliceSpan, [ Proj (1, Var x); Proj (2, Var x) ]) in
+      let test, args =
+        match f with
+        | "unconsScalar" -> (UnconsScalar, [ Var x ])
+        | "fromCodePoint" -> (FromCodePoint, [ Var x ])
+        | _ -> (SliceSpan, [ Proj (1, Var x); Proj (2, Var x) ])
+      in
       Guard ([ { test; args; gbind = p; gbody = App (yes, Var p) } ], App (no, Tuple []))
   | Cond (test, l) ->
       if not (uses_input test) then error l ("条件の中で _ を使っていません。x -> (_ = 0)? のように調べる値を流すか、"

@@ -86,11 +86,12 @@ let op = function
   | Cons -> "(:)"
   | Concat -> "concat"
   | CodePoint -> "codePoint"
+  | ToStr -> "toStr"
   | LenBytes -> "lenBytes"
 
 let test_op = function
   | Eq -> "=" | Lt -> "<" | Uncons -> "uncons"
-  | UnconsScalar -> "unconsScalar" | SliceSpan -> "sliceSpan"
+  | UnconsScalar -> "unconsScalar" | SliceSpan -> "sliceSpan" | FromCodePoint -> "fromCodePoint"
 
 (* ---- 式のかたち ---- *)
 
@@ -193,8 +194,8 @@ let uncons_view = function
   | Guard ([ { test = Uncons; args = [ xs ]; gbind; gbody } ], e) ->
       Some (App (App (Var "uncons", Tuple [ Lam (gbind, gbody); Lam ("()", e) ]), xs))
   (* Str に聞くテストも同じ書き方: s -> unconsScalar ( … | … )、(s | span) -> sliceSpan ( … | … ) *)
-  | Guard ([ { test = UnconsScalar; args = [ s ]; gbind; gbody } ], e) ->
-      Some (App (App (Var "unconsScalar", Tuple [ Lam (gbind, gbody); Lam ("()", e) ]), s))
+  | Guard ([ { test = (UnconsScalar | FromCodePoint) as t; args = [ s ]; gbind; gbody } ], e) ->
+      Some (App (App (Var (if t = UnconsScalar then "unconsScalar" else "fromCodePoint"), Tuple [ Lam (gbind, gbody); Lam ("()", e) ]), s))
   | Guard ([ { test = SliceSpan; args = [ s; sp ]; gbind; gbody } ], e) ->
       Some (App (App (Var "sliceSpan", Tuple [ Lam (gbind, gbody); Lam ("()", e) ]), Tuple [ s; sp ]))
   | _ -> None

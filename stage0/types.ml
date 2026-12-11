@@ -656,6 +656,8 @@ concat        : Str* => Str;
 join          : Str => Str* => Str;
 lenBytes      : Str => Int;
 codePoint     : Char => Int;
+fromCodePoint? : Int => u'Char +| d'();
+toStr         : Char => Str;
 sliceSpan?    : (Str | ( start: Int | end: Int )) => u'Str +| d'();
 unconsScalar? : Str => u'(Char | Str) +| d'();
 uncons?       : Str => u'(Str | Str) +| d'();

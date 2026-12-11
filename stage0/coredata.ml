@@ -33,10 +33,10 @@ let bare t c = ctor t c "()"
 
 let prim_ctor = function
   | Add -> "Add" | Sub -> "Sub" | Mul -> "Mul" | Div -> "Div" | Mod -> "Mod" | Cons -> "Cons"
-  | Concat -> "Concat" | CodePoint -> "CodePoint" | LenBytes -> "LenBytes"
+  | Concat -> "Concat" | CodePoint -> "CodePoint" | LenBytes -> "LenBytes" | ToStr -> "ToStr"
 
 let test_ctor = function
-  | Eq -> "Eq" | Lt -> "Lt" | Uncons -> "Uncons" | UnconsScalar -> "UnconsScalar" | SliceSpan -> "SliceSpan"
+  | Eq -> "Eq" | Lt -> "Lt" | Uncons -> "Uncons" | UnconsScalar -> "UnconsScalar" | SliceSpan -> "SliceSpan" | FromCodePoint -> "FromCodePoint"
 
 let rec core = function
   | Var x -> ctor "Core" "CVar" (str x)

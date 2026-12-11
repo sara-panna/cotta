@@ -31,11 +31,13 @@ type prim =
   | Concat             (* concat: Str* を 1 つの Str につなぐ(f"…" の展開先) *)
   | CodePoint          (* codePoint: Char の番号(Unicode のスカラ値)。Char の大小は、これで番号にしてから比べる *)
   | LenBytes           (* lenBytes: Str の UTF-8 のバイト数 *)
+  | ToStr              (* toStr: Char を 1 字の Str にする *)
 
 (* テスト。腕が受け取るもの: Eq と Lt は ()、Uncons は (先頭 | 残り)、
-   UnconsScalar は Str の (先頭の Char | 残りの Str)、SliceSpan は切り出した Str。
+   UnconsScalar は Str の (先頭の Char | 残りの Str)、SliceSpan は切り出した Str、
+   FromCodePoint は番号の Char(サロゲートと範囲の外は成り立たない)。
    Str を読む操作のうち、Str の決まり(正しい UTF-8)を壊しうるものだけを Core が持つ(2026-12-11 に決めた線) *)
-type test = Eq | Lt | Uncons | UnconsScalar | SliceSpan
+type test = Eq | Lt | Uncons | UnconsScalar | SliceSpan | FromCodePoint
 
 type core =
   | Var of string
@@ -81,10 +83,11 @@ let prim_name = function
   | Concat -> "concat"
   | CodePoint -> "codePoint"
   | LenBytes -> "lenBytes"
+  | ToStr -> "toStr"
 
 let test_name = function
   | Eq -> "eq" | Lt -> "lt" | Uncons -> "uncons"
-  | UnconsScalar -> "unconsScalar" | SliceSpan -> "sliceSpan"
+  | UnconsScalar -> "unconsScalar" | SliceSpan -> "sliceSpan" | FromCodePoint -> "fromCodePoint"
 
 (* OCaml の %S は日本語を数字の列にしてしまうので、自分でエスケープする *)
 let quote s =
@@ -232,7 +235,7 @@ let arith p a b =
       else if p = Div then (if b > 0L then Int64.pred q else Int64.succ q)
       else if b > 0L then Int64.add r b
       else Int64.sub r b
-  | Cons | Concat | CodePoint | LenBytes -> fail "算術ではありません"
+  | Cons | Concat | CodePoint | LenBytes | ToStr -> fail "算術ではありません"
 
 (* 構造の等しさ。関数を含まないデータなら、どの型でも比べられる。
    型が違えば(別の和の構成子、Int と Str など)等しくない。関数に当たったら止まる(関数の等しさは決められない)。
@@ -270,6 +273,7 @@ let prim p args =
       VStr (String.concat "" (List.map (function VStr s -> s | _ -> fail "concat はリストの中の Str だけをつなぎます") xs))
   | Concat, _ -> fail "concat は Str のリストを受けます"
   | CodePoint, [ VChar c ] -> VInt (Int64.of_int c)
+  | ToStr, [ VChar c ] -> let b = Buffer.create 4 in Buffer.add_utf_8_uchar b (Uchar.of_int c); VStr (Buffer.contents b)
   | LenBytes, [ VStr s ] -> VInt (Int64.of_int (String.length s))
   | _ -> fail ("演算の引数が合いません: " ^ prim_name p)
 
@@ -282,6 +286,9 @@ let test t args =
   | Uncons, [ VList (h :: t) ] -> Some (VTuple [| h; VList t |])
   | Uncons, [ VList [] ] -> None
   | Uncons, _ -> fail "(:)? はリストにだけ聞けます"
+  | FromCodePoint, [ VInt n ] ->
+      if Int64.compare n 0L >= 0 && Int64.compare n 0x10FFFFL <= 0 && Uchar.is_valid (Int64.to_int n)
+      then Some (VChar (Int64.to_int n)) else None
   | UnconsScalar, [ VStr "" ] -> None
   | UnconsScalar, [ VStr s ] ->
       let d = String.get_utf_8_uchar s 0 in

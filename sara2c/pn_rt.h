@@ -548,6 +548,36 @@ PN_API pn_val pn_codePoint(pn_val c) {
   return pn_int(i);
 }
 
+/* Char を 1 字の Str にする。所有権を受け取る */
+PN_API pn_val pn_toStr(pn_val c) {
+  if (c->kind != PN_CHAR) pn_arg_error("toStr");
+  int64_t v = c->u.i;
+  pn_drop(c);
+  char b[4];
+  uint32_t k;
+  if (v < 0x80) b[0] = (char)v, k = 1;
+  else if (v < 0x800) b[0] = (char)(0xC0 | (v >> 6)), b[1] = (char)(0x80 | (v & 0x3F)), k = 2;
+  else if (v < 0x10000)
+    b[0] = (char)(0xE0 | (v >> 12)), b[1] = (char)(0x80 | ((v >> 6) & 0x3F)), b[2] = (char)(0x80 | (v & 0x3F)), k = 3;
+  else
+    b[0] = (char)(0xF0 | (v >> 18)), b[1] = (char)(0x80 | ((v >> 12) & 0x3F)),
+    b[2] = (char)(0x80 | ((v >> 6) & 0x3F)), b[3] = (char)(0x80 | (v & 0x3F)), k = 4;
+  pn_val s = pn_alloc(PN_STR, k + 1);
+  s->n = k;
+  memcpy((char *)s->f, b, k);
+  ((char *)s->f)[k] = '\0';
+  return s;
+}
+
+/* 番号の Char。サロゲートと範囲の外は nullptr。所有権を受け取る */
+PN_API pn_val pn_from_code_point(pn_val n) {
+  if (n->kind != PN_INT) pn_arg_error("fromCodePoint");
+  int64_t v = n->u.i;
+  pn_drop(n);
+  if (v < 0 || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF)) return nullptr;
+  return pn_char(v);
+}
+
 /* Str の UTF-8 のバイト数。所有権を受け取る */
 PN_API pn_val pn_lenBytes(pn_val s) {
   if (s->kind != PN_STR) pn_arg_error("lenBytes");

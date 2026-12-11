@@ -237,6 +237,7 @@ REPL とファイル実行ができる。これを、sara そのもので書き�
      テスト `unconsScalar? : Str => u'(Char | Str) +| d'()`、`sliceSpan? : (Str | Span) => u'Str +| d'()`(Span はバイトの半開区間、両端は字の切れ目)。
      Char は `=` だけで比べる(決めた形)。順は `c -> codePoint` で Int にして比べる。`<` はエラーで、そう案内する。
      saralib-std の正本(core/types.sara、core_eval.sara、check.sara)も同じものを持ち、差分テストで比べる。テストは char.sara、errors/char_lt.sara。
+     済(2026-12-11): `fromCodePoint? : Int => u'Char +| d'()`(テスト)と `toStr : Char => Str`(演算)を Core に足した(決めた形)。字句の `\u{HEX}` を sara で読むため。テストは char_convert.sara。
      済(2026-12-11): `eachLane f`(束の各レーンに f をかける。名前は決めた形。リストの map とは分ける)。
      Core には足さず、(a | b) -> eachLane f を (a -> f | b -> f) に展開する。成分の数は、手前の束の式か、次の段の (x | y) |-> から知る。
      まだ: シグネチャの型から成分の数を知ること(いまはエラーで案内する)。ラベル付きの束の値 (zero: '0' | …) と、ラベルを残すこと。
