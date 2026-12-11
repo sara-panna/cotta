@@ -215,6 +215,9 @@ REPL とファイル実行ができる。これを、sara そのもので書き�
   深さの上限は run? の引数。core.ml の `max_depth` も ref にして、差分テストは両方 10000 で動かす。飛ばすものはなくなった。
   境目は `depth_edge.sara`(9998 は通り、9999 で止まる)。
   - まだ: `prelude.sara` をさらりの正本にするか。
+- 済(2026-12-11): さらりを読む。決めた形は「std は暗黙、ほかは use」。`SARALIB` の `std/` 直下は use なしで、ほかは `use a.b;`。
+  さらりの名前は後の定義で隠せる(先のものは `%std_list'splitAt` に付け替え)。テストは `sara2c/tests/saralib/`。
+  - まだ: 型の名前と構成子を隠すこと。Core の型(`core_eval.sara` と `check.sara` の両方にある)を `core/types.sara` 1 つにして use すること。
 
 ## 順番(2026-12-10)
 
