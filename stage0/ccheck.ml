@@ -32,6 +32,7 @@ let rec rigid t =
 
 let int = TCon ("Int", [])
 let str = TCon ("Str", [])
+let chr = TCon ("Char", [])
 
 let mismatch a b =
   let ctx = new_names () in
@@ -153,6 +154,7 @@ let rec gather sc e : ty * item list =
             | None -> (fresh (), [ Fail (x ^ " の型が決まりません(関数にはシグネチャが要ります)") ])))
   | Const (Int _) -> (int, [])
   | Const (Str _) -> (str, [])
+  | Const (Char _) -> (chr, [])
   | Let (x, v, k) ->
       let tv, iv = gather sc v in
       let tk, ik = gather (with_local sc x tv) k in
@@ -199,6 +201,8 @@ let rec gather sc e : ty * item list =
       let th, ih = gather sc h in
       (TList th, ih @ check sc t (TList th))
   | Prim (Concat, [ a ]) -> (str, check sc a (TList str))
+  | Prim (CodePoint, [ a ]) -> (int, check sc a chr)
+  | Prim (LenBytes, [ a ]) -> (int, check sc a str)
   | Prim (_, xs) -> let _, is = gather_all sc xs in (fresh (), is)
   | Switch (s, arms, fb) ->
       let ts, is = gather sc s in
@@ -257,6 +261,8 @@ and bind_of sc test args =
   | Uncons, [ xs ] ->
       let el = fresh () in
       (TTup [ (None, el); (None, TList el) ], check sc xs (TList el))
+  | UnconsScalar, [ s ] -> (TTup [ (None, chr); (None, str) ], check sc s str)
+  | SliceSpan, [ s; sp ] -> (str, check sc s str @ check sc sp (TTup [ (None, int); (None, int) ]))
   | (Eq | Lt), [ a; b ] ->
       let ta, ia = gather sc a in
       let tb, ib = gather sc b in
@@ -299,6 +305,8 @@ let step item =
        | _, TVar _ -> raise (Error "比べる値の型が決まりません")
        | Eq, t when has_fun t -> raise (Error "関数は比べられません")
        | Lt, TCon (n, xs) when List.mem n numeric || (n = "Str" && xs = []) -> ()
+       | Lt, TCon ("Char", []) ->
+           raise (Error "Char は < で比べません。順を比べるときは c -> codePoint で Int にします")
        | Lt, t -> raise (Error ("< で比べられるのは Int と Str だけです(" ^ show (new_names ()) t ^ ")"))
        | _ -> ())
   | Shape (ts, sums, ress, arms, need_all) ->

@@ -245,7 +245,10 @@ let tokenize (src : string) : tok array =
                 || (let l = utf8_len (Char.code src.[!i + 1]) in !i + 1 + l < n && src.[!i + 1 + l] = '\'')) then begin
       (* 文字 'a' *)
       incr i;
-      if src.[!i] = '\\' then (incr i; i := !i + utf8_len (Char.code src.[!i]))
+      if src.[!i] = '\\' && !i + 2 < n && src.[!i + 1] = 'u' && src.[!i + 2] = '{' then
+        (* '\u{HEX}' は } まで *)
+        (while !i < n && src.[!i] <> '}' do incr i done; incr i)
+      else if src.[!i] = '\\' then (incr i; i := !i + utf8_len (Char.code src.[!i]))
       else i := !i + utf8_len (Char.code src.[!i]);
       i := min n (!i + 1);
       push Chr st !i (String.sub src st (!i - st))
@@ -652,7 +655,8 @@ fold_right : ( ((A | B) => B) | (() => B) ) => [A* => B];
 concat        : Str* => Str;
 join          : Str => Str* => Str;
 lenBytes      : Str => Int;
-sliceSpan?    : (Str | Span) => u'Str +| d'();
+codePoint     : Char => Int;
+sliceSpan?    : (Str | ( start: Int | end: Int )) => u'Str +| d'();
 unconsScalar? : Str => u'(Char | Str) +| d'();
 uncons?       : Str => u'(Str | Str) +| d'();
 bytes         : Str => Byte*;

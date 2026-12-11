@@ -127,7 +127,7 @@ REPL とファイル実行ができる。これを、sara そのもので書き�
      - 済(2026-12-11): 文字列の `\u{HEX}`(Unicode のスカラ値だけ。サロゲートはエラー)。
      - 済(2026-12-11): `f"…"` は `<…> -> concat` に書きかえる(sara-lang の types-and-stdlib.md、requirements の FR-03)。
        Core に演算 `Concat`(`concat : Str* => Str`)を足した。埋めこめるのは Str だけ。`{{` と `}}` で波括弧そのもの。
-       まだ: saralib-std の正本(core_eval.sara、check.sara)は Concat を知らないので、Concat を使うプログラムは差分テストを飛ばす。
+       済(2026-12-11): saralib-std の正本(core_eval.sara、check.sara)も Concat を知ったので、差分テストで比べる。
        まだ: `concat` を自分で定義すると、表示(show.ml)の `-> concat` が自分の定義を指してしまう。
      - `u'T` の決め方は、`typealias u'T := Up T;` のように prelude で宣言する(型の名前は大文字か日本語で始まるので、`type` とは分ける)。宣言は使うときの形のまま。`<T>` は使わない(`< >` はリストの字)。
      - タグ付きのリテラル `ri"[0,1)"`: タグに sara の読み取り関数(`Str => u'T +| d'Err`)を結び、コンパイル時に実行して定数にする。読めなければコンパイルエラー。
@@ -217,7 +217,8 @@ REPL とファイル実行ができる。これを、sara そのもので書き�
   - まだ: `prelude.sara` をさらりの正本にするか。
 - 済(2026-12-11): さらりを読む。決めた形は「std は暗黙、ほかは use」。`SARALIB` の `std/` 直下は use なしで、ほかは `use a.b;`。
   さらりの名前は後の定義で隠せる(先のものは `%std_list'splitAt` に付け替え)。テストは `sara2c/tests/saralib/`。
-  - まだ: 型の名前と構成子を隠すこと。Core の型(`core_eval.sara` と `check.sara` の両方にある)を `core/types.sara` 1 つにして use すること。
+  - まだ: 型の名前と構成子を隠すこと。
+  - 済(2026-12-11): Core の型を saralib-std の `core/types.sara` 1 つにして、`core_eval.sara` と `check.sara` が use する。
 
 ## 順番(2026-12-10)
 
@@ -232,6 +233,10 @@ REPL とファイル実行ができる。これを、sara そのもので書き�
      まだ: 書かない定義の「f x は結果がまだ関数のときだけ」(仕様にあるが、まだ確かめていない)。
    - まだ(2026-12-11): 1次元の map と畳み込みは名前の関数(map、foldl、foldr)にした。stage0 の標準にはまだない。
      済(2026-12-11): Str の中身にさわって約束(妥当な UTF-8)を壊せるものだけ Core、組み合わせで書けるものは std、と決めた(持ち主)。
+     済(2026-12-11): Char のリテラル `'a'`(エスケープは文字列と同じ)と、Core の演算 `codePoint : Char => Int`、`lenBytes : Str => Int`、
+     テスト `unconsScalar? : Str => u'(Char | Str) +| d'()`、`sliceSpan? : (Str | Span) => u'Str +| d'()`(Span はバイトの半開区間、両端は字の切れ目)。
+     Char は `=` だけで比べる(決めた形)。順は `c -> codePoint` で Int にして比べる。`<` はエラーで、そう案内する。
+     saralib-std の正本(core/types.sara、core_eval.sara、check.sara)も同じものを持ち、差分テストで比べる。テストは char.sara、errors/char_lt.sara。
      map、fold_left、fold_right は prelude.sara に rec の定義として書いた。rec の付いた標準の定義は展開せず、使うものだけを Core に足す
      (--core の表示では書かない)。fold_left は `fold_left 初期値 一歩`、一歩の束は `(h | r)`。fold_right は `( 一歩 | 空のとき )`。
      fold_right の腕の引数の型を決めるため、ccheck.ml の check で、束の期待する型を成分ごとに渡すようにした。

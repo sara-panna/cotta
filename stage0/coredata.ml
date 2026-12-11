@@ -33,9 +33,10 @@ let bare t c = ctor t c "()"
 
 let prim_ctor = function
   | Add -> "Add" | Sub -> "Sub" | Mul -> "Mul" | Div -> "Div" | Mod -> "Mod" | Cons -> "Cons"
-  | Concat -> "Concat"   (* core_eval.sara はまだ持たない(differential は Concat のある Core を比べない) *)
+  | Concat -> "Concat" | CodePoint -> "CodePoint" | LenBytes -> "LenBytes"
 
-let test_ctor = function Eq -> "Eq" | Lt -> "Lt" | Uncons -> "Uncons"
+let test_ctor = function
+  | Eq -> "Eq" | Lt -> "Lt" | Uncons -> "Uncons" | UnconsScalar -> "UnconsScalar" | SliceSpan -> "SliceSpan"
 
 let rec core = function
   | Var x -> ctor "Core" "CVar" (str x)
@@ -55,6 +56,7 @@ let rec core = function
   | Lam (x, b) -> ctor "Core" "CLam" (tup [ str x; core b ])
   | Const (Int n) -> ctor "Core" "CInt" (int n)
   | Const (Str s) -> ctor "Core" "CStr" (str s)
+  | Const (Char c) -> ctor "Core" "CChar" (num c)
   | Prim (p, args) -> ctor "Core" "CPrim" (tup [ bare "Prim" (prim_ctor p); list (List.map core args) ])
   | Guard (arms, e) ->
       let garm a =
@@ -71,6 +73,7 @@ let program groups = list (List.map group groups)
 let rec value = function
   | VInt n -> Some (ctor "Value" "VInt" (int n))
   | VStr s -> Some (ctor "Value" "VStr" (str s))
+  | VChar c -> Some (ctor "Value" "VChar" (num c))
   | VTuple xs -> Option.map (fun l -> ctor "Value" "VTuple" (list l)) (values (Array.to_list xs))
   | VList xs -> Option.map (fun l -> ctor "Value" "VList" (list l)) (values xs)
   | VInject (s, t, p) -> Option.map (fun p -> ctor "Value" "VInject" (tup [ num s; num t; p ])) (value p)
@@ -122,8 +125,6 @@ let limit = 10_000
 (* プログラムの Core と、core.ml で動かした結果(want)を、sara の定義として書き出す。
    比べられないとき(結果が関数を含むなど)は None *)
 let differential groups =
-  (* core_eval.sara(正本)は、まだ Concat を知らない。知るまでは比べない *)
-  if groups_use_prim Concat groups then None else
   let want =
     max_depth := limit;
     try

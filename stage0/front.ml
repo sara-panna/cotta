@@ -23,6 +23,7 @@ type token =
   | NAME of string
   | NUM of int64
   | STR of string
+  | CHR of int                     (* 'a' *)
   | FSTR of fpart list             (* f"…{式}…" *)
   | HOLE_AT of int
   | SYM of string
@@ -211,6 +212,26 @@ let lex ?(line0 = 1) (src : string) : (token * int) array =
        | Some v when Int64.compare v 0L >= 0 -> push (NUM v)
        | _ -> error !line ("整数が大きすぎます: " ^ w));
       i := !j
+    end
+    else if c = '\'' then begin
+      (* 'a' は Char(Unicode のスカラ値 1 つ)。エスケープは文字列と同じ(\n \t \u{HEX} \' \\) *)
+      let b = Buffer.create 4 in
+      let j =
+        if !i + 1 < n && src.[!i + 1] = '\\' && !i + 2 < n then escape !line src (!i + 2) b
+        else if !i + 1 < n && src.[!i + 1] <> '\'' && src.[!i + 1] <> '\n' then begin
+          let _, len, ok = decode (!i + 1) in
+          if not ok then error !line "Char が正しい UTF-8 ではありません";
+          Buffer.add_string b (String.sub src (!i + 1) len);
+          !i + 1 + len
+        end
+        else error !line "Char の中身がありません('a' のように 1 字を書きます)"
+      in
+      let text = Buffer.contents b in
+      if j >= n || src.[j] <> '\'' then error !line "Char は 1 字です('a' のように書き、' で閉じます)";
+      let d = String.get_utf_8_uchar text 0 in
+      if Uchar.utf_decode_length d <> String.length text then error !line "Char は 1 字です('a' のように書き、' で閉じます)";
+      push (CHR (Uchar.to_int (Uchar.utf_decode_uchar d)));
+      i := j + 1
     end
     else if c = '"' then begin
       let b = Buffer.create 16 in
@@ -401,7 +422,7 @@ and application st =
   let starts_atom () =
     match peek st with
     | NAME ("mod" | "and" | "rec") -> false
-    | NAME _ | NUM _ | STR _ | HOLE_AT _ | SYM "(" -> true
+    | NAME _ | NUM _ | STR _ | CHR _ | HOLE_AT _ | SYM "(" -> true
     | SYM "<list" -> true
     | _ -> false
   in
@@ -445,6 +466,7 @@ and atom_head st =
   match peek st with
   | NUM n -> advance st; Lit (Int n)
   | STR s -> advance st; Lit (Str s)
+  | CHR c -> advance st; Lit (Char c)
   | FSTR parts -> advance st; fstring parts l
   | HOLE_AT i -> advance st; Dot (Hole, i)
   | NAME "_" -> advance st; Hole
@@ -899,6 +921,21 @@ and lower_t scope input line = function
       let x = fresh "x" in
       Lam (x, Inject (c.Prelude.csumid, c.Prelude.ctag, Var x))
   | Name ("concat", _) when not (Names.mem "concat" scope) -> lower scope input line ConcatFn
+  | Name (("codePoint" | "lenBytes") as f, _) when not (Names.mem f scope) ->
+      (* codePoint : Char => Int、lenBytes : Str => Int(Core の演算) *)
+      let x = fresh "x" in
+      Lam (x, Prim ((if f = "codePoint" then CodePoint else LenBytes), [ Var x ]))
+  | Name ("unconsScalar?", _) when not (Names.mem "unconsScalar?" scope) ->
+      (* unconsScalar? : Str => u'(Char | Str) +| d'()。先頭の 1 字と残り *)
+      let x = fresh "x" and p = fresh "p" in
+      Lam (x, Guard ([ { test = UnconsScalar; args = [ Var x ]; gbind = p; gbody = Inject (sum1, tag1, Var p) } ],
+                     Inject (sum1, tag2, Tuple [])))
+  | Name ("sliceSpan?", _) when not (Names.mem "sliceSpan?" scope) ->
+      (* sliceSpan? : (Str | Span) => u'Str +| d'()。Span はバイトの半開区間で、両端が字の境目でなければ Down *)
+      let x = fresh "x" and s = fresh "s" and sp = fresh "sp" and p = fresh "p" in
+      Lam (x, Open ([ s; sp ], Var x,
+                    Guard ([ { test = SliceSpan; args = [ Var s; Var sp ]; gbind = p; gbody = Inject (sum1, tag1, Var p) } ],
+                           Inject (sum1, tag2, Tuple []))))
   | Name (x, l) ->
       if not (Names.mem x scope) then
         if Names.mem x !waiting then
@@ -1051,6 +1088,15 @@ and stage scope x line = function
       let yes = with_exp None (fun () -> lower scope None l yes)
       and no = with_exp None (fun () -> lower scope None l no) in
       Guard ([ { test = Uncons; args = [ Var x ]; gbind = p; gbody = App (yes, Var p) } ], App (no, Tuple []))
+  | Apply (Name (("unconsScalar" | "sliceSpan") as f, l), Pair [ (Box (true, _, _) as yes); (Box (true, _, _) as no) ])
+    when not (Names.mem f scope) ->
+      (* s -> unconsScalar ( fn [ (c | rest) |-> … ] | fn [ () |-> … ] ) と
+         (s | span) -> sliceSpan ( fn [ t |-> … ] | fn [ () |-> … ] ): Str に聞くテスト(Core を書き出した形) *)
+      let p = fresh "p" in
+      let yes = with_exp None (fun () -> lower scope None l yes)
+      and no = with_exp None (fun () -> lower scope None l no) in
+      let test, args = if f = "unconsScalar" then (UnconsScalar, [ Var x ]) else (SliceSpan, [ Proj (1, Var x); Proj (2, Var x) ]) in
+      Guard ([ { test; args; gbind = p; gbody = App (yes, Var p) } ], App (no, Tuple []))
   | Cond (test, l) ->
       if not (uses_input test) then error l ("条件の中で _ を使っていません。x -> (_ = 0)? のように調べる値を流すか、"
                  ^ "{ (x = 0)? -> ... ; else -> ... } のガードを使ってください");

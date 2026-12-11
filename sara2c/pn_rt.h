@@ -57,7 +57,7 @@ enum : uint8_t { PN_TAG_INVALID = 0, PN_TAG_1 = 1, PN_TAG_2 = 2 };
 
 /* () は 0 個の組(PN_TUPLE で n = 0)。「ない」専用の種類は持たない */
 /* リストは、共有できる配列 PN_BUF の一部を指す見方 PN_LIST(下の「リスト」) */
-enum pn_kind : uint8_t { PN_INT, PN_STR, PN_TUPLE, PN_INJECT, PN_FUN, PN_LIST, PN_BUF };
+enum pn_kind : uint8_t { PN_INT, PN_STR, PN_TUPLE, PN_INJECT, PN_FUN, PN_LIST, PN_BUF, PN_CHAR };
 
 struct pn_obj {
   uint32_t rc;
@@ -66,7 +66,7 @@ struct pn_obj {
   uint8_t sum;   /* PN_INJECT: 和の番号。構成子の正体は(和の番号, タグ)。分岐でも確かめる */
   uint32_t n;    /* PN_TUPLE / PN_INJECT / PN_FUN: f の個数。PN_STR: バイト数。PN_LIST: 長さ。PN_BUF: 容量 */
   union {
-    int64_t i;   /* PN_INT。PN_LIST: 配列の中の始まり。PN_BUF: 持っている要素の始まり(lo) */
+    int64_t i;   /* PN_INT。PN_CHAR: Unicode のスカラ値。PN_LIST: 配列の中の始まり。PN_BUF: 持っている要素の始まり(lo) */
     pn_fn fn;    /* PN_FUN */
   } u;
   pn_val f[];    /* PN_STR では UTF-8 のバイト列(NUL 終端)として使う */
@@ -163,6 +163,12 @@ PN_API pn_val pn_int(int64_t i) {
   return o;
 }
 
+PN_API pn_val pn_char(int64_t c) {
+  pn_val o = pn_alloc(PN_CHAR, 0);
+  o->u.i = c;
+  return o;
+}
+
 /* xs の所有権はタプルへ移る */
 PN_API pn_val pn_tuple(uint32_t n, pn_val *xs) {
   pn_val o = pn_alloc(PN_TUPLE, n * sizeof(pn_val));
@@ -192,6 +198,7 @@ PN_API pn_val pn_closure(pn_fn fn, uint32_t n, pn_val *caps) {
 /* ---- 定数(不滅) ---- */
 
 PN_API pn_val pn_const_int(int64_t i) { return pn_immortal(pn_int(i)); }
+PN_API pn_val pn_const_char(int64_t c) { return pn_immortal(pn_char(c)); }
 
 PN_API pn_val pn_const_str(const char *s, size_t len) {
   if (len > UINT32_MAX) pn_fail("文字列が長すぎます");
@@ -457,6 +464,7 @@ PN_API bool pn_equal(pn_val a, pn_val b) {
     if (a->kind != b->kind) return false;
     switch (a->kind) {
       case PN_INT: return a->u.i == b->u.i;
+      case PN_CHAR: return a->u.i == b->u.i;
       case PN_STR: return pn_str_cmp(a, b) == 0;
       case PN_TUPLE:
         if (a->n != b->n) return false;
@@ -530,7 +538,90 @@ PN_API pn_val pn_concat(pn_val xs) {
   return o;
 }
 
+/* ---- 文字列を読む(Str の決まり、正しい UTF-8 を壊しうるものだけ。2026-12-11) ---- */
+
+/* Char の番号。所有権を受け取る */
+PN_API pn_val pn_codePoint(pn_val c) {
+  if (c->kind != PN_CHAR) pn_arg_error("codePoint");
+  int64_t i = c->u.i;
+  pn_drop(c);
+  return pn_int(i);
+}
+
+/* Str の UTF-8 のバイト数。所有権を受け取る */
+PN_API pn_val pn_lenBytes(pn_val s) {
+  if (s->kind != PN_STR) pn_arg_error("lenBytes");
+  int64_t n = s->n;
+  pn_drop(s);
+  return pn_int(n);
+}
+
+/* 空でない Str か(借用) */
+PN_API bool pn_str_nonempty(pn_val v) {
+  if (v->kind != PN_STR) pn_arg_error("unconsScalar");
+  return v->n > 0;
+}
+
+/* 空でない Str(所有)から、束 (先頭の Char | 残りの Str)。Str はいつも正しい UTF-8 */
+PN_API pn_val pn_uncons_scalar(pn_val s) {
+  const unsigned char *p = (const unsigned char *)pn_str_data(s);
+  uint32_t k = p[0] < 0x80 ? 1 : p[0] < 0xE0 ? 2 : p[0] < 0xF0 ? 3 : 4;
+  int64_t c = k == 1 ? p[0] : (p[0] & (0x7F >> k));
+  for (uint32_t i = 1; i < k; i++) c = (c << 6) | (p[i] & 0x3F);
+  uint32_t m = s->n - k;
+  pn_val rest = pn_alloc(PN_STR, m + 1);
+  rest->n = m;
+  memcpy((char *)rest->f, (const char *)p + k, m);
+  ((char *)rest->f)[m] = '\0';
+  pn_drop(s);
+  pn_val xs[2] = { pn_char(c), rest };
+  return pn_tuple(2, xs);
+}
+
+/* Str の [start, end) のバイトを切り出す。両端が字の切れ目にないとき、範囲の外のときは nullptr。
+   s と span(束 (Int | Int))の所有権を受け取る */
+PN_API pn_val pn_slice_span(pn_val s, pn_val span) {
+  if (s->kind != PN_STR || span->kind != PN_TUPLE || span->n != 2
+      || span->f[0]->kind != PN_INT || span->f[1]->kind != PN_INT) pn_arg_error("sliceSpan");
+  int64_t a = span->f[0]->u.i, b = span->f[1]->u.i, n = s->n;
+  const unsigned char *p = (const unsigned char *)pn_str_data(s);
+  pn_val r = nullptr;
+  if (0 <= a && a <= b && b <= n && (a == n || (p[a] & 0xC0) != 0x80) && (b == n || (p[b] & 0xC0) != 0x80)) {
+    uint32_t m = (uint32_t)(b - a);
+    r = pn_alloc(PN_STR, m + 1);
+    r->n = m;
+    memcpy((char *)r->f, (const char *)p + a, m);
+    ((char *)r->f)[m] = '\0';
+  }
+  pn_drop(s);
+  pn_drop(span);
+  return r;
+}
+
 /* ---- 表示(stage0 の Core.show と同じ書式) ---- */
+
+/* 文字 'a'(stage0 の Core.quote_char と同じ) */
+PN_API void pn_show_char(FILE *o, int64_t c) {
+  if (c == '\'') fputs("'\\''", o);
+  else if (c == '\\') fputs("'\\\\'", o);
+  else if (c == '\n') fputs("'\\n'", o);
+  else if (c == '\t') fputs("'\\t'", o);
+  else if (c < 0x20 || c == 0x7F) fprintf(o, "'\\u{%X}'", (unsigned)c);
+  else {
+    char b[4];
+    int k;
+    if (c < 0x80) b[0] = (char)c, k = 1;
+    else if (c < 0x800) b[0] = (char)(0xC0 | (c >> 6)), b[1] = (char)(0x80 | (c & 0x3F)), k = 2;
+    else if (c < 0x10000)
+      b[0] = (char)(0xE0 | (c >> 12)), b[1] = (char)(0x80 | ((c >> 6) & 0x3F)), b[2] = (char)(0x80 | (c & 0x3F)), k = 3;
+    else
+      b[0] = (char)(0xF0 | (c >> 18)), b[1] = (char)(0x80 | ((c >> 12) & 0x3F)),
+      b[2] = (char)(0x80 | ((c >> 6) & 0x3F)), b[3] = (char)(0x80 | (c & 0x3F)), k = 4;
+    fputc('\'', o);
+    fwrite(b, 1, (size_t)k, o);
+    fputc('\'', o);
+  }
+}
 
 PN_API void pn_show_str(FILE *o, pn_val v) {
   fputc('"', o);
@@ -551,6 +642,7 @@ PN_API void pn_show_str(FILE *o, pn_val v) {
 PN_API void pn_show(FILE *o, pn_val v) {
   switch (v->kind) {
     case PN_INT: fprintf(o, "%" PRId64, v->u.i); break;
+    case PN_CHAR: pn_show_char(o, v->u.i); break;
     case PN_STR: pn_show_str(o, v); break;
     case PN_FUN: fputs("<関数>", o); break;
     case PN_TUPLE:

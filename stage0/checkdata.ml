@@ -38,6 +38,7 @@ let problem msg =
   else if starts "型の違う値は比べられません" msg then Some (bare "Problem" "CompareDifferent")
   else if msg = "関数は比べられません" then Some (bare "Problem" "CompareFunction")
   else if starts "< で比べられるのは" msg then Some (bare "Problem" "LessType")
+  else if starts "Char は < で比べません" msg then Some (bare "Problem" "LessType")
   else if contains "番目を取ろうとしましたが" msg then Some (bare "Problem" "ProjRange")
   else if contains "つの束を開こうとしました" msg then Some (bare "Problem" "OpenCount")
   else if msg = "関数にはシグネチャが要ります" then Some (bare "Problem" "NeedSignature")
@@ -62,8 +63,6 @@ let failure m =
   | _ -> None
 
 let differential ?(libs = []) src groups =
-  (* core/check.sara(正本)は、まだ Concat を知らない。知るまでは比べない *)
-  if Core.groups_use_prim Core.Concat groups then None else
   (* fold_right の腕の引数は、束の期待する型を成分ごとに渡す規則で決まる。正本にはまだその規則がない *)
   if List.exists (fun (g : Core.group) -> List.exists (fun (d : Core.def) -> d.name = "fold_right") g.defs) groups then None else
   let env = add_source (List.fold_left (fun e (_, t, _) -> add_source e t) (Lazy.force std_env) libs) src in
