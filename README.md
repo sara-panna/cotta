@@ -2,7 +2,7 @@
 
 ![status](https://img.shields.io/badge/status-experimental-orange) ![OCaml](https://img.shields.io/badge/OCaml-4.14%2B-orange)
 
-> **Tools for sara**: an interpreter, a compiler, and a typesetter.
+> **Tools for sara**: an interpreter, a compiler, and a converter to Typst.
 > New here? Start at [sara-lang](https://github.com/sara-panna/sara-lang).
 
 ## The tools
@@ -18,7 +18,7 @@ flowchart LR
 |---|---|---|
 | `stage0/` | `isara` | runs the program; REPL |
 | `sara2c/` | `sara2c` | ISO C23 (the first target; others are being considered) |
-| `sara2typst/` | `sara2typst` | the 2-D paper notation |
+| `sara2typst/` | `sara2typst` | Typst source (the 2-D paper notation) |
 | `reference/` | old compiler | for reference only |
 
 ## Try it
@@ -32,7 +32,7 @@ dune build
 ```
 
 <details>
-<summary>Compile to C, or typeset</summary>
+<summary>Compile to C, or convert to Typst</summary>
 
 ```bash
 ./_build/default/sara2c/sara2c.exe prog.sara -o prog.c && cc -std=c2x prog.c -o prog
