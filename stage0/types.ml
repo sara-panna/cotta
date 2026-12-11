@@ -197,7 +197,7 @@ let word_start_len src i =
     let c = src.[i] in
     if (c >= '0' && c <= '9') || c = '\'' then 0 else word_char_len src i
 
-let multi_puncts = [ "|->"; "=>"; "+|"; "->"; ":="; "<>"; "..="; "..<"; "<="; ">="; "!="; "==" ]
+let multi_puncts = [ "++"; "|->"; "=>"; "+|"; "->"; ":="; "<>"; "..="; "..<"; "<="; ">="; "!="; "==" ]
 
 let tokenize (src : string) : tok array =
   let n = String.length src in
@@ -629,6 +629,7 @@ inD : B => u'A +| d'B;
 (:)? : A* => u'(A | A*) +| d'();
 
 (++)  : (A* | A*) => A*;
+std'append : (A* | A*) => A*;
 (mod) : (Num | Num) => Num;
 partition : (A => u'B +| d'C) => A* => ( kept: B* | dropped: C* );
 keep   : (A => u'B +| d'C) => A* => B*;
@@ -760,6 +761,9 @@ let infix_at (toks : tok array) =
     match at (fun t -> t.k = Punct && t.s = "=") with
     | _ :: _ as ps -> Some (ps, `Eq)
     | [] ->
+      match at (fun t -> t.k = Punct && t.s = "++") with
+      | _ :: _ as ps -> Some (ps, `Concat)
+      | [] ->
       match at (fun t -> t.k = Punct && (t.s = "+" || t.s = "-")) with
       | _ :: _ as ps -> Some (ps, `Arith)
       | [] ->
@@ -847,6 +851,10 @@ and infix env text toks : result =
   let ts = List.map (fun p -> expr env (String.trim p)) parts in
   match kind with
   | `Eq -> { fn = None; out = TSum (TTup [], TTup []); err = None }
+  | `Concat ->
+    let l = TList (fresh ()) in
+    List.iter (fun t -> unify l t) ts;
+    { fn = None; out = l; err = None }
   | `Arith ->
     let int = TCon ("Int", []) in
     List.iter (fun t -> unify int t) ts;

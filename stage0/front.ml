@@ -31,7 +31,7 @@ type token =
 let symbols =
   (* 長いものを先に調べる *)
   [ "|->"; "->?"; "->"; ":="; "=>"; "+|"; "("; ")"; "{"; "}"; "<"; ">"; "|"; ";";
-    ":"; "?"; "#"; "["; "]"; "+"; "-"; "*"; "/"; "="; "." ; ","]
+    ":"; "?"; "#"; "["; "]"; "++"; "+"; "-"; "*"; "/"; "="; "." ; ","]
 
 (* いま読んだファイルに (*# core #*) の印があったか *)
 let core_file = ref false
@@ -368,11 +368,17 @@ let rec pipeline st =
   match stages [] with [] -> head | s -> Pipe (head, s)
 
 and comparison st =
-  let a = additive st in
-  if accept st "=" then Cmp (Eq, a, additive st)
-  else if accept st "<" then Cmp (Lt, a, additive st)
-  else if (not st.in_list) && accept st ">" then Cmp (Lt, additive st, a)
+  let a = concatenation st in
+  if accept st "=" then Cmp (Eq, a, concatenation st)
+  else if accept st "<" then Cmp (Lt, a, concatenation st)
+  else if (not st.in_list) && accept st ">" then Cmp (Lt, concatenation st, a)
   else a
+
+(* a ++ b はリストをつなぐ(右結合、+ より弱く、比較より強い)。prelude の std'append の呼び出しにする *)
+and concatenation st =
+  let a = additive st in
+  let l = line st in
+  if accept st "++" then Apply (Name ("std'append", l), Pair [ a; concatenation st ]) else a
 
 and additive st =
   let rec go a =
