@@ -325,7 +325,9 @@ let rec subst_gen tbl t =
   | TVar _ -> t
 
 (* 名前が束の別名なら、引数を当てはめた中身にする。引数を書かないところは、わからない型にする *)
-let expand_alias n args =
+let rec expand_alias n args =
+  (* 引数に書いた束の別名も開く(Expr Span の Span) *)
+  let args = List.map (function TCon (m, []) when Hashtbl.mem aliases m -> expand_alias m [] | t -> t) args in
   match Hashtbl.find_opt aliases n with
   | None -> if args = [] then TCon (n, []) else TCon (n, args)
   | Some (params, body) ->
