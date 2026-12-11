@@ -397,7 +397,13 @@ and application st =
     | SYM "<list" -> true
     | _ -> false
   in
-  let rec go f = if starts_atom () then go (Apply (f, atom st)) else f in
+  (* 引数の fn [ ] はカッコで包む。map fn [ … ] は「map fn」に見えるから(sara-lang の持ち主の決定、2026-12-11) *)
+  let rec go f =
+    if peek st = NAME "fn" && peek2 st = SYM "[" then
+      error (line st) "fn [ ] を引数に渡すときは、カッコで包みます。例: map (fn [ x |-> x + 1 ])"
+    else if starts_atom () then go (Apply (f, atom st))
+    else f
+  in
   go (atom st)
 
 (* 後ろに .1 と付けて、組の何番目かを取れる: _.1、(a | b).2。
