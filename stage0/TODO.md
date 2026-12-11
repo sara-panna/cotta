@@ -219,6 +219,8 @@ REPL とファイル実行ができる。これを、sara そのもので書き�
      済(2026-12-10): 正本を「集めて、解く」形にした(型変数は生まれた場所 Int* で名付ける)。ccheck.ml も同じ順に書き直した。
      まだ: 写し(ccheck.ml、types.ml)の下のレーンの並べ方を、文字列ではなく型の形にして、正本に合わせる。
      まだ: 枝が足りない(MissingArm)と、型の決まらないもの(Unknown)は、その前の段(types.ml の検査)で止まるので、差分テストに出てこない。
+   - 済(2026-12-11): シグネチャの一番右の [ データ => 結果 ](front.ml の check_apply / check_stage、types.ml、show.ml)。
+     まだ: 書かない定義の「f x は結果がまだ関数のときだけ」(仕様にあるが、まだ確かめていない)。
 2. tsubaki2sara: nyanrus/tsubaki(Julia に似た言語)のプログラムを sara に変換して、std.lang の対応づけ(Alignment)の実力を見る。
 3. ほかの言語へ(下)。
 

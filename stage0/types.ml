@@ -276,6 +276,9 @@ let sig_var w =
   let n = String.length w in
   n >= 1 && n <= 2 && w.[0] >= 'A' && w.[0] <= 'Z' && (n = 1 || (w.[1] >= '0' && w.[1] <= '9'))
 
+(* シグネチャを読むあいだだけ、一番右の [ データ => 結果 ] を受ける *)
+let allow_bracket = ref false
+
 let rec ty_fun st =
   let a = ty_sum st in
   if is_p st "=>" then (advance st; TFun (a, ty_fun st)) else a
@@ -347,6 +350,17 @@ and ty_post st =
 
 and ty_atom st =
   match peek st with
+  | Some { k = Punct; s = "["; _ } when !allow_bracket ->
+    (* シグネチャの一番右の [ データ => 結果 ]。意味は => と同じで、どこから -> で流すかを書き手が示す *)
+    advance st;
+    let a = ty_sum st in
+    if not (is_p st "=>") then raise (Parse "[ ] の中には、データ => 結果 を書きます");
+    advance st;
+    let b = ty_sum st in
+    if is_p st "=>" then raise (Parse "[ ] の中の => は 1 つだけです(流れてくるデータが 2 つ以上なら、束にします)");
+    if not (is_p st "]") then raise (Parse "[ が閉じていません");
+    advance st;
+    TFun (a, b)
   | Some { k = Word; s = w; _ } -> advance st; if st.is_var w then TGen w else TCon (w, [])
   | Some { k = Punct; s = "("; _ } ->
     advance st;
@@ -496,7 +510,8 @@ let read_sig env (toks : tok array) : env =
      | None -> env
      | Some n ->
        let st = { toks = sub_toks toks (c + 1) (Array.length toks); pos = 0; is_var = sig_var } in
-       let t = ty_fun st in
+       allow_bracket := true;
+       let t = Fun.protect ~finally:(fun () -> allow_bracket := false) (fun () -> ty_fun st) in
        if st.pos < Array.length st.toks then raise (Parse "型のあとに余りがあります");
        { env with sigs = (n, t) :: List.remove_assoc n env.sigs })
   | _ -> env

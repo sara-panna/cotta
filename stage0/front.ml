@@ -189,11 +189,12 @@ type definition = {
 }
 
 type item =
-  | Signature of string * string option list
-      (* 名前, => で区切った各部分の型(型の名前ひとつのときだけ Some)。最後が結果、それより前が引数 *)
+  | Signature of string * string option list * int option
+      (* 名前, => で区切った各部分の型(型の名前ひとつのときだけ Some)。最後が結果、それより前が引数。
+         一番右を [ データ => 結果 ] と書いたときは、括弧の前の引数(設定)の数 *)
   | Group of bool * definition list  (* rec か, 定義の組 *)
   | Declare of string list * int     (* rec a : 型 and b : 型; の組の宣言(仲間の名前, 行)。仲間は下で定義する *)
-  | Sigs of (string * string option list) list * int   (* 読んでいる途中だけ使う。Signature と Declare に分ける *)
+  | Sigs of (string * string option list * int option) list * int   (* 読んでいる途中だけ使う。Signature と Declare に分ける *)
   | Type of string * string list     (* type 宣言(登録は読んだ時点で済んでいる) *)
   | Alias of string                  (* 別名の定義(同上) *)
   | Vis of int                       (* この項目から見える宣言の番号(上から下へ) *)
@@ -542,15 +543,33 @@ let program (toks : (token * int) array) : item list =
               let n = name st in
               expect st ":";
               let segs = ref [] and cur = ref [] in
+              (* 一番右の [ データ => 結果 ]: 括弧の外が設定(名前に並べて渡す)、中が -> で流すデータ。
+                 括弧の中の => は 1 つだけ(データが 2 つ以上なら束にする) *)
+              let depth = ref 0 and arrows = ref 0 and bracket = ref None and inner = ref 0 and closed = ref false in
               while peek st <> SYM ";" && peek st <> NAME "and" && peek st <> EOF do
+                if !closed then error (line st) "[ ] は、シグネチャの一番右に置きます(括弧の外が設定、中が流れてくるデータと結果)";
                 (match peek st with
-                 | SYM "=>" -> segs := !cur :: !segs; cur := []
+                 | SYM "(" -> incr depth; cur := !cur @ [ "" ]
+                 | SYM ")" -> decr depth; cur := !cur @ [ "" ]
+                 | SYM "[" ->
+                     if !depth <> 0 || !bracket <> None then
+                       error (line st) "[ ] は、シグネチャの一番右に 1 つだけ置きます";
+                     bracket := Some !arrows
+                 | SYM "]" ->
+                     if !bracket = None || !depth <> 0 then error (line st) "] に対応する [ がありません";
+                     if !inner <> 1 then
+                       error (line st) "[ ] の中の => は 1 つだけです(流れてくるデータが 2 つ以上なら、束にします)";
+                     closed := true
+                 | SYM "=>" ->
+                     if !depth = 0 then (if !bracket = None then incr arrows else incr inner);
+                     segs := !cur :: !segs; cur := []
                  | NAME t -> cur := !cur @ [ t ]
                  | _ -> cur := !cur @ [ "" ]);
                 advance st
               done;
+              if !bracket <> None && not !closed then error (line st) "[ が閉じていません";
               segs := !cur :: !segs;
-              (n, List.rev_map (function [ t ] when t <> "" -> Some t | _ -> None) !segs)
+              (n, List.rev_map (function [ t ] when t <> "" -> Some t | _ -> None) !segs, !bracket)
             in
             let rec more acc =
               if peek st = NAME "and" then (advance st; match peek st, peek2 st with
@@ -559,7 +578,7 @@ let program (toks : (token * int) array) : item list =
               else List.rev acc
             in
             (match more [ one () ] with
-             | [ (n, segs) ] -> Signature (n, segs)
+             | [ (n, segs, b) ] -> Signature (n, segs, b)
              | sigs ->
                  if not is_rec then error l "and でつなぐシグネチャ(呼び合う組の宣言)には rec が必要です";
                  Sigs (sigs, l))
@@ -599,7 +618,7 @@ let program (toks : (token * int) array) : item list =
       expect st ";";
       let item =
         match item with
-        | Sigs (sigs, l) -> List.map (fun (n, segs) -> Signature (n, segs)) sigs @ [ Declare (List.map fst sigs, l) ]
+        | Sigs (sigs, l) -> List.map (fun (n, segs, b) -> Signature (n, segs, b)) sigs @ [ Declare (List.map (fun (n, _, _) -> n) sigs, l) ]
         | i -> [ i ]
       in
       items (List.rev_append item (Vis !Prelude.step :: acc))
@@ -645,6 +664,42 @@ let result_sums : (string * string) list ref = ref []
    パイプの最初の段の分岐は、流れてくる値の型(flow)を、枝の名前を決める手がかりにする *)
 let arg_sums : (string * string list) list ref = ref []   (* 定義の名前 → 引数ごとの型(宣言した和だけ。他は "") *)
 let arg_types : (string * string) list ref = ref []        (* 変数名 → 和の名前 *)
+
+(* シグネチャの一番右に [ データ => 結果 ] と書いた定義: 名前 → 括弧の前の引数(設定)の数。
+   設定は名前に並べて渡し(f a)、括弧の中のデータは -> で流す(x -> f a)。書いた定義だけを確かめる *)
+let brackets : (string * int) list ref = ref []
+let shadow : string list ref = ref []   (* 引数や受けた名前(同じ名前の定義を隠す) *)
+
+let rec spine e acc = match e with Apply (f, a) -> spine f (a :: acc) | _ -> (e, acc)
+
+let bracket_of e =
+  match spine e [] with
+  | Name (g, l), args when not (List.mem g !shadow) ->
+      Option.map (fun n -> (g, l, n, args)) (List.assoc_opt g !brackets)
+  | _ -> None
+
+(* f a b … の形(流さずに並べて渡す)。設定より多くは渡せない。_ は [ ] の中の位置にだけ置ける *)
+let check_apply e =
+  match bracket_of e with
+  | None -> ()
+  | Some (g, l, n, args) ->
+      let is_hole = function Hole -> true | _ -> false in
+      List.iteri
+        (fun i a -> if i < n && is_hole a then
+            error l ("流れてくる値(_)は、" ^ g ^ " の [ ] の中の引数に入れます(_ の位置は " ^ string_of_int (n + 1) ^ " 番目)"))
+        args;
+      let k = List.length args in
+      if k > n && not (k = n + 1 && is_hole (List.nth args n)) then
+        error l (g ^ " の [ ] の中の引数は、-> で流します(x -> " ^ g ^ (if n = 0 then "" else " …") ^ "。設定は "
+                 ^ string_of_int n ^ " 個)")
+
+(* x -> f a … の段。流れてくる値は [ ] の中に入るので、その前に設定が全部そろっている *)
+let check_stage s =
+  match bracket_of s with
+  | Some (g, l, n, args) when List.length args < n ->
+      error l (g ^ " に流れてくる値は [ ] の中の引数に入ります。その前に、設定を " ^ string_of_int n ^ " 個、"
+               ^ g ^ " のあとに並べて渡します")
+  | _ -> ()
 let flow : string option ref = ref None
 
 let with_exp e f =
@@ -746,6 +801,7 @@ and lower_t scope input line = function
       let x = fresh "x" in
       Lam (x, condition scope x l test)
   | Apply (f, a) ->
+      check_apply (Apply (f, a));
       (* 構成子を直接適用する(Circle 3)ときだけ、結果の型が効く *)
       let fe = match f with Name _ | Ctor _ -> !expected | _ -> None in
       let lf = with_exp fe (fun () -> lower scope input line f) in
@@ -820,9 +876,10 @@ and stage scope x line = function
         names;
       let scope' = List.fold_left (fun s n -> Names.add n s) scope names in
       (* 受けた名前は、同じ名前の引数とは別物 *)
-      let saved = !arg_types in
+      let saved = !arg_types and saved_shadow = !shadow in
       arg_types := List.filter (fun (v, _) -> not (List.mem v names)) saved;
-      Fun.protect ~finally:(fun () -> arg_types := saved) @@ fun () ->
+      shadow := names @ saved_shadow;
+      Fun.protect ~finally:(fun () -> arg_types := saved; shadow := saved_shadow) @@ fun () ->
       let k = lower scope' (Some x) l body in
       (match names with
        | [ n ] -> Let (n, Var x, k)
@@ -841,6 +898,7 @@ and stage scope x line = function
         | Some n -> String.ends_with ~suffix:"?" n
         | None -> error l "->? の後ろには、関数(名前か呼び出し)を置きます"
       in
+      check_stage s;
       let f = with_exp None (fun () -> lower scope None l s) in
       std_call (if flat then "try_flat" else "try_lift") [ Var x; Lam (Opt.fresh "u", f) ]
   | Branch (arms, els) ->
@@ -866,7 +924,7 @@ and stage scope x line = function
   | s when uses_input s -> lower scope (Some x) line s
   | Lit _ | ListLit _ | Pair _ | Op _ | Cmp _ | Guard _ ->
       error line "流れてきた値を捨てています"
-  | s -> App (lower scope None line s, Var x)
+  | s -> check_stage s; App (lower scope None line s, Var x)
 
 (* 値 x を、枝のパターンで分ける。els は、余ったものを受ける式(else。なければ None)。
    パターンは途中で止めてよい(Down で、下のレーンをまとめて受ける)。同じ構成子の枝で、
@@ -1010,10 +1068,11 @@ let body_of scope d args input =
              args)
     | None -> []
   in
-  let saved = !arg_types and saved_flow = !flow in
+  let saved = !arg_types and saved_flow = !flow and saved_shadow = !shadow in
   arg_types := types;
   flow := None;
-  Fun.protect ~finally:(fun () -> arg_types := saved; flow := saved_flow) @@ fun () ->
+  shadow := args @ saved_shadow;
+  Fun.protect ~finally:(fun () -> arg_types := saved; flow := saved_flow; shadow := saved_shadow) @@ fun () ->
   with_exp (List.assoc_opt d.dname !result_sums) (fun () -> lower scope input d.line d.rhs)
 
 (* 定義 1 つ。rec なら、自分の名前を本体から呼べる(Core の rec の組になる) *)
@@ -1028,10 +1087,12 @@ let lower_single scope is_rec d : Core.group =
 (* 項目の列を展開する。シグネチャは、項目の列の中だけで効く *)
 let run_items ?(pending_ok = false) ~is_std scope items =
   (* シグネチャの結果の型が、宣言した和の名前なら、その定義の結果の位置の構成子はその型 *)
+  brackets :=
+    List.filter_map (function Signature (n, _, Some k) -> Some (n, k) | _ -> None) items;
   result_sums :=
     List.filter_map
       (function
-        | Signature (n, segs) ->
+        | Signature (n, segs, _) ->
             (match List.rev segs with
              | Some t :: _ when List.mem t (Prelude.sums ()) -> Some (n, t)
              | _ -> None)
@@ -1040,7 +1101,7 @@ let run_items ?(pending_ok = false) ~is_std scope items =
   arg_sums :=
     List.filter_map
       (function
-        | Signature (n, segs) ->
+        | Signature (n, segs, _) ->
             let args = List.filteri (fun i _ -> i < List.length segs - 1) segs in
             Some (n, List.map (function Some t when List.mem t (Prelude.sums ()) -> t | _ -> "") args)
         | _ -> None)

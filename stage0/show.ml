@@ -111,9 +111,39 @@ type stage =
 
 let rec spine f acc = match f with App (g, c) -> spine g (c :: acc) | g -> (g, acc)
 
+(* シグネチャの一番右に [ データ => 結果 ] と書いた定義: 名前 → 括弧の前の引数(設定)の数。
+   書いた定義は、設定を並べて渡し(f c)、[ ] の中のデータだけを -> で流す形で見せる *)
+let brackets : (string * int) list ref = ref []
+
+(* 外の定義を指している呼び出し(受けた名前に隠されていないもの)。見せる前に、定義ごとに印を付ける *)
+let marked : (core * (string * int)) list ref = ref []
+
+let bracket_of e =
+  match List.find_opt (fun (x, _) -> x == e) !marked with
+  | Some (_, (g, n)) -> Some (g, n, snd (spine e []))
+  | None -> None
+
+let rec take n l = if n = 0 then ([], l) else match l with x :: r -> let a, b = take (n - 1) r in (x :: a, b) | [] -> ([], [])
+
+(* 設定だけを渡した形(流さない): add 10 *)
+let juxt e =
+  match e with
+  | App _ -> (match bracket_of e with Some (g, n, args) when List.length args <= n -> Some (g, args) | _ -> None)
+  | _ -> None
+
 let rec chain e =
   match e with
-  | App (f, a) -> let g, cs = spine f [] in let h, st = chain a in (h, st @ [ SFn (g, cs) ])
+  | App _ when juxt e <> None -> (e, [])
+  | App (f, a) ->
+      (match bracket_of e with
+       | Some (g, n, args) when List.length args > n + 1 ->
+           (* 結果がまだ関数: (x -> g c) に、残りを渡す *)
+           let first, rest = take (n + 1) args in
+           let inner = List.fold_left (fun f c -> App (f, c)) (Var g) first in
+           let cs, _ = take (List.length rest - 1) rest in
+           let h, st = chain a in
+           (h, st @ [ SFn (inner, cs) ])
+       | _ -> let g, cs = spine f [] in let h, st = chain a in (h, st @ [ SFn (g, cs) ]))
   | Inject (s, t, p) -> let h, st = chain p in (h, st @ [ SName (ctor_q s t) ])
   | Proj (_, Var _) -> (e, [])
   | Proj (i, t) -> let h, st = chain t in (h, st @ [ SProj i ])
@@ -168,6 +198,8 @@ let rec flat e =
   | Tuple xs -> "(" ^ String.concat " | " (List.map flat xs) ^ ")"
   | List xs -> "<" ^ String.concat ", " (List.map flat xs) ^ ">"
   | Proj (i, Var x) -> nm x ^ "." ^ string_of_int i
+  | App _ when juxt e <> None ->
+      (match juxt e with Some (g, args) -> String.concat " " (nm g :: List.map flat_atom args) | None -> assert false)
   | App _ | Inject _ | Proj _ | Switch _ | Prim (Cons, _) ->
       let h, sts = chain e in
       String.concat " -> " (flat_head h :: List.map flat_stage sts)
@@ -232,7 +264,7 @@ let fits ~col e = (not (has_let e)) && col + len (flat e) <= width
 
 let rec block ~ind ~col e =
   match uncons_view e with Some v -> block ~ind ~col v | None ->
-  if fits ~col e then [ flat e ]
+  if fits ~col e || juxt e <> None then [ flat e ]
   else
     match e with
     | Let (x, v, k) -> binding ~ind ~col v (nm x) k
@@ -357,8 +389,36 @@ let def ~prefix { name; value } =
 (* rec の組: 仲間が 1 つなら rec name := …;、2 つ以上なら rec a and b; と組を宣言してから 1 つずつ。
    sigs は、利用者が書いたシグネチャ((名前の列, 文))。あれば定義の前にそのまま書き写す。
    呼び合う組は、組のシグネチャ(rec a : 型 and b : 型;)を組の宣言に使う *)
+(* 呼び出しに印を付ける。env は受けた名前 *)
+let rec mark env e =
+  match e with
+  | Var _ | Const _ -> ()
+  | App (a, b) ->
+      (match spine e [] with
+       | Var g, _ when not (List.mem g env) ->
+           Option.iter (fun n -> marked := (e, (g, n)) :: !marked) (List.assoc_opt g !brackets)
+       | _ -> ());
+      mark env a; mark env b
+  | Let (x, v, k) -> mark env v; mark (x :: env) k
+  | Lam (x, b) -> mark (x :: env) b
+  | Open (xs, t, k) -> mark env t; mark (xs @ env) k
+  | Tuple xs | List xs | Prim (_, xs) -> List.iter (mark env) xs
+  | Inject (_, _, p) | Proj (_, p) -> mark env p
+  | Switch (s, arms, fb) ->
+      mark env s;
+      List.iter (fun a -> mark (a.bind :: env) a.body) arms;
+      Option.iter (fun f -> mark (f.ebind :: env) f.ebody) fb
+  | Guard (arms, e) ->
+      mark env e;
+      List.iter (fun g -> List.iter (mark env) g.args; mark (g.gbind :: env) g.gbody) arms
+
 let group_to_sara ?(sigs = []) { recursive; defs } =
   let sig_of names = List.find_map (fun (ns, text) -> if ns = names then Some text else None) sigs in
+  let def ~prefix d =
+    marked := [];
+    mark [] d.value;
+    Fun.protect ~finally:(fun () -> marked := []) (fun () -> def ~prefix d)
+  in
   let with_sig ~prefix d =
     match sig_of [ d.name ] with
     | Some text -> (text :: def ~prefix d)

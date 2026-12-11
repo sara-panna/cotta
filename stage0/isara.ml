@@ -78,6 +78,7 @@ let run_file ?(sexp = false) ~show_core path =
   let src = read_file path in
   try
     let defs = Front.compile src in
+    Show.brackets := !Front.brackets;
     if show_core then
       print_endline
         ((if sexp then ""
