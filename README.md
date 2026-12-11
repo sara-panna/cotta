@@ -1,10 +1,10 @@
-# cotta 🍮
+# cotta 
 
 ![status](https://img.shields.io/badge/status-experimental-orange) ![OCaml](https://img.shields.io/badge/OCaml-4.14%2B-orange)
 
 > **Tools for sara**: an interpreter, a compiler, and a typesetter.
 
-## 🧰 The tools
+## The tools
 
 ```mermaid
 flowchart LR
@@ -20,7 +20,7 @@ flowchart LR
 | `sara2typst/` | `sara2typst` | the 2-D paper notation |
 | `reference/` | old compiler | for reference only |
 
-## 🚀 Try it
+## Try it
 
 You need OCaml 4.14+ and dune.
 
@@ -43,11 +43,11 @@ dune build
 > [!WARNING]
 > Early and experimental. There is no type checker yet: signatures are read, not checked.
 
-## 📖 Docs
+## Docs
 
 In Japanese: [docs/index.md](docs/index.md) and the README in each tool's directory (ready for GitHub Pages, not published yet).
 
-## 🔗 Related
+## Related
 
 [sara-notation](https://github.com/sara-panna/sara-notation) · [sara-lang](https://github.com/sara-panna/sara-lang) · [saralib-std](https://github.com/sara-panna/saralib-std)
 
