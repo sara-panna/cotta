@@ -1,40 +1,54 @@
-# cotta
+# cotta 🍮
 
-Tools for **sara**, a pipeline-first language written in sara notation.
+![status](https://img.shields.io/badge/status-experimental-orange) ![OCaml](https://img.shields.io/badge/OCaml-4.14%2B-orange)
 
-| Directory | Tool |
-|---|---|
-| `stage0/` | `isara`: interpreter and REPL (OCaml) |
-| `sara2c/` | Compiler from sara to ISO C23. One output target for now; others (Rust, Go, ...) are being considered, not built |
-| `sara2typst/` | Typesets sara as the 2-D paper notation, via Typst |
-| `reference/` | The old Python compiler, kept for reference |
+> **Tools for sara**: an interpreter, a compiler, and a typesetter.
 
-## Try it
+## 🧰 The tools
+
+```mermaid
+flowchart LR
+  S[".sara"] --> I["isara<br/>run / REPL"]
+  S --> C["sara2c"] --> CF[".c"] --> CC["cc"] --> BIN["binary"]
+  S --> T["sara2typst"] --> TF[".typ"] --> TY["typst"] --> PDF["PDF"]
+```
+
+| Directory | Tool | Output |
+|---|---|---|
+| `stage0/` | `isara` | runs the program; REPL |
+| `sara2c/` | `sara2c` | ISO C23 (the first target; others are being considered) |
+| `sara2typst/` | `sara2typst` | the 2-D paper notation |
+| `reference/` | old compiler | for reference only |
+
+## 🚀 Try it
 
 You need OCaml 4.14+ and dune.
 
 ```bash
 dune build
-./_build/default/stage0/isara.exe stage0/example.sara                  # run main
-./_build/default/stage0/isara.exe                                      # REPL
-./_build/default/sara2c/sara2c.exe prog.sara -o prog.c && cc -std=c2x prog.c -o prog
-./_build/default/sara2typst/sara2typst.exe prog.sara -o prog.typ        # then: typst compile prog.typ
+./_build/default/stage0/isara.exe stage0/example.sara    # run main
+./_build/default/stage0/isara.exe                        # REPL
 ```
 
-Source files use the extension `.sara`.
+<details>
+<summary>Compile to C, or typeset</summary>
 
-## Status
+```bash
+./_build/default/sara2c/sara2c.exe prog.sara -o prog.c && cc -std=c2x prog.c -o prog
+./_build/default/sara2typst/sara2typst.exe prog.sara -o prog.typ && typst compile prog.typ
+```
 
-Early and experimental. There is no type checker yet: signatures are read but not checked.
+</details>
 
-## Documentation
+> [!WARNING]
+> Early and experimental. There is no type checker yet: signatures are read, not checked.
 
-Written in Japanese. See [docs/index.md](docs/index.md) (set up for GitHub Pages, not published yet) and the READMEs in each tool's directory.
+## 📖 Docs
 
-## Related
+In Japanese: [docs/index.md](docs/index.md) and the README in each tool's directory (ready for GitHub Pages, not published yet).
 
-- [sara-notation](https://github.com/sara-panna/sara-notation): the notation, design thoughts
-- [sara-lang](https://github.com/sara-panna/sara-lang): the language specification
-- [saralib-std](https://github.com/sara-panna/saralib-std): libraries for sara, written in sara
+## 🔗 Related
 
-*cotta*: Italian for "cooked", as in panna cotta. More in [names](https://github.com/sara-panna/sara-notation/blob/main/docs/names.md).
+[sara-notation](https://github.com/sara-panna/sara-notation) · [sara-lang](https://github.com/sara-panna/sara-lang) · [saralib-std](https://github.com/sara-panna/saralib-std)
+
+*cotta: Italian for "cooked", as in panna cotta.*
