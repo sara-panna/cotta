@@ -74,18 +74,47 @@ let type_decls src =
   in
   go [] None lines
 
+(* さらりの名前を付け替えたとき(後から同じ名前が定義されて隠れたとき)、シグネチャの中の名前も付け替える。
+   語の切れ目は、名前に使える文字(英数字、_、'、?、ASCII の外)の外 *)
+let rename_sig renames (names, text) =
+  let is_name_char c = c = '_' || c = '\'' || c = '?' || Char.code c >= 128
+                       || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') in
+  let replace_word text (x, y) =
+    let n = String.length x and m = String.length text in
+    let rec go i =
+      if i + n > m then text
+      else if String.sub text i n = x
+              && (i = 0 || not (is_name_char text.[i - 1]))
+              && (i + n = m || not (is_name_char text.[i + n]))
+      then String.sub text 0 i ^ y ^ String.sub text (i + n) (m - i - n)
+      else go (i + 1)
+    in
+    go 0
+  in
+  let hit = List.filter (fun (x, _) -> List.mem x names) renames in
+  (List.map (fun n -> match List.assoc_opt n renames with Some y -> y | None -> n) names,
+   List.fold_left replace_word text hit)
+
 let run_file ?(sexp = false) ~show_core path =
   let src = read_file path in
   try
     let defs = Front.compile src in
     Show.brackets := !Front.brackets;
+    (* さらり(saralib)から読んだものも、Core に書き出す。書き出した Core はコアのファイルなので、
+       読み直すときに std は足されない。型の宣言とシグネチャも、さらりのものを先に置く *)
+    let libs = !Front.last_libs in
+    let decls = List.concat_map (fun (lb : Front.lib) -> type_decls lb.text) libs @ type_decls src in
+    let sigs =
+      List.concat_map (fun (lb : Front.lib) -> List.map (rename_sig lb.renames) (signatures lb.text)) libs
+      @ signatures src
+    in
     if show_core then
       print_endline
         ((if sexp then ""
           else "(*# core #*)\n\n"
-               ^ (match type_decls src with [] -> "" | ts -> String.concat "\n" ts ^ "\n\n"))
+               ^ (match decls with [] -> "" | ts -> String.concat "\n" ts ^ "\n\n"))
          ^ String.concat "\n\n"
-           (List.map (fun g -> if sexp then Core.group_to_string g else Show.group_to_sara ~sigs:(signatures src) g)
+           (List.map (fun g -> if sexp then Core.group_to_string g else Show.group_to_sara ~sigs g)
               (* 標準の関数(map など)は書かない。書き出した Core を読み直すと、標準からまた足される *)
               (if sexp then defs
                else List.filter (fun (g : Core.group) -> not (List.exists (fun (d : Core.def) -> List.mem d.name !Front.std_library) g.defs)) defs)))
@@ -144,7 +173,9 @@ let () =
   | [ "--check-data"; p ] ->
       let src = read_file p in
       (match Front.compile ~core_check:false src with
-       | defs -> (match Checkdata.differential src defs with Some s -> print_string s | None -> exit 3)
+       | defs ->
+           let libs = List.map (fun (lb : Front.lib) -> (lb.rel, lb.text, lb.renames)) !Front.last_libs in
+           (match Checkdata.differential ~libs src defs with Some s -> print_string s | None -> exit 3)
        | exception Front.Compile_error m -> prerr_endline ("コンパイルエラー: " ^ m); exit 1)
   | [ "--core-data"; p ] ->
       (match Front.compile (read_file p) with

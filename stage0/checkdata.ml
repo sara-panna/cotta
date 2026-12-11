@@ -61,12 +61,12 @@ let failure m =
       Option.map (fun p -> "(" ^ ctor "Failure" "Failure" (tup [ str name; p ]) ^ " -> inD)") (problem msg)
   | _ -> None
 
-let differential src groups =
+let differential ?(libs = []) src groups =
   (* core/check.sara(正本)は、まだ Concat を知らない。知るまでは比べない *)
   if Core.groups_use_prim Core.Concat groups then None else
   (* fold_right の腕の引数は、束の期待する型を成分ごとに渡す規則で決まる。正本にはまだその規則がない *)
   if List.exists (fun (g : Core.group) -> List.exists (fun (d : Core.def) -> d.name = "fold_right") g.defs) groups then None else
-  let env = add_source (Lazy.force std_env) src in
+  let env = add_source (List.fold_left (fun e (_, t, _) -> add_source e t) (Lazy.force std_env) libs) src in
   let user = add_source empty src in
   let ctors =
     List.map
@@ -82,9 +82,14 @@ let differential src groups =
   (* 標準の関数で Core に足されたもの(map など)は、標準のシグネチャも渡す(ccheck.ml の check_groups と同じ) *)
   let defined = List.concat_map (fun (g : Core.group) -> List.map (fun (d : Core.def) -> d.name) g.defs) groups in
   let std_sigs = List.filter (fun (n, _) -> List.mem n defined && not (List.mem_assoc n user.sigs)) env.sigs in
-  let sigs = List.map (fun (n, t) -> tup [ str n; ty t ]) (user.sigs @ std_sigs) in
+  (* さらり(saralib)から読んで Core に残った定義のシグネチャも(付け替えた名前で) *)
+  let lib_sigs =
+    List.filter (fun (n, _) -> List.mem n defined && not (List.mem_assoc n user.sigs)) (fst (Ccheck.lib_sigs libs))
+  in
+  let std_sigs = List.filter (fun (n, _) -> not (List.mem_assoc n lib_sigs)) std_sigs in
+  let sigs = List.map (fun (n, t) -> tup [ str n; ty t ]) (user.sigs @ lib_sigs @ std_sigs) in
   let want =
-    match Ccheck.check_groups src groups with
+    match Ccheck.check_groups ~libs src groups with
     | None -> Some "(() -> inU)"
     | Some (_, m) -> failure m
     | exception Mismatch _ -> None

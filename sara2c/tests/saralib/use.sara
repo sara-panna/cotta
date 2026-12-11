@@ -1,0 +1,5 @@
+(* 出力: main = (<3, 2, 1> | <1, 2> | 15 | Box 3) *)
+use extra;
+
+(* std(base, more)は use なしで、extra は use で。extra が使う a.b も読まれる *)
+main := (<1, 2, 3> -> reverse | <1, 2> -> backTwice | 5 -> addB | 3 -> Box.Box);

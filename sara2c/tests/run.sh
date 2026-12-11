@@ -150,5 +150,40 @@ if [ -f "$SARALIB/core/check.sara" ]; then
 else
   echo "skip: [検査の差分] saralib-std がありません($SARALIB)"
 fi
+# さらり(saralib)を読むテスト。saralib/lib を SARALIB にして、std/ の直下は use なしで、ほかは use で読まれること。
+# saralib/*.sara は、1 行目の (* 出力: … *) と同じ結果になり、C にしても、Core に書き出して読み直しても同じになること。
+# saralib/errors/*.sara は、1 行目の (* 期待: … *) のコンパイルエラーになること(名前が _nolib で終わるものは SARALIB なしで)。
+FIX=$PWD/sara2c/tests/saralib/lib
+for f in sara2c/tests/saralib/*.sara; do
+  name=saralib/$(basename "$f" .sara)
+  pinned=$(head -1 "$f" | sed -n 's/^(\* 出力: \(.*\) \*)$/\1/p')
+  got=$(SARALIB=$FIX "$ISARA" "$f" 2>&1)
+  if [ -z "$pinned" ] || [ "$got" != "$pinned" ]; then
+    bad=$((bad+1)); echo "FAIL [さらり] $name"; echo "   期待: $pinned"; echo "   実際: $got"; continue
+  fi
+  ok=$((ok+1)); echo "ok   [さらり] $name"
+  SARALIB=$FIX "$ISARA" --core "$f" >"$TMP/srt.sara" 2>&1
+  got=$(SARALIB=$FIX "$ISARA" "$TMP/srt.sara" 2>&1)
+  if [ "$got" = "$pinned" ]; then ok=$((ok+1)); echo "ok   [さらり roundtrip] $name"
+  else bad=$((bad+1)); echo "FAIL [さらり roundtrip] $name: $got"; fi
+  for cc in ${CCS:-gcc clang}; do
+    command -v "$cc" >/dev/null 2>&1 || continue
+    if SARALIB=$FIX "$S2C" "$f" -o "$TMP/s.c" 2>"$TMP/ce" && "$cc" -std=c2x -O2 -Wall -Wextra -pedantic -Werror "$TMP/s.c" -o "$TMP/s" 2>"$TMP/cc.err" \
+       && [ "$("$TMP/s" 2>&1)" = "$pinned" ]; then ok=$((ok+1)); echo "ok   [さらり $cc] $name"
+    else bad=$((bad+1)); echo "FAIL [さらり $cc] $name: $(cat "$TMP/ce" "$TMP/cc.err" | head -3)"; fi
+  done
+done
+for f in sara2c/tests/saralib/errors/*.sara; do
+  name=saralib/errors/$(basename "$f" .sara)
+  want=$(head -1 "$f" | sed -n 's/^(\* 期待: \(.*\) \*)$/\1/p')
+  case "$name" in *_nolib) lib="" ;; *) lib=$FIX ;; esac
+  e1=$(env -u SARALIB ${lib:+SARALIB=$lib} "$ISARA" "$f" 2>&1 >/dev/null); c1=$?
+  e2=$(env -u SARALIB ${lib:+SARALIB=$lib} "$S2C" "$f" -o "$TMP/e.c" 2>&1 >/dev/null); c2=$?
+  if [ -n "$want" ] && [ "$c1" = 1 ] && [ "$c2" = 1 ] && [ "$e1" = "$want" ] && [ "$e2" = "$want" ]; then
+    ok=$((ok+1)); echo "ok   [さらり compile-error] $name"
+  else
+    bad=$((bad+1)); echo "FAIL [さらり compile-error] $name"; echo "   期待: $want"; echo "   isara: $e1"; echo "   sara2c: $e2"
+  fi
+done
 echo "$ok passed, $bad failed"
 [ $bad = 0 ]

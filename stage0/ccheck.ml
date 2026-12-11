@@ -339,24 +339,49 @@ let line_of_def src name =
    - シグネチャのある定義は、本体をシグネチャの型で確かめる。
    - シグネチャのない関数(と、呼び合う組の定義)は、それだけでエラー(関数にはシグネチャが要る)。
    - シグネチャのない値の定義は、式から型を組み立てて、下の定義で使う。 *)
-let check_groups (src : string) (groups : Core.group list) : (int * string) option =
-  let env = add_source (Lazy.force std_env) src in
+(* さらりのファイルのシグネチャ。隠されて付け替えた名前は、新しい名前で。(名前, 型) と (名前, (場所, ソース, 元の名前)) *)
+let lib_sigs (libs : (string * string * (string * string) list) list) =
+  List.concat_map
+    (fun (rel, text, renames) ->
+      List.map
+        (fun (n, t) ->
+          let n' = match List.assoc_opt n renames with Some y -> y | None -> n in
+          ((n', t), (n', (rel, text, n))))
+        (add_source empty text).sigs)
+    libs
+  |> List.split
+
+let check_groups ?(libs = []) (src : string) (groups : Core.group list) : (int * string) option =
+  let env = add_source (List.fold_left (fun e (_, t, _) -> add_source e t) (Lazy.force std_env) libs) src in
   let user = add_source empty src in
+  let lsigs, lwhere = lib_sigs libs in
+  (* 利用者が隠した名前のさらりのシグネチャは、利用者の定義には使わない(付け替えた名前のほうに付いている) *)
+  let lsigs = List.filter (fun (n, _) -> not (List.mem_assoc n user.sigs)) lsigs in
   (* 標準の関数のうち、Core に足されたもの(map など)は、標準のシグネチャで知っている *)
   let defined = List.concat_map (fun (g : Core.group) -> List.map (fun (d : Core.def) -> d.name) g.defs) groups in
   let std_known =
     List.filter (fun (n, _) -> List.mem n defined && not (List.mem_assoc n user.sigs)) (Lazy.force std_env).sigs
   in
-  let known = ref (user.sigs @ std_known) in
+  let lib_known = List.filter (fun (n, _) -> List.mem n defined) lsigs in
+  let known = ref (user.sigs @ lib_known @ std_known) in
   let sc () = { env; locals = []; known = !known } in
   let is_fun = function Lam _ -> true | _ -> false in
   List.find_map
     (fun (g : Core.group) ->
       List.find_map
         (fun (d : Core.def) ->
-          let at m = Some (line_of_def src d.name, d.name ^ ": " ^ m) in
+          let at m =
+            match List.assoc_opt d.name lwhere with
+            | Some (rel, text, orig) when not (List.mem_assoc d.name user.sigs) ->
+                Some (line_of_def text orig, "さらりの " ^ rel ^ " の " ^ orig ^ ": " ^ m)
+            | _ -> Some (line_of_def src d.name, d.name ^ ": " ^ m)
+          in
           (* 標準の関数(map など)は、標準のシグネチャで確かめる *)
-          let own = match List.assoc_opt d.name user.sigs with Some t -> Some t | None -> List.assoc_opt d.name (Lazy.force std_env).sigs in
+          let own =
+            match List.assoc_opt d.name user.sigs with
+            | Some t -> Some t
+            | None -> (match List.assoc_opt d.name lsigs with Some t -> Some t | None -> List.assoc_opt d.name (Lazy.force std_env).sigs)
+          in
           match own with
           | Some t -> (try solve (check (sc ()) d.value (rigid t)); None with Error m -> at m)
           | None when is_fun d.value || g.recursive -> at "関数にはシグネチャが要ります"

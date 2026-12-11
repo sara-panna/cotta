@@ -256,6 +256,15 @@ let tokenize (src : string) : tok array =
       done;
       push Num st !i (String.sub src st (!i - st))
     end
+    else if c = '%' && word_start_len src (!i + 1) > 0 then begin
+      (* コンパイラが付けた名前(core のファイルだけ)。さらりの隠れた名前 %std_list'revOnto のように ' も含む *)
+      incr i;
+      while !i < n && (word_char_len src !i > 0 || src.[!i] = '\'') do
+        i := !i + (let l = word_char_len src !i in if l = 0 then 1 else l)
+      done;
+      if !i < n && src.[!i] = '?' then incr i;
+      push Word st !i (String.sub src st (!i - st))
+    end
     else if word_start_len src !i > 0 then begin
       let continue = ref true in
       while !continue && !i < n do
@@ -1253,14 +1262,15 @@ let decl_errors (src : string) (toks : tok array) : (int * string) list =
         with Parse m -> Some (line_of src st.(0).a, "型が読めません: " ^ m))
     (statements toks)
 
-let check_source (src : string) : (int * string) option =
+let check_source ?(libs = []) (src : string) : (int * string) option =
   let toks = tokenize src in
   match decl_errors src toks with
   | e :: _ -> Some e
   | [] ->
   let user = add_source empty src in
   let defs = definitions toks in
-  let base = add_source (Lazy.force std_env) src in
+  (* さらりのファイル(暗黙の std と use)のシグネチャと型も、利用者のものの下に見える *)
+  let base = add_source (List.fold_left add_source (Lazy.force std_env) libs) src in
   let hidden = List.filter (fun (n, _, _, _) -> not (List.mem_assoc n user.sigs)) defs in
   let base = { base with sigs = List.filter (fun (n, _) -> not (List.exists (fun (m, _, _, _) -> m = n) hidden)) base.sigs } in
   let errors =

@@ -1,0 +1,3 @@
+(* 期待: コンパイルエラー: 4行目: さらりの bad/bad.sara の wrong: 型が合いません: Str と Int *)
+use bad;
+main := 1 -> wrong;

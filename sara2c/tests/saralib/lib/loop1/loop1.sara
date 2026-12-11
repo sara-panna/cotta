@@ -1,0 +1,4 @@
+use loop2;
+
+one : Int;
+one := 1;
