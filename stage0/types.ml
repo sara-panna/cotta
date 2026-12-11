@@ -1267,10 +1267,11 @@ let check_source ?(libs = []) (src : string) : (int * string) option =
   match decl_errors src toks with
   | e :: _ -> Some e
   | [] ->
+  (* さらりのファイル(暗黙の std と use)のシグネチャと型も、利用者のものの下に見える。
+     束の別名(LangTag など)は読んだときに覚えるので、利用者のシグネチャより先に読む *)
+  let base = add_source (List.fold_left add_source (Lazy.force std_env) libs) src in
   let user = add_source empty src in
   let defs = definitions toks in
-  (* さらりのファイル(暗黙の std と use)のシグネチャと型も、利用者のものの下に見える *)
-  let base = add_source (List.fold_left add_source (Lazy.force std_env) libs) src in
   let hidden = List.filter (fun (n, _, _, _) -> not (List.mem_assoc n user.sigs)) defs in
   let base = { base with sigs = List.filter (fun (n, _) -> not (List.exists (fun (m, _, _, _) -> m = n) hidden)) base.sigs } in
   let errors =
