@@ -77,7 +77,10 @@ let differential src groups =
         ctor "Ctor" "Ctor" (tup [ Coredata.num c.csumid; Coredata.num c.ctag; str c.csum; str c.cname; scheme ]))
       !Prelude.ctors
   in
-  let sigs = List.map (fun (n, t) -> tup [ str n; ty t ]) user.sigs in
+  (* 標準の関数で Core に足されたもの(map など)は、標準のシグネチャも渡す(ccheck.ml の check_groups と同じ) *)
+  let defined = List.concat_map (fun (g : Core.group) -> List.map (fun (d : Core.def) -> d.name) g.defs) groups in
+  let std_sigs = List.filter (fun (n, _) -> List.mem n defined && not (List.mem_assoc n user.sigs)) env.sigs in
+  let sigs = List.map (fun (n, t) -> tup [ str n; ty t ]) (user.sigs @ std_sigs) in
   let want =
     match Ccheck.check_groups src groups with
     | None -> Some "(() -> inU)"

@@ -600,6 +600,10 @@ in?    : Range Int => Int => u'Int +| d'Int;
 at?    : Index => A* => u'A +| d'();
 slice? : Range Index => A* => u'A* +| d'();
 
+map        : (A => B) => [A* => B*];
+fold_left  : B => ((A | B) => B) => [A* => B];
+fold_right : ( ((A | B) => B) | (() => B) ) => [A* => B];
+
 concat        : Str* => Str;
 join          : Str => Str* => Str;
 lenBytes      : Str => Int;

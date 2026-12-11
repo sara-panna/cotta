@@ -1289,6 +1289,9 @@ let run_items ?(pending_ok = false) ~is_std scope items =
 
 (* check: シグネチャを頼りに、定義の型を検査する(Types.check_source)。REPL で式を評価するときは false
    (REPL は値と型のヒントを並べて見せるので、型が合わなくても値を出す) *)
+(* 標準の関数(prelude.sara の rec の組)の名前。compile が出力に足す。--core の表示では書かない *)
+let std_library : string list ref = ref []
+
 let compile ?(check = true) ?(core_check = true) ?(pending_ok = false) (src : string) : Core.group list =
   (* 標準を先に読んで、構成子と定義を登録する。そのあとで利用者のソースを読む
      (標準の中の Up / Down は、利用者の type より先に決まる) *)
@@ -1297,8 +1300,12 @@ let compile ?(check = true) ?(core_check = true) ?(pending_ok = false) (src : st
   let std_items = program (lex Stdsrc.source) in
   Prelude.loading_std := false;
   let std_scope, std_defs = run_items ~is_std:true Names.empty std_items in
+  (* 標準の定義は 2 種類。rec の付いたもの(map、fold_left など)は、ふつうの関数として出力に足す。
+     それ以外(std' の糖衣の意味と、別名)は、展開してから消す *)
+  let std_lib, std_sugar = List.partition (fun (g : Core.group) -> g.recursive) std_defs in
+  std_library := List.concat_map (fun (g : Core.group) -> List.map (fun (d : Core.def) -> d.name) g.defs) std_lib;
   Opt.std_defs :=
-    List.concat_map (fun (g : Core.group) -> List.map (fun (d : Core.def) -> (d.name, d.value)) g.defs) std_defs;
+    List.concat_map (fun (g : Core.group) -> List.map (fun (d : Core.def) -> (d.name, d.value)) g.defs) std_sugar;
   Prelude.limit := max_int;
   core_file := false;
   let items = program (lex src) in
@@ -1323,6 +1330,29 @@ let compile ?(check = true) ?(core_check = true) ?(pending_ok = false) (src : st
               { d with value })
             g.defs })
     defs
+  in
+  (* 使っている標準の関数(rec の組)を、利用者の定義より前に足す。使わないものは足さない *)
+  let out =
+    let simplified =
+      List.map
+        (fun (g : Core.group) ->
+          { g with defs = List.map (fun (d : Core.def) -> { d with value = Opt.simplify d.value }) g.defs })
+        std_lib
+    in
+    let names_of (g : Core.group) = List.map (fun (d : Core.def) -> d.name) g.defs in
+    let uses (g : Core.group) =
+      List.fold_left (fun acc (d : Core.def) -> Opt.S.union acc (Opt.fv d.value)) Opt.S.empty g.defs
+    in
+    let rec close need =
+      let more =
+        List.fold_left
+          (fun acc g -> if List.exists (fun n -> Opt.S.mem n need) (names_of g) then Opt.S.union acc (uses g) else acc)
+          need simplified
+      in
+      if Opt.S.equal more need then need else close more
+    in
+    let need = close (List.fold_left (fun acc g -> Opt.S.union acc (uses g)) Opt.S.empty out) in
+    List.filter (fun g -> List.exists (fun n -> Opt.S.mem n need) (names_of g)) simplified @ out
   in
   (* Core は型の検査を必要とする(sara-lang の core-and-execution-model.md「Core の型」)。
      どのプログラムも、Core にしたあとで、わからないものを通さずに確かめる *)

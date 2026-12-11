@@ -26,3 +26,18 @@ inD := 二択.Down;
    try_lift: そうでないとき。結果を Up で包む。 *)
 std'try_flat l f := l -> { Up(v) |-> v -> (() -> f) ; Down(e) |-> e -> 二択.Down };
 std'try_lift l f := l -> { Up(v) |-> v -> (() -> f) -> 二択.Up ; Down(e) |-> e -> 二択.Down };
+
+(* ---- 標準の関数 ----
+   rec の付いた定義は、展開せず、ふつうの関数として使う側の Core に足す(使うものだけ)。
+   1次元の map と畳み込みは名前の関数(sara-lang、2026-12-11)。名前は fold_left と fold_right。
+   一歩が受ける束は (h | r): 外から来る要素 h が上、回していく r が下。 *)
+rec map : (A => B) => [A* => B*];
+rec map f := _ -> (:)? -> { Up(h | t) |-> ((h -> f) | (t -> map f)) -> (:) ; Down |-> <> };
+
+(* fold_left 初期値 一歩。左から回す *)
+rec fold_left : B => ((A | B) => B) => [A* => B];
+rec fold_left z step := _ -> (:)? -> { Up(h | t) |-> t -> fold_left ((h | z) -> step) step ; Down |-> z };
+
+(* fold_right ( 一歩 | 空のとき )。uncons と同じ腕の束で、上の腕には残りを畳んだもの r が来る *)
+rec fold_right : ( ((A | B) => B) | (() => B) ) => [A* => B];
+rec fold_right arms := _ -> (:)? -> { Up(h | t) |-> (h | (t -> fold_right arms)) -> arms.1 ; Down |-> () -> arms.2 };

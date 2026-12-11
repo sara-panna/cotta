@@ -85,7 +85,10 @@ let run_file ?(sexp = false) ~show_core path =
           else "(*# core #*)\n\n"
                ^ (match type_decls src with [] -> "" | ts -> String.concat "\n" ts ^ "\n\n"))
          ^ String.concat "\n\n"
-           (List.map (fun g -> if sexp then Core.group_to_string g else Show.group_to_sara ~sigs:(signatures src) g) defs))
+           (List.map (fun g -> if sexp then Core.group_to_string g else Show.group_to_sara ~sigs:(signatures src) g)
+              (* 標準の関数(map など)は書かない。書き出した Core を読み直すと、標準からまた足される *)
+              (if sexp then defs
+               else List.filter (fun (g : Core.group) -> not (List.exists (fun (d : Core.def) -> List.mem d.name !Front.std_library) g.defs)) defs)))
     else
       let env = Core.run defs in
       match Core.Env.find_opt "main" env with

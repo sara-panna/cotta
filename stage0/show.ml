@@ -201,7 +201,7 @@ let rec flat e =
   | List xs -> "<" ^ String.concat ", " (List.map flat xs) ^ ">"
   | Proj (i, Var x) -> nm x ^ "." ^ string_of_int i
   | App _ when juxt e <> None ->
-      (match juxt e with Some (g, args) -> String.concat " " (nm g :: List.map flat_atom args) | None -> assert false)
+      (match juxt e with Some (g, args) -> String.concat " " (nm g :: List.map flat_arg args) | None -> assert false)
   | App _ | Inject _ | Proj _ | Switch _ | Prim ((Cons | Concat), _) ->
       let h, sts = chain e in
       String.concat " -> " (flat_head h :: List.map flat_stage sts)
@@ -216,11 +216,14 @@ let rec flat e =
 
 and flat_atom e = if is_atom e then flat e else "(" ^ flat e ^ ")"
 
+(* 関数に渡す引数。fn [ ] はカッコで包む(map fn [ … ] は「map fn」に見えるから) *)
+and flat_arg e = match e with Lam _ -> "(" ^ flat e ^ ")" | _ -> flat_atom e
+
 and flat_head h = match h with Prim _ | Let _ | Open _ -> "(" ^ flat h ^ ")" | _ -> flat h
 
 and flat_stage = function
   | SFn (g, []) -> flat_atom g
-  | SFn (g, cs) -> String.concat " " (List.map flat_atom (g :: cs))
+  | SFn (g, cs) -> String.concat " " (flat_atom g :: List.map flat_arg cs)
   | SName n -> n
   | SProj i -> "_." ^ string_of_int i
   | SSwitch arms -> "{ " ^ String.concat " ; " (List.map flat_arm arms) ^ " }"
@@ -334,6 +337,9 @@ and operand ~ind ~col e =
     ("(" :: join [ pad (ind + 2) ] (block ~ind:(ind + 2) ~col:(ind + 2) e)) @ [ pad ind ^ ")" ]
   else add (join [ "(" ] (block ~ind ~col:(col + 1) e)) ")"
 
+and arg_operand ~ind ~col e =
+  match e with Lam _ -> add (join [ "(" ] (block ~ind ~col:(col + 1) e)) ")" | _ -> operand ~ind ~col e
+
 and head ~ind ~col h =
   match h with
   | Prim _ | Let _ | Open _ -> operand ~ind ~col h
@@ -373,8 +379,8 @@ and stage ~ind ~col ls st =
         List.fold_left
           (fun ls c ->
             let cur = last_col ~col ls in
-            if (not (has_let c)) && cur + 1 + len (flat_atom c) <= width then add ls (" " ^ flat_atom c)
-            else join (add ls " ") (operand ~ind ~col:(cur + 1) c))
+            if (not (has_let c)) && cur + 1 + len (flat_arg c) <= width then add ls (" " ^ flat_arg c)
+            else join (add ls " ") (arg_operand ~ind ~col:(cur + 1) c))
           (add ls (" -> " ^ flat_atom g))
           cs
     | _ -> ls @ [ pad (ind + 2) ^ "-> " ^ s ]

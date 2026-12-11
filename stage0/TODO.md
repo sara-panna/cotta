@@ -228,10 +228,15 @@ REPL とファイル実行ができる。これを、sara そのもので書き�
    - 済(2026-12-11): シグネチャの一番右の [ データ => 結果 ](front.ml の check_apply / check_stage、types.ml、show.ml)。
      まだ: 書かない定義の「f x は結果がまだ関数のときだけ」(仕様にあるが、まだ確かめていない)。
    - まだ(2026-12-11): 1次元の map と畳み込みは名前の関数(map、foldl、foldr)にした。stage0 の標準にはまだない。
-     map は、ふつうの定義(`rec map f := …`)として書けば stage0 でも sara2c でも動く。ただ prelude.sara は std' の糖衣を展開する定義しか置けないので、
-     map をどこに置くか(cotta の prelude か、saralib-std の std か)が決まってから足す。
+     済(2026-12-11): Str の中身にさわって約束(妥当な UTF-8)を壊せるものだけ Core、組み合わせで書けるものは std、と決めた(持ち主)。
+     map、fold_left、fold_right は prelude.sara に rec の定義として書いた。rec の付いた標準の定義は展開せず、使うものだけを Core に足す
+     (--core の表示では書かない)。fold_left は `fold_left 初期値 一歩`、一歩の束は `(h | r)`。fold_right は `( 一歩 | 空のとき )`。
+     fold_right の腕の引数の型を決めるため、ccheck.ml の check で、束の期待する型を成分ごとに渡すようにした。
+     まだ: saralib-std の core/check.sara にはこの規則がないので、fold_right を使うプログラムは検査の差分テストを飛ばす(fold_right と f"…" を一緒に使うテストだけ)。
+     まだ: fold_right の腕に遅延箱 `[ 0 ]` を渡せるか(sara-lang の open-issues.md)。
+     済(2026-12-11): fn [ ] を引数に渡すときはカッコで包む(map (fn [ … ]))。カッコなしはエラー。show.ml もカッコを付けて書く。
      sara2typst はいまも 1次元の `*[ ]` `/[ ]` `\[ ]` を読んで屋根に組んでいる。名前から屋根に組むように直す。
-     foldl と foldr の形(一歩の束の並び、引数の順、foldr を分岐の形にするか)は未決。sara-lang の docs/open-issues.md。
+     名前は fold_left と fold_right(2026-12-11、持ち主)。
 2. tsubaki2sara: nyanrus/tsubaki(Julia に似た言語)のプログラムを sara に変換して、std.lang の対応づけ(Alignment)の実力を見る。
 3. ほかの言語へ(下)。
 

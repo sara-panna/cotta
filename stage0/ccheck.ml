@@ -226,6 +226,9 @@ let rec gather sc e : ty * item list =
 and check sc e want : item list =
   match e, prune want with
   | Lam (x, b), TFun (p, r) -> check (with_local sc x p) b r
+  (* 束の期待する型は、成分ごとに渡す。fold_right ( fn [ (h | r) |-> … ] | fn [ () |-> … ] ) の腕の引数が、外から決まる。
+     saralib-std の正本(core/check.sara)にはまだない *)
+  | Tuple xs, TTup l when List.length xs = List.length l -> List.concat (List.map2 (fun x (_, t) -> check sc x t) xs l)
   | _ -> let t, is = gather sc e in is @ [ Fits (want, t) ]
 
 and gather_all sc xs =
@@ -339,7 +342,12 @@ let line_of_def src name =
 let check_groups (src : string) (groups : Core.group list) : (int * string) option =
   let env = add_source (Lazy.force std_env) src in
   let user = add_source empty src in
-  let known = ref user.sigs in
+  (* 標準の関数のうち、Core に足されたもの(map など)は、標準のシグネチャで知っている *)
+  let defined = List.concat_map (fun (g : Core.group) -> List.map (fun (d : Core.def) -> d.name) g.defs) groups in
+  let std_known =
+    List.filter (fun (n, _) -> List.mem n defined && not (List.mem_assoc n user.sigs)) (Lazy.force std_env).sigs
+  in
+  let known = ref (user.sigs @ std_known) in
   let sc () = { env; locals = []; known = !known } in
   let is_fun = function Lam _ -> true | _ -> false in
   List.find_map
@@ -347,7 +355,9 @@ let check_groups (src : string) (groups : Core.group list) : (int * string) opti
       List.find_map
         (fun (d : Core.def) ->
           let at m = Some (line_of_def src d.name, d.name ^ ": " ^ m) in
-          match List.assoc_opt d.name user.sigs with
+          (* 標準の関数(map など)は、標準のシグネチャで確かめる *)
+          let own = match List.assoc_opt d.name user.sigs with Some t -> Some t | None -> List.assoc_opt d.name (Lazy.force std_env).sigs in
+          match own with
           | Some t -> (try solve (check (sc ()) d.value (rigid t)); None with Error m -> at m)
           | None when is_fun d.value || g.recursive -> at "関数にはシグネチャが要ります"
           | None ->
