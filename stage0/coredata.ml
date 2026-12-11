@@ -33,6 +33,7 @@ let bare t c = ctor t c "()"
 
 let prim_ctor = function
   | Add -> "Add" | Sub -> "Sub" | Mul -> "Mul" | Div -> "Div" | Mod -> "Mod" | Cons -> "Cons"
+  | Concat -> "Concat"   (* core_eval.sara はまだ持たない(differential は Concat のある Core を比べない) *)
 
 let test_ctor = function Eq -> "Eq" | Lt -> "Lt" | Uncons -> "Uncons"
 
@@ -121,6 +122,8 @@ let limit = 10_000
 (* プログラムの Core と、core.ml で動かした結果(want)を、sara の定義として書き出す。
    比べられないとき(結果が関数を含むなど)は None *)
 let differential groups =
+  (* core_eval.sara(正本)は、まだ Concat を知らない。知るまでは比べない *)
+  if groups_use_prim Concat groups then None else
   let want =
     max_depth := limit;
     try

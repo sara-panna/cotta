@@ -1,4 +1,4 @@
-(* 色分け。sara-notation の docs/02a-formatter-and-ide.md の「色分け(役割で分ける、Idris 風)」に従う。
+(* 色分け。sara-lang の docs/formatter-and-ide.md の「色分け(役割で分ける、Idris 風)」に従う。
    色は補助で、色がなくても意味は変わらない。
 
    配色は白い背景の値(oklch)。暗い背景では明るさを反転して使う。

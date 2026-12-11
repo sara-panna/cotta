@@ -84,6 +84,7 @@ let ctor_q s t =
 let op = function
   | Add -> "+" | Sub -> "-" | Mul -> "*" | Div -> "/" | Mod -> "mod"
   | Cons -> "(:)"
+  | Concat -> "concat"
 
 let test_op = function Eq -> "=" | Lt -> "<" | Uncons -> "uncons"
 
@@ -149,6 +150,7 @@ let rec chain e =
   | Proj (i, t) -> let h, st = chain t in (h, st @ [ SProj i ])
   | Switch (s, arms, e) -> let h, st = chain s in (h, st @ [ SSwitch (Opt.all_arms arms e) ])
   | Prim (Cons, [ a; b ]) -> (Tuple [ a; b ], [ SName "(:)" ])
+  | Prim (Concat, [ a ]) -> let h, st = chain a in (h, st @ [ SName "concat" ])
   | _ -> (e, [])
 
 let is_atom = function
@@ -200,7 +202,7 @@ let rec flat e =
   | Proj (i, Var x) -> nm x ^ "." ^ string_of_int i
   | App _ when juxt e <> None ->
       (match juxt e with Some (g, args) -> String.concat " " (nm g :: List.map flat_atom args) | None -> assert false)
-  | App _ | Inject _ | Proj _ | Switch _ | Prim (Cons, _) ->
+  | App _ | Inject _ | Proj _ | Switch _ | Prim ((Cons | Concat), _) ->
       let h, sts = chain e in
       String.concat " -> " (flat_head h :: List.map flat_stage sts)
   | Guard (arms, e) ->
@@ -296,7 +298,7 @@ let rec block ~ind ~col e =
           join [ (if i = 0 then "< " else pad ind ^ ", ") ] l
         in
         List.concat (List.mapi item xs) @ [ pad ind ^ ">" ]
-    | App _ | Inject _ | Proj _ | Switch _ | Prim (Cons, _) ->
+    | App _ | Inject _ | Proj _ | Switch _ | Prim ((Cons | Concat), _) ->
         let h, sts = chain e in
         let hl = head ~ind ~col h in
         List.fold_left (fun ls st -> stage ~ind ~col ls st) hl sts

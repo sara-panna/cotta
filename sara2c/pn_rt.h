@@ -505,6 +505,31 @@ PN_API bool pn_lt_b(pn_val a, pn_val b) {
 }
 
 
+/* ---- 文字列をつなぐ ---- */
+
+/* <s1, s2, …> -> concat。リストの所有権を受け取る。確保は 1 回(長さを先に数える) */
+PN_API pn_val pn_concat(pn_val xs) {
+  if (xs->kind != PN_LIST) pn_fail("concat は Str のリストを受けます");
+  size_t len = 0;
+  for (uint32_t i = 0; i < xs->n; i++) {
+    pn_val s = pn_list_at(xs, i);
+    if (s->kind != PN_STR) pn_fail("concat はリストの中の Str だけをつなぎます");
+    len += s->n;
+  }
+  if (len > UINT32_MAX) pn_fail("文字列が長すぎます");
+  pn_val o = pn_alloc(PN_STR, len + 1);
+  o->n = (uint32_t)len;
+  char *p = (char *)o->f;
+  for (uint32_t i = 0; i < xs->n; i++) {
+    pn_val s = pn_list_at(xs, i);
+    memcpy(p, pn_str_data(s), s->n);
+    p += s->n;
+  }
+  *p = '\0';
+  pn_drop(xs);
+  return o;
+}
+
 /* ---- 表示(stage0 の Core.show と同じ書式) ---- */
 
 PN_API void pn_show_str(FILE *o, pn_val v) {

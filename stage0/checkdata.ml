@@ -62,6 +62,8 @@ let failure m =
   | _ -> None
 
 let differential src groups =
+  (* core/check.sara(正本)は、まだ Concat を知らない。知るまでは比べない *)
+  if Core.groups_use_prim Core.Concat groups then None else
   let env = add_source (Lazy.force std_env) src in
   let user = add_source empty src in
   let ctors =

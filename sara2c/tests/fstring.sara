@@ -1,0 +1,14 @@
+(* 出力: main = ("こんにちは、さらさん" | "a{と}b" | "" | "x" | "行1\npq!" | "のぞみ" | "" | "A😀B") *)
+(* f"…" は <…> -> concat の書きかえ(sara-lang の types-and-stdlib.md)。埋めこめるのは Str だけ *)
+greet : Str => Str;
+greet := _ -> name |-> f"こんにちは、{name}さん";
+two : (Str | Str) => Str;
+two := _ -> (a | b) |-> f"{a}{{と}}{b}";
+main := ( "さら" -> greet
+        | ("a" | "b") -> two
+        | f""
+        | f"{"x"}"
+        | f"行1\n{ <"p", "q"> -> concat }!"
+        | <"の", "ぞ", "み"> -> concat
+        | <> -> concat
+        | f"\u{41}{"\u{1F600}"}B" );

@@ -216,6 +216,24 @@ let tokenize (src : string) : tok array =
         if at "(*" then (incr d; i := !i + 2) else if at "*)" then (decr d; i := !i + 2) else incr i
       done
     end
+    else if at "f\"" then begin
+      (* f"…{式}…" は concat で Str になる(埋め込みの式の型は、Core の検査が concat : Str* => Str で確かめる) *)
+      i := !i + 2;
+      let depth = ref 0 in
+      while !i < n && (!depth > 0 || src.[!i] <> '"') do
+        (match src.[!i] with
+         | '\\' when !depth = 0 -> incr i
+         | '{' -> if not (!depth = 0 && at "{{") then incr depth else incr i
+         | '}' -> if !depth > 0 then decr depth else if at "}}" then incr i
+         | '"' ->
+             incr i;
+             while !i < n && src.[!i] <> '"' do (if src.[!i] = '\\' then incr i); incr i done
+         | _ -> ());
+        incr i
+      done;
+      i := min n (!i + 1);
+      push Str st !i (String.sub src st (!i - st))
+    end
     else if c = '"' then begin
       incr i;
       while !i < n && src.[!i] <> '"' do (if src.[!i] = '\\' then incr i); incr i done;

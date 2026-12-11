@@ -27,6 +27,7 @@ type const =
 type prim =
   | Add | Sub | Mul | Div | Mod
   | Cons               (* (:) は先頭に 1 つ足す *)
+  | Concat             (* concat: Str* を 1 つの Str につなぐ(f"…" の展開先) *)
 
 (* テスト。腕が受け取るもの: Eq と Lt は ()、Uncons は (先頭 | 残り) *)
 type test = Eq | Lt | Uncons
@@ -72,6 +73,7 @@ let tag2 = 2
 let prim_name = function
   | Add -> "add" | Sub -> "sub" | Mul -> "mul" | Div -> "div" | Mod -> "mod"
   | Cons -> "cons"
+  | Concat -> "concat"
 
 let test_name = function Eq -> "eq" | Lt -> "lt" | Uncons -> "uncons"
 
@@ -148,6 +150,22 @@ let rec pretty indent s =
 let def_sexp { name; value } = node "def" [ Atom name; to_sexp value ]
 
 (* rec の組は (rec (def …) (def …))、そうでなければ (def …) *)
+(* その演算を使っているか(差分テストで、正本 core_eval.sara がまだ知らない演算を飛ばすため) *)
+let rec uses_prim p = function
+  | Var _ | Const _ -> false
+  | Let (_, a, b) | App (a, b) | Open (_, a, b) -> uses_prim p a || uses_prim p b
+  | Tuple xs | List xs -> List.exists (uses_prim p) xs
+  | Inject (_, _, a) | Proj (_, a) | Lam (_, a) -> uses_prim p a
+  | Switch (s, arms, fb) ->
+      uses_prim p s || List.exists (fun a -> uses_prim p a.body) arms
+      || (match fb with Some f -> uses_prim p f.ebody | None -> false)
+  | Prim (q, xs) -> q = p || List.exists (uses_prim p) xs
+  | Guard (arms, e) ->
+      uses_prim p e || List.exists (fun a -> List.exists (uses_prim p) a.args || uses_prim p a.gbody) arms
+
+let groups_use_prim p groups =
+  List.exists (fun g -> List.exists (fun d -> uses_prim p d.value) g.defs) groups
+
 let group_to_string { recursive; defs } =
   if recursive then pretty 0 (node "rec" (List.map def_sexp defs))
   else String.concat "\n" (List.map (fun d -> pretty 0 (def_sexp d)) defs)
@@ -206,7 +224,7 @@ let arith p a b =
       else if p = Div then (if b > 0L then Int64.pred q else Int64.succ q)
       else if b > 0L then Int64.add r b
       else Int64.sub r b
-  | Cons -> fail "算術ではありません"
+  | Cons | Concat -> fail "算術ではありません"
 
 (* 構造の等しさ。関数を含まないデータなら、どの型でも比べられる。
    型が違えば(別の和の構成子、Int と Str など)等しくない。関数に当たったら止まる(関数の等しさは決められない)。
@@ -239,6 +257,9 @@ let prim p args =
   | (Add | Sub | Mul | Div | Mod), [ VInt a; VInt b ] -> VInt (arith p a b)
   | Cons, [ h; VList t ] -> VList (h :: t)
   | Cons, _ -> fail "(:) の残りがリストではありません"
+  | Concat, [ VList xs ] ->
+      VStr (String.concat "" (List.map (function VStr s -> s | _ -> fail "concat はリストの中の Str だけをつなぎます") xs))
+  | Concat, _ -> fail "concat は Str のリストを受けます"
   | _ -> fail ("演算の引数が合いません: " ^ prim_name p)
 
 (* テストを調べる。成り立てば、腕が受け取るもの *)

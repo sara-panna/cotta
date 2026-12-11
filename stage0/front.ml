@@ -16,10 +16,14 @@ let error line msg =
 
 (* ---- 字句 ---- *)
 
+(* f"…" の部品: 文字列の部分と、{ } の中の式(のソースと、その始まりの行) *)
+type fpart = FText of string | FCode of string * int
+
 type token =
   | NAME of string
   | NUM of int64
   | STR of string
+  | FSTR of fpart list             (* f"…{式}…" *)
   | HOLE_AT of int
   | SYM of string
   | EOF
@@ -32,9 +36,28 @@ let symbols =
 (* いま読んだファイルに (*# core #*) の印があったか *)
 let core_file = ref false
 
-let lex (src : string) : (token * int) array =
+(* 文字列のエスケープ(改行 n、タブ t、ほかの字はそのまま、u{HEX} は Unicode のスカラ値)。i はバックスラッシュの次の位置。読んだ字を b に足して、次の位置を返す *)
+let escape line src i b =
   let n = String.length src in
-  let out = ref [] and line = ref 1 and i = ref 0 in
+  match src.[i] with
+  | 'n' -> Buffer.add_char b '\n'; i + 1
+  | 't' -> Buffer.add_char b '\t'; i + 1
+  | 'u' when i + 1 < n && src.[i + 1] = '{' ->
+      let close = try String.index_from src (i + 2) '}' with Not_found -> raise (Compile_error (Printf.sprintf "%d行目: %s" line "\\u{ が閉じていません")) in
+      let hex = String.sub src (i + 2) (close - i - 2) in
+      let bad () = raise (Compile_error (Printf.sprintf "%d行目: %s" line ("\\u{" ^ hex ^ "} は Unicode のスカラ値ではありません"))) in
+      if hex = "" || String.length hex > 6
+         || not (String.for_all (fun c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) hex)
+      then bad ();
+      let cp = int_of_string ("0x" ^ hex) in
+      if not (Uchar.is_valid cp) then bad ();
+      Buffer.add_utf_8_uchar b (Uchar.of_int cp);
+      close + 1
+  | ch -> Buffer.add_char b ch; i + 1
+
+let lex ?(line0 = 1) (src : string) : (token * int) array =
+  let n = String.length src in
+  let out = ref [] and line = ref line0 and i = ref 0 in
   let starts s =
     let k = String.length s in
     !i + k <= n && String.sub src !i k = s
@@ -80,6 +103,49 @@ let lex (src : string) : (token * int) array =
       push (HOLE_AT (cp - 0x245F));
       i := !i + len
     end
+    else if starts "f\"" then begin
+      (* f"…{式}…": 補間文字列。部品に分けて FSTR にする(パーサーが <"…", 式, "…"> -> concat に展開する)。
+         波括弧そのものは {{ と }} と書く。文字列の部分のエスケープは "…" と同じ *)
+      let l0 = !line in
+      let parts = ref [] and b = Buffer.create 16 in
+      let flush () = if Buffer.length b > 0 then (parts := FText (Buffer.contents b) :: !parts; Buffer.clear b) in
+      i := !i + 2;
+      let closed = ref false in
+      while not !closed do
+        if !i >= n then error l0 "f\"…\" が閉じていません";
+        let c = src.[!i] in
+        if c = '"' then (closed := true; incr i)
+        else if c = '\\' && !i + 1 < n then i := escape !line src (!i + 1) b
+        else if starts "{{" then (Buffer.add_char b '{'; i := !i + 2)
+        else if starts "}}" then (Buffer.add_char b '}'; i := !i + 2)
+        else if c = '}' then error !line "f\"…\" の中で波括弧そのものを書くときは、}} と 2 つ重ねます"
+        else if c = '{' then begin
+          (* { から、対になる } まで。中の "…" は読み飛ばす *)
+          flush ();
+          let cl = !line in
+          incr i;
+          let start = !i and depth = ref 1 in
+          while !depth > 0 do
+            if !i >= n then error cl "f\"…\" の { が閉じていません";
+            (match src.[!i] with
+             | '{' -> incr depth
+             | '}' -> decr depth
+             | '\n' -> incr line
+             | '"' ->
+                 incr i;
+                 while !i < n && src.[!i] <> '"' do (if src.[!i] = '\\' then incr i); incr i done
+             | _ -> ());
+            incr i
+          done;
+          let code = String.sub src start (!i - 1 - start) in
+          if String.trim code = "" then error cl "f\"…\" の { } の中に式がありません";
+          parts := FCode (code, cl) :: !parts
+        end
+        else (if c = '\n' then incr line; Buffer.add_char b c; incr i)
+      done;
+      flush ();
+      out := (FSTR (List.rev !parts), l0) :: !out
+    end
     else if (let cp, _, ok = decode !i in ok && Unicode_ident.is_start cp) then begin
       (* 名前は、どの言語の字でも書ける(Unicode の XID_Start / XID_Continue)。' も使える *)
       let j = ref !i in
@@ -109,26 +175,50 @@ let lex (src : string) : (token * int) array =
     else if c = '%' && not !core then
       error !line "% で始まる名前は、コンパイラが付けた名前です。ファイルの先頭に core の印があるときだけ書けます"
     else if c >= '0' && c <= '9' then begin
+      (* 数字で始まる字句は、くっついた英数字と _ を最後まで読んでから、形で意味を決める。
+         42、1_000_000、0xFF、0b1010、0o755(sara-lang の言語仕様「数値とリテラル」)。表にない形はエラー *)
       let j = ref !i in
-      while !j < n && ((src.[!j] >= '0' && src.[!j] <= '9') || src.[!j] = '_') do
-        incr j
-      done;
-      (match Int64.of_string_opt (String.sub src !i (!j - !i)) with
-       | Some v -> push (NUM v)
-       | None -> error !line "整数が大きすぎます");
+      let word c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_' in
+      while !j < n && word src.[!j] do incr j done;
+      let w = String.sub src !i (!j - !i) in
+      let digits_ok base body =
+        body <> "" && body.[0] <> '_'
+        && String.for_all
+             (fun c ->
+               c = '_'
+               || (match base with
+                   | 2 -> c = '0' || c = '1'
+                   | 8 -> c >= '0' && c <= '7'
+                   | 10 -> c >= '0' && c <= '9'
+                   | _ -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+             body
+      in
+      let base, body =
+        if String.length w > 2 && w.[0] = '0' then
+          match w.[1] with
+          | 'x' -> (16, String.sub w 2 (String.length w - 2))
+          | 'b' -> (2, String.sub w 2 (String.length w - 2))
+          | 'o' -> (8, String.sub w 2 (String.length w - 2))
+          | _ -> (10, w)
+        else (10, w)
+      in
+      if not (digits_ok base body) then
+        error !line ("読めない数です: " ^ w ^ "(書ける形は 42、1_000_000、0xFF、0b1010、0o755。幅の接尾辞 42u8 はまだ読めません)");
+      (* OCaml の Int64.of_string は 0x の形で int64 の上限を超えると負に回り込むので、符号で確かめる *)
+      (match Int64.of_string_opt (if base = 10 then w else "0" ^ String.make 1 w.[1] ^ body) with
+       | Some v when Int64.compare v 0L >= 0 -> push (NUM v)
+       | _ -> error !line ("整数が大きすぎます: " ^ w));
       i := !j
     end
     else if c = '"' then begin
       let b = Buffer.create 16 in
       incr i;
       while !i < n && src.[!i] <> '"' do
-        if src.[!i] = '\\' && !i + 1 < n then begin
-          incr i;
-          Buffer.add_char b
-            (match src.[!i] with 'n' -> '\n' | 't' -> '\t' | ch -> ch)
-        end else
+        if src.[!i] = '\\' && !i + 1 < n then i := escape !line src (!i + 1) b
+        else begin
           Buffer.add_char b src.[!i];
-        incr i
+          incr i
+        end
       done;
       if !i >= n then error !line "文字列が閉じていません";
       incr i;
@@ -159,6 +249,7 @@ type expr =
   | Pair of expr list                (* ( a | b ) と () *)
   | ListLit of expr list
   | ConsFn                           (* (:) *)
+  | ConcatFn                         (* concat(Str* を 1 つの Str に)。f"…" の展開先 *)
   | ConsTest                         (* (:)? *)
   | Cond of expr * int               (* ( 条件 )? *)
   | Apply of expr * expr             (* f a *)
@@ -340,6 +431,7 @@ and atom_head st =
   match peek st with
   | NUM n -> advance st; Lit (Int n)
   | STR s -> advance st; Lit (Str s)
+  | FSTR parts -> advance st; fstring parts l
   | HOLE_AT i -> advance st; Dot (Hole, i)
   | NAME "_" -> advance st; Hole
   | SYM "." ->
@@ -394,6 +486,22 @@ and atom_head st =
         | es -> Pair es
       end
   | _ -> error l "式が必要です"
+
+(* f"…{e}…" は <"…", e, "…"> -> concat。部品がなければ ""、埋め込みが 1 つだけなら、その式
+   (sara-lang の types-and-stdlib.md「補間文字列」)。埋め込みは Str だけ(型の検査が concat : Str* => Str で確かめる) *)
+and fstring parts l =
+  let part = function
+    | FText t -> Lit (Str t)
+    | FCode (code, cl) ->
+        let sub = { toks = lex ~line0:cl code; pos = 0; in_list = false } in
+        let e = pipeline sub in
+        if peek sub <> EOF then error (line sub) "f\"…\" の { } の中は、式 1 つです";
+        e
+  in
+  match parts with
+  | [] -> Lit (Str "")
+  | [ FCode _ as p ] -> part p
+  | ps -> Pipe (ListLit (List.map part ps), [ (ConcatFn, l) ])
 
 (* [ 本体 ] と fn [ 本体 ]。本体の頭は、入力を名前に受ける形(x |->、(h | t) |->)でもよい *)
 and box st has_input l =
@@ -636,7 +744,7 @@ let fresh base = incr counter; Printf.sprintf "%%%s%d" base !counter
 let rec uses_input = function
   | Hole -> true
   | Dot (e, _) -> uses_input e
-  | Name _ | Lit _ | ConsFn | ConsTest | Branch _ | Try _ | Recv _ | Ctor _ | Box _ -> false
+  | Name _ | Lit _ | ConsFn | ConcatFn | ConsTest | Branch _ | Try _ | Recv _ | Ctor _ | Box _ -> false
   | Pair es | ListLit es -> List.exists uses_input es
   | Cond (e, _) -> uses_input e
   | Apply (f, a) -> uses_input f || uses_input a
@@ -768,6 +876,7 @@ and lower_t scope input line = function
       let c = ctor_for (Some q) n l in
       let x = fresh "x" in
       Lam (x, Inject (c.Prelude.csumid, c.Prelude.ctag, Var x))
+  | Name ("concat", _) when not (Names.mem "concat" scope) -> lower scope input line ConcatFn
   | Name (x, l) ->
       if not (Names.mem x scope) then
         if Names.mem x !waiting then
@@ -789,6 +898,9 @@ and lower_t scope input line = function
       (* (:) は (先頭 | 残り) を受けて、先頭に足す *)
       let x = fresh "x" and h = fresh "h" and t = fresh "t" in
       Lam (x, Open ([ h; t ], Var x, Prim (Cons, [ Var h; Var t ])))
+  | ConcatFn ->
+      let x = fresh "x" in
+      Lam (x, Prim (Concat, [ Var x ]))
   | ConsTest ->
       (* (:)? は、テスト Uncons の腕で Up / Down に包むだけ(std の 二択) *)
       let x = fresh "x" and p = fresh "p" in

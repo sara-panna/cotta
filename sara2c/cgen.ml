@@ -254,6 +254,11 @@ let rec expr g fc env (e : core) : string =
       let t = fresh g "t" in
       emit fc "pn_val %s = %s(%s, %s);" t (prim_fn p) ta tb;
       t
+  | Prim (Concat, [ a ]) ->
+      let ta = expr g fc env a in
+      let t = fresh g "t" in
+      emit fc "pn_val %s = pn_concat(%s);" t ta;
+      t
   | Prim (p, _) -> error ("演算の引数の数が合いません: " ^ prim_name p)
   | Lam (x, b) -> closure g fc env ~param:x ~body:b
   | Switch (s, arms, e) -> switch g fc env ~tail:false s arms e

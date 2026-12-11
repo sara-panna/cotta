@@ -198,6 +198,7 @@ let rec gather sc e : ty * item list =
   | Prim (Cons, [ h; t ]) ->
       let th, ih = gather sc h in
       (TList th, ih @ check sc t (TList th))
+  | Prim (Concat, [ a ]) -> (str, check sc a (TList str))
   | Prim (_, xs) -> let _, is = gather_all sc xs in (fresh (), is)
   | Switch (s, arms, fb) ->
       let ts, is = gather sc s in
