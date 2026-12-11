@@ -3,6 +3,7 @@
 ![status](https://img.shields.io/badge/status-experimental-orange) ![OCaml](https://img.shields.io/badge/OCaml-4.14%2B-orange)
 
 > **Tools for sara**: an interpreter, a compiler, and a typesetter.
+> New here? Start at [sara-lang](https://github.com/sara-panna/sara-lang).
 
 ## The tools
 
