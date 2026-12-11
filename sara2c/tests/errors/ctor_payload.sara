@@ -1,0 +1,5 @@
+(* 期待: コンパイルエラー: 4行目: 型が合いません: V と () *)
+(* 構成子の中身の型。core_eval.sara で、Value を入れる場所に () を入れていたまちがい *)
+type V := VInt Int +| VInj (Int | V);
+yes := (1 | ()) -> V.VInj;
+main := yes;

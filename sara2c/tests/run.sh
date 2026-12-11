@@ -5,22 +5,35 @@
 #     sara2c で C23 に変換して gcc / clang でビルドした結果を比べる(標準出力・エラー出力・終了コード)。
 #   - 正常終了するものは PN_STATS=1 で live=0(メモリを残さない)も確かめる。
 #   - errors/*.sara はコンパイルエラーのテスト(下を参照)。コンパイラに依らないので 1 回だけ実行する。
-#   - err_stack.sara だけは、インタプリタ側が OCaml のスタックあふれでセグフォルトするので、
-#     期待する出力を直接書いてある。
 cd "$(dirname "$0")/../.." || exit 2
 ISARA=_build/default/stage0/isara.exe
 S2C=_build/default/sara2c/sara2c.exe
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 ok=0; bad=0
+# core_eval.sara は saralib-std の eval/core_eval.sara の写し。隣に saralib-std があれば(SARALIB で変えられる)、同じかを確かめる
+SARALIB=${SARALIB:-../saralib-std}
+if [ -f "$SARALIB/eval/core_eval.sara" ]; then
+  if cmp -s "$SARALIB/eval/core_eval.sara" sara2c/tests/core_eval.sara; then
+    ok=$((ok+1)); echo "ok   [写し] core_eval は saralib-std と同じ"
+  else
+    bad=$((bad+1)); echo "FAIL [写し] core_eval が saralib-std の eval/core_eval.sara と違います(正本を先に変えて、写します)"
+  fi
+else
+  echo "skip: [写し] saralib-std がありません($SARALIB)"
+fi
 for cc in ${CCS:-gcc clang}; do
   command -v "$cc" >/dev/null 2>&1 || { echo "skip: $cc がありません"; continue; }
   for f in sara2c/tests/*.sara; do
     name=$(basename "$f" .sara)
-    if [ "$name" = err_stack ]; then
-      want_out=""; want_err="実行時エラー: スタックがあふれました"; want_code=1
-    else
-      want_out=$("$ISARA" "$f" 2>"$TMP/ie"); want_code=$?; want_err=$(cat "$TMP/ie")
+    want_out=$("$ISARA" "$f" 2>"$TMP/ie"); want_code=$?; want_err=$(cat "$TMP/ie")
+    # 1 行目に (* 出力: … *) があれば、stage0 の出力そのものも確かめる(stage0 と C が同じようにまちがえるのを見逃さない)
+    pinned=$(head -1 "$f" | sed -n 's/^(\* 出力: \(.*\) \*)$/\1/p')
+    if [ -n "$pinned" ] && [ "$pinned" != "$want_out" ]; then
+      echo "FAIL [$cc] $name: stage0 の出力が 1 行目の (* 出力: … *) と違います"
+      echo "   期待: $pinned"
+      echo "   実際: $want_out"
+      bad=$((bad+1)); continue
     fi
     if ! "$S2C" "$f" -o "$TMP/$name.c" 2>"$TMP/ce"; then
       echo "FAIL [$cc] $name: sara2c が失敗: $(cat "$TMP/ce")"; bad=$((bad+1)); continue
@@ -67,5 +80,75 @@ for f in sara2c/tests/errors/*.sara; do
     echo "   sara2c: $(cat "$TMP/ce") (終了コード $code2)"
   fi
 done
+# 往復のテスト。--core で書き出した Core を、そのまま sara として実行して、元と同じ結果になること
+# (Core は sara の一部分)。ROUNDTRIP_SKIP は、まだ通らないもの(stage0/TODO.md)。
+# いまは、Core が型の検査を必要とする(シグネチャのない関数は通らない)ことになり、ソースの側の決めごとを待っているもの
+ROUNDTRIP_SKIP=""
+for f in sara2c/tests/*.sara; do
+  name=$(basename "$f" .sara)
+  case " $ROUNDTRIP_SKIP " in *" $name "*) continue ;; esac
+  "$ISARA" --core "$f" >"$TMP/rt.sara" 2>/dev/null || continue
+  want=$("$ISARA" "$f" 2>&1); want_code=$?
+  got=$("$ISARA" "$TMP/rt.sara" 2>&1); got_code=$?
+  if [ "$got" = "$want" ] && [ "$got_code" = "$want_code" ]; then ok=$((ok+1)); echo "ok   [roundtrip] $name"
+  else
+    bad=$((bad+1)); echo "FAIL [roundtrip] $name"
+    echo "   元:   $want (終了コード $want_code)"
+    echo "   Core: $got (終了コード $got_code)"
+  fi
+done
+# 差分のテスト。同じ Core を、core.ml と、その正本 core_eval.sara(saralib-std)の両方で動かして、結果が同じこと。
+# isara --core-data が、Core と core.ml の結果を core_eval.sara のデータとして書き出す。
+# 結果が関数を含むときと、core_eval.sara がまだ見ていない失敗(あふれ、スタック)は飛ばす。
+if [ -f "$SARALIB/eval/core_eval.sara" ]; then
+  sed '/^(\* ---- 試し/,$d' "$SARALIB/eval/core_eval.sara" >"$TMP/ev.sara"
+  for f in sara2c/tests/*.sara; do
+    name=$(basename "$f" .sara)
+    "$ISARA" --core-data "$f" >"$TMP/data.sara" 2>/dev/null; code=$?
+    if [ "$code" = 3 ]; then echo "skip [差分] $name: 比べられない結果"; continue; fi
+    [ "$code" = 0 ] || { bad=$((bad+1)); echo "FAIL [差分] $name: --core-data が失敗"; continue; }
+    cat "$TMP/ev.sara" "$TMP/data.sara" >"$TMP/diff.sara"
+    got=$("$ISARA" "$TMP/diff.sara" 2>&1)
+    if [ "$got" = 'main = "同じ"' ]; then ok=$((ok+1)); echo "ok   [差分] $name"
+    else
+      bad=$((bad+1)); echo "FAIL [差分] $name: $got"
+      sed 's/^main := .*/main := (got | want);/' "$TMP/data.sara" >"$TMP/data2.sara"
+      cat "$TMP/ev.sara" "$TMP/data2.sara" >"$TMP/diff.sara"
+      echo "   (core_eval.sara | core.ml): $("$ISARA" "$TMP/diff.sara" 2>&1)"
+    fi
+  done
+else
+  echo "skip: [差分] saralib-std がありません($SARALIB)"
+fi
+# 検査の差分のテスト。同じ Core とシグネチャを、ccheck.ml と、その正本 core/check.sara(saralib-std)の両方で検査して、
+# 結果(通るか、どの定義で何が見つかったか)が同じこと。isara --check-data が、Core と表と ccheck.ml の結果を書き出す。
+# 型の検査の前の段で止まるもの(コンパイルエラー)は、検査まで届かないので数えない。
+if [ -f "$SARALIB/core/check.sara" ]; then
+  # sara にはまだモジュールがないので、Core の型は eval/core_eval.sara と core/check.sara の両方に書いてある。同じかを確かめる
+  core_types() { sed -n '/^(\* ---- Core の形/,/^type Group := /p' "$1"; }
+  if [ "$(core_types "$SARALIB/eval/core_eval.sara")" = "$(core_types "$SARALIB/core/check.sara")" ]; then
+    ok=$((ok+1)); echo "ok   [Core の型] eval/core_eval.sara と core/check.sara で同じ"
+  else
+    bad=$((bad+1)); echo "FAIL [Core の型] eval/core_eval.sara と core/check.sara で違います"
+  fi
+  sed '/^(\* ---- 試し/,$d' "$SARALIB/core/check.sara" >"$TMP/ck.sara"
+  for f in sara2c/tests/*.sara sara2c/tests/errors/*.sara; do
+    name=${f#sara2c/tests/}; name=${name%.sara}
+    "$ISARA" --check-data "$f" >"$TMP/cdata.sara" 2>/dev/null; code=$?
+    [ "$code" = 1 ] && continue
+    if [ "$code" = 3 ]; then echo "skip [検査の差分] $name: 比べられない結果"; continue; fi
+    cat "$TMP/ck.sara" "$TMP/cdata.sara" >"$TMP/cdiff.sara"
+    got=$("$ISARA" "$TMP/cdiff.sara" 2>&1)
+    if [ "$got" = 'main = "同じ"' ]; then ok=$((ok+1)); echo "ok   [検査の差分] $name"
+    else
+      bad=$((bad+1)); echo "FAIL [検査の差分] $name: $got"
+      sed 's/^main := .*/main := (testGot | testWant);/' "$TMP/cdata.sara" >"$TMP/cdata2.sara"
+      cat "$TMP/ck.sara" "$TMP/cdata2.sara" >"$TMP/cdiff.sara"
+      echo "   (check.sara | ccheck.ml): $("$ISARA" "$TMP/cdiff.sara" 2>&1)"
+    fi
+  done
+else
+  echo "skip: [検査の差分] saralib-std がありません($SARALIB)"
+fi
 echo "$ok passed, $bad failed"
 [ $bad = 0 ]

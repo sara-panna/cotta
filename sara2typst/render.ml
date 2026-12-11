@@ -273,6 +273,12 @@ let item = function
           (String.concat " "
              ((if is_rec then [ q "rec" ] else []) @ [ ident n ] @ List.map b bs @ [ "colon"; ty t ]))
       ^ ")"
+  | AndSig (n, bs, t) ->
+      let b = function
+        | x, None -> ident x
+        | x, Some t -> "( " ^ ident x ^ " colon " ^ ty t ^ " )"
+      in
+      "#sara-sig(" ^ display (String.concat " " ([ q "and"; ident n ] @ List.map b bs @ [ "colon"; ty t ])) ^ ")"
   | Defs (is_rec, ds) ->
       String.concat "\n"
         (List.mapi

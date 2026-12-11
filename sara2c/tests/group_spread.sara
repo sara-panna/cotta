@@ -1,0 +1,10 @@
+(* 組の宣言のあと、仲間の定義の間に補助の定義を挟める。仲間は、自分より上の補助を使える *)
+rec even : Int => Str
+and odd  : Int => Str;
+even := _ -> (_ = 0)? -> { Up |-> "偶数" ; Down |-> (_ - 1) -> odd };
+mark : Str => (Str | Str);
+mark := _ -> (_ | "!");
+odd := _ -> (_ = 0)? -> { Up |-> "奇数" ; Down |-> (_ - 1) -> even };
+shout : Int => (Str | Str);
+shout := _ -> even -> mark;
+main := ( 10 -> even | 7 -> shout );

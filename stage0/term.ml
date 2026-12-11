@@ -91,3 +91,51 @@ let read_key () : key option =
          Char (Buffer.contents bs)
        | _ -> Other)
 
+
+(* 端末の背景が暗いか。ISARA_THEME=light|dark で決められる。
+   指定がなければ、端末に背景色を尋ねる(OSC 11)。答えなければ COLORFGBG、それもなければ暗いとみなす。
+   生モードに入ってから呼ぶこと *)
+let detect_dark () : bool =
+  match Sys.getenv_opt "ISARA_THEME" with
+  | Some "light" -> false
+  | Some "dark" -> true
+  | _ ->
+    let from_env () =
+      match Sys.getenv_opt "COLORFGBG" with
+      | Some s ->
+        (match List.rev (String.split_on_char ';' s) with
+         | bg :: _ -> (match int_of_string_opt bg with Some n -> n < 7 || n = 8 | None -> true)
+         | [] -> true)
+      | None -> true
+    in
+    print_string "\027]11;?\027\\"; flush stdout;
+    if not (ready 0.25) then from_env ()
+    else begin
+      let b = Buffer.create 64 in
+      let fin = ref false in
+      while not !fin && ready 0.05 do
+        match read_byte () with
+        | Some c when c >= 0 ->
+          Buffer.add_char b (Char.chr c);
+          let s = Buffer.contents b in
+          let n = String.length s in
+          if c = 7 || (n >= 2 && s.[n - 2] = '\027' && s.[n - 1] = '\\') then fin := true
+        | _ -> fin := true
+      done;
+      let s = Buffer.contents b in
+      match String.index_opt s ':' with
+      | None -> from_env ()
+      | Some i ->
+        let body = String.sub s (i + 1) (String.length s - i - 1) in
+        let parts = String.split_on_char '/' body in
+        let comp p =
+          let is_hex c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') in
+          let h = String.of_seq (Seq.filter is_hex (String.to_seq p)) in
+          let h = if String.length h > 4 then String.sub h 0 4 else h in
+          if h = "" then None
+          else Some (float_of_int (int_of_string ("0x" ^ h)) /. float_of_int ((1 lsl (4 * String.length h)) - 1))
+        in
+        (match List.map comp parts with
+         | [ Some r; Some g; Some bl ] -> (0.2126 *. r) +. (0.7152 *. g) +. (0.0722 *. bl) < 0.5
+         | _ -> from_env ())
+    end

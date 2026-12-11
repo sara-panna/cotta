@@ -1,0 +1,8 @@
+(* 出力: main = ("a" | "そのほか") *)
+(* 下のレーンの中身を分けるところでは、和の構成子が全部そろっていても else を残す
+   (ParseErr の構成子は 1 つだけだが、EvalErr の値も来うる) *)
+type ParseErr := ParseErr Str;
+type EvalErr := DivZero +| Unbound Str;
+pick : u'Str +| d'ParseErr +| d'EvalErr => Str;
+pick := _ -> { Up(s) |-> s ; Down |-> _ -> { ParseErr(p) |-> p ; else |-> "そのほか" } };
+main := ( "a" -> ParseErr.ParseErr -> inD -> pick | () -> EvalErr.DivZero -> inD -> pick );

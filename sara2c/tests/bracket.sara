@@ -1,0 +1,25 @@
+(* 出力: main = (3 | 7 | 13 | 8 | 3 | 2) *)
+(* シグネチャの一番右の [ データ => 結果 ]: 括弧の外が設定(名前に並べて渡す)、中が -> で流すデータ *)
+add : Int => [Int => Int];
+add a := _ -> b |-> a + b;
+
+(* 結果が関数でも、括弧の中の => は 1 つ *)
+twice : [(Int => Int) => (Int => Int)];
+twice := _ -> f |-> fn [ x |-> x -> f -> f ];
+
+inc : Int => Int;
+inc := _ + 1;
+
+apply : (Int => Int) => [Int => Int];
+apply f := _ -> f;
+
+(* 対等なデータは束にして、一度に流す *)
+plus : [(Int | Int) => Int];
+plus := _ -> (a | b) |-> a + b;
+
+main := ( 2 -> add 1
+        | 5 -> (inc -> twice)
+        | 3 -> apply (add 10)
+        | 7 -> add 1 _
+        | (1 | 2) -> plus
+        | inc -> add |-> 1 -> add );

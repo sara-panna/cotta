@@ -1,0 +1,16 @@
+(* 出力: main = ("今日" | 6 | "鶏") *)
+(* 束の別名: type 名前 引数… := ( 欄: 型 | … );。構成子は作らず、名前は中身の束と同じ型になる *)
+type 区間 := ( 始め: Int | 終わり: Int );
+type SpanItem A := ( span: 区間* | value: A );
+type Step A := One (SpanItem A) +| Fork ((Step A)*)*;
+
+語 : 区間 => [Str => SpanItem Str];
+語 k := ( <k> | _ );
+値 : SpanItem A => A;
+値 := _ -> _.2;
+終わり : SpanItem A => Int;
+終わり := _ -> _.1 -> (:)? -> { Up(h | t) |-> h.2 ; Down |-> 0 };
+
+main := ( "今日" -> 語 (0 | 6) -> 値
+        | "今日" -> 語 (0 | 6) -> 終わり
+        | "鶏" -> 語 (6 | 9) -> Step.One -> { One(x) |-> x -> 値 ; else |-> "分かれ道" } );

@@ -27,8 +27,8 @@ let eval_card (base : string) (text : string) : Repl.row list * string =
     let s = Repl.make ~defs:base () in
     if Repl.is_definition text then
       match Repl.try_define s text with
-      | Ok next -> ([ { Repl.text = "定義した"; out = Repl.Skipped } ], next)
-      | Error m -> ([ { Repl.text = "定義できません"; out = Repl.Err m } ], base)
+      | Ok next -> ([ Repl.mk_row "定義した" Repl.Skipped ], next)
+      | Error m -> ([ Repl.mk_row "定義できません" (Repl.Err m) ], base)
     else (Repl.rows s text, base)
   end
 
@@ -74,16 +74,29 @@ let dim = Repl.dim and bold = Repl.bold and reset = Repl.reset
 
 let width_of_chars (a : string array) = Array.fold_left (fun w ch -> w + Repl.width_of_char ch) 0 a
 
-(* カーソルの行は、カーソルが見えるように左を削って見せる。ほかの行は右を切る *)
-let show_line ~(room : int) (l : string array) ~(cursor : int option) : string * int =
-  let all = String.concat "" (Array.to_list l) in
-  match cursor with
-  | None -> (Repl.truncate all room, 0)
-  | Some col ->
-    let start = ref 0 in
-    while width_of_chars (sub l !start (col - !start)) > room - 2 do incr start done;
-    let shown = sub l !start (Array.length l - !start) in
-    (Repl.truncate (String.concat "" (Array.to_list shown)) room, width_of_chars (sub l !start (col - !start)))
+(* 1行を、役割の色を付けて見せる。カーソルの行は、カーソルが見えるように左を削る。ほかの行は右を切る。
+   rs はその行の文字ごとの役割。返すのは、色つきの文字列と、カーソルの桁 *)
+let show_line ~(room : int) (l : string array) (rs : Hilite.role array) ~(cursor : int option) : string * int =
+  let start = ref 0 in
+  (match cursor with
+   | Some col -> while width_of_chars (sub l !start (col - !start)) > room - 2 do incr start done
+   | None -> ());
+  let b = Buffer.create 64 in
+  let used = ref 0 and cur = ref None in
+  let total = width_of_chars (sub l !start (Array.length l - !start)) in
+  let limit = if total > room then room - 1 else room in
+  (try
+     for i = !start to Array.length l - 1 do
+       let cw = Repl.width_of_char l.(i) in
+       if !used + cw > limit then raise Exit;
+       if !cur <> Some rs.(i) then (Buffer.add_string b (reset ^ Hilite.sgr rs.(i)); cur := Some rs.(i));
+       Buffer.add_string b l.(i);
+       used := !used + cw
+     done
+   with Exit -> ());
+  if !cur <> None then Buffer.add_string b reset;
+  if total > room then Buffer.add_string b (dim ^ "…" ^ reset);
+  (Buffer.contents b, match cursor with Some col -> width_of_chars (sub l !start (col - !start)) | None -> 0)
 
 type screen = { mutable top : int; mutable rows : int; mutable cols : int }
 
@@ -96,16 +109,25 @@ let draw (sc : screen) (cards : card array) (cur : int) (row : int) (col : int) 
     (fun ci c ->
       let active = ci = cur in
       add ((if active then bold else dim) ^ "┌ " ^ string_of_int (ci + 1) ^ reset);
+      (* カード全体で役割を決める(複数行のコメントを越えるため)。行ごとに切り分ける *)
+      let flat =
+        Array.concat (List.concat (List.mapi (fun i l -> if i = 0 then [ l ] else [ [| "\n" |]; l ]) (Array.to_list c.lines)))
+      in
+      let all_roles = Hilite.roles flat in
+      let offset = ref 0 in
       Array.iteri
         (fun r l ->
+          let rs = Array.sub all_roles !offset (Array.length l) in
+          offset := !offset + Array.length l + 1;
           let cursor = if active && r = row then Some col else None in
-          let text, cw = show_line ~room l ~cursor in
+          let text, cw = show_line ~room l rs ~cursor in
           if cursor <> None then (cursor_line := List.length !out_lines; cursor_col := 2 + cw);
           add ((if active then bold else dim) ^ "│" ^ reset ^ " " ^ text))
         c.lines;
       if c.rows <> [] then begin
         add (dim ^ "├" ^ reset);
-        List.iter (fun t -> add (dim ^ "│" ^ reset ^ " " ^ t)) (Repl.render ~color:true ~cols:(cols - 3) c.rows)
+        List.iter (fun t -> add (dim ^ "│" ^ reset ^ " " ^ t))
+          (Repl.render ~paint:(Hilite.render_paint ()) ~cols:(cols - 3) c.rows)
       end;
       add ((if active then bold else dim) ^ "└" ^ reset);
       if active then card_end := List.length !out_lines - 1)
@@ -139,6 +161,7 @@ let run ~(defs : string) =
     { saved with Unix.c_icanon = false; c_echo = false; c_isig = false; c_vmin = 1; c_vtime = 0 };
   print_string "\027[?1049h\027[2J"; flush stdout;
   at_exit restore;
+  Hilite.dark := detect_dark ();
   let cards = ref [| new_card () |] in
   let cur = ref 0 and row = ref 0 and col = ref 0 in
   let r, c = size () in

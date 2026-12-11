@@ -1,0 +1,8 @@
+(* 出力: main = (<10, 20, 30> | 4 | <3, 2, 1> | 6 | -8 | "<a><b>") *)
+(* 標準の map、fold_left、fold_right(sara-lang、2026-12-11)。fold_left は初期値が先。一歩の束は (h | r) *)
+main := ( <1, 2, 3> -> map (fn [ x |-> x * 10 ])
+        | <1, 2, 3> -> fold_left 10 (fn [ (h | r) |-> r - h ])
+        | <1, 2, 3> -> fold_left <> (:)
+        | <1, 2, 3> -> fold_right ( fn [ (h | r) |-> h + r ] | fn [ () |-> 0 ] )
+        | <1, 2, 3> -> fold_right ( fn [ (h | r) |-> h - r ] | fn [ () |-> 10 ] )
+        | <"a", "b"> -> map (fn [ s |-> f"<{s}>" ]) -> concat );

@@ -1,0 +1,9 @@
+(* 期待: コンパイルエラー: 7行目: even: 型が合いません: Int と Str *)
+(*# core #*)
+(* Core のファイルも、シグネチャで型を確かめる *)
+
+rec even : Int => Str
+and odd  : Int => Str;
+even := fn [ %in |-> { (%in = 0)? -> 1 ; else -> (%in - 1) -> odd } ];
+odd := fn [ %in |-> { (%in = 0)? -> "奇数" ; else -> (%in - 1) -> even } ];
+main := 3 -> even;
