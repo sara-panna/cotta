@@ -15,7 +15,8 @@
    (Let の値、App の関数と引数、束・リスト・演算・Guard の引数、Inject の中身、Switch・Proj・Open の相手)。
    末尾の位置(Let の続き、枝、関数の本体)は深さを増やさない。上限は run? に渡す。 *)
 
-(* ---- Core の形(cotta の stage0/core.ml の core と同じ) ---- *)
+(* Core の形。cotta の stage0/core.ml の core と同じ。
+   core/check.sara(検査)と eval/core_eval.sara(評価)は、どちらも use core.types; でこれを読む。 *)
 
 type Core := CVar Str +| CLet (Str | Core | Core) +| CApp (Core | Core)
            +| CTuple Core* +| CList Core* +| CInject (Int | Int | Core)
@@ -39,6 +40,8 @@ type GArm := GArm (Test | Core* | Str | Core);
 (* プログラムは、定義の組の列。Rec の組の定義は、たがいに(自分も)名前で呼べる *)
 type Def := Def (Str | Core);
 type Group := Plain Def* +| Rec Def*;
+
+(* Core の形は core/types.sara *)
 
 (* ---- 値と、名前の表 ---- *)
 
