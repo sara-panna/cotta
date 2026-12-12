@@ -8,7 +8,7 @@
    - 失敗は、値の中に隠さず、二択の下(Down)に流す。評価の結果は  u'Value +| d'Fault。
      失敗しうる関数は、名前を ? で終える(eval? lookup? など)。つなぐのは ->?
    - 失敗の理由は文字列ではなく、型 Fault。
-   - 見つからないことは失敗ではないので、Fault ではなく d'() にする(seek、findArm、nth)。
+   - 見つからないことは失敗ではないので、Fault ではなく d'() にする(seek、findArm、nth?)。
 
    整数のあふれは、計算する前に範囲を調べて見つける(この評価器を動かしている sara のほうではあふれない)。
    スタックの深さは、core.ml と同じ数え方で数える: 末尾でない位置の式を評価するあいだ、深さが 1 増える
@@ -115,9 +115,9 @@ append : A* => A* => A*;
 rec append ys := _ -> (:)? -> { Up(h | t) |-> (h | t -> append ys) -> (:) ; Down |-> ys };
 
 (* i 番目(1 始まり) *)
-nth : Int => A* => u'A +| d'();
-rec nth i := _ -> (:)? -> {
-  Up(h | t) |-> { (i = 1)? -> h -> inU ; else -> t -> nth (i - 1) } ;
+nth? : Int => A* => u'A +| d'();
+rec nth? i := _ -> (:)? -> {
+  Up(h | t) |-> { (i = 1)? -> h -> inU ; else -> t -> nth? (i - 1) } ;
   Down |-> () -> inD
 };
 
@@ -128,14 +128,14 @@ rec splitAt n := _ -> (:)? -> {
   Down |-> (<> | <>)
 };
 
-(* ちょうど 1 つ *)
+(* ちょうど 1 つ。std の only? と同じ。cotta の写しは std なしで動くので、ここにも持つ *)
 one : A* => u'A +| d'();
 one := _ -> (:)? -> {
   Up(a | r) |-> r -> (:)? -> { Up(x | more) |-> () -> inD ; Down |-> a -> inU } ;
   Down |-> () -> inD
 };
 
-(* ちょうど 2 つ *)
+(* ちょうど 2 つ。std の pair? と同じ(理由は one と同じ) *)
 two : A* => u'(A | A) +| d'();
 two := _ -> (:)? -> {
   Up(a | r) |-> r -> (:)? -> {
@@ -276,8 +276,8 @@ prim? op := _ -> vs |-> op -> {
 
 cannotCompare := () -> Fault.CompareFunction -> inD;
 
-same : Verdict => u'Verdict +| d'Fault;
-same := _ -> inU;
+answered : Verdict => u'Verdict +| d'Fault;
+answered := _ -> inU;
 
 verdict : (A | A) => Verdict;
 verdict := _ -> (a | b) |-> { (a = b)? -> () -> Verdict.Same ; else -> () -> Verdict.Differ };
@@ -290,28 +290,28 @@ equal? x := _ -> y |-> y -> {
   VFun |-> cannotCompare ;
   else |-> x -> {
     VFun |-> cannotCompare ;
-    VInt(m) |-> y -> { VInt(n) |-> (m | n) -> verdict -> same ; else |-> () -> Verdict.Differ -> same } ;
-    VStr(s) |-> y -> { VStr(t) |-> (s | t) -> verdict -> same ; else |-> () -> Verdict.Differ -> same } ;
-    VChar(m) |-> y -> { VChar(n) |-> (m | n) -> verdict -> same ; else |-> () -> Verdict.Differ -> same } ;
-    VTuple(xs) |-> y -> { VTuple(ys) |-> ys -> equalAll? xs ; else |-> () -> Verdict.Differ -> same } ;
-    VList(xs) |-> y -> { VList(ys) |-> ys -> equalAll? xs ; else |-> () -> Verdict.Differ -> same } ;
+    VInt(m) |-> y -> { VInt(n) |-> (m | n) -> verdict -> answered ; else |-> () -> Verdict.Differ -> answered } ;
+    VStr(s) |-> y -> { VStr(t) |-> (s | t) -> verdict -> answered ; else |-> () -> Verdict.Differ -> answered } ;
+    VChar(m) |-> y -> { VChar(n) |-> (m | n) -> verdict -> answered ; else |-> () -> Verdict.Differ -> answered } ;
+    VTuple(xs) |-> y -> { VTuple(ys) |-> ys -> equalAll? xs ; else |-> () -> Verdict.Differ -> answered } ;
+    VList(xs) |-> y -> { VList(ys) |-> ys -> equalAll? xs ; else |-> () -> Verdict.Differ -> answered } ;
     VInject(s | t | p) |-> y -> {
-      VInject(s2 | t2 | q) |-> { ((s | t) = (s2 | t2))? -> q -> equal? p ; else -> () -> Verdict.Differ -> same } ;
-      else |-> () -> Verdict.Differ -> same
+      VInject(s2 | t2 | q) |-> { ((s | t) = (s2 | t2))? -> q -> equal? p ; else -> () -> Verdict.Differ -> answered } ;
+      else |-> () -> Verdict.Differ -> answered
     }
   }
 };
 (* 長さが違えば、中を見ずに等しくない *)
 equalAll? xs := _ -> ys |-> { ((xs -> count) = (ys -> count))? -> () -> Verdict.Same -> equalRest? xs ys ;
-                              else -> () -> Verdict.Differ -> same };
+                              else -> () -> Verdict.Differ -> answered };
 equalRest? xs ys := _ -> {
-  Differ |-> () -> Verdict.Differ -> same ;
+  Differ |-> () -> Verdict.Differ -> answered ;
   Same |-> xs -> (:)? -> {
     Up(x | xr) |-> ys -> (:)? -> {
       Up(y | yr) |-> y -> equal? x ->? equalRest? xr yr ;
-      Down |-> () -> Verdict.Same -> same
+      Down |-> () -> Verdict.Same -> answered
     } ;
-    Down |-> () -> Verdict.Same -> same
+    Down |-> () -> Verdict.Same -> answered
   }
 };
 
@@ -408,7 +408,7 @@ injectAs s t := _ -> (s | t | _) -> Value.VInject;
 
 proj? : Int => Value => u'Value +| d'Fault;
 proj? i := _ -> {
-  VTuple(xs) |-> xs -> nth i -> { Up(v) |-> v -> inU ; Down |-> () -> Fault.CannotProject -> fault } ;
+  VTuple(xs) |-> xs -> nth? i -> { Up(v) |-> v -> inU ; Down |-> () -> Fault.CannotProject -> fault } ;
   else |-> () -> Fault.CannotProject -> fault
 };
 
