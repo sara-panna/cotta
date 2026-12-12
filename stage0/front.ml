@@ -422,7 +422,7 @@ and application st =
   let starts_atom () =
     match peek st with
     | NAME ("mod" | "and" | "rec") -> false
-    | NAME _ | NUM _ | STR _ | CHR _ | HOLE_AT _ | SYM "(" -> true
+    | NAME _ | NUM _ | STR _ | FSTR _ | CHR _ | HOLE_AT _ | SYM "(" -> true
     | SYM "<list" -> true
     | _ -> false
   in

@@ -242,6 +242,8 @@ REPL とファイル実行ができる。これを、sara そのもので書き�
      Core には足さず、(a | b) -> eachLane f を (a -> f | b -> f) に展開する。成分の数は、手前の束の式か、次の段の (x | y) |-> から知る。
      まだ: シグネチャの型から成分の数を知ること(いまはエラーで案内する)。ラベル付きの束の値 (zero: '0' | …) と、ラベルを残すこと。
      済(2026-12-11): 型の引数に書いた束の別名も開く(`Expr Span` の `Span`)。saralib-std の core.parse の型で見つかった。テストは alias_arg.sara。
+     済(2026-12-12): f"…" も "…" と同じく関数の引数に書ける(fail? f"…")。テストは fstring_arg.sara。
+     済(2026-12-12): --core が書き出す型の宣言が、行の中のコメントの ; で切れていた。テストは type_comment_semi.sara。
      map、fold_left、fold_right は prelude.sara に rec の定義として書いた。rec の付いた標準の定義は展開せず、使うものだけを Core に足す
      (--core の表示では書かない)。fold_left は `fold_left 初期値 一歩`、一歩の束は `(h | r)`。fold_right は `( 一歩 | 空のとき )`。
      fold_right の腕の引数の型を決めるため、ccheck.ml の check で、束の期待する型を成分ごとに渡すようにした。

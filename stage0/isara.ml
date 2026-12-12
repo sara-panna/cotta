@@ -61,15 +61,27 @@ let type_decls src =
   let starts l = let t = String.trim l in
     List.exists (fun k -> String.length t > String.length k && String.sub t 0 (String.length k) = k)
       [ "type "; "typealias " ] in
+  (* 行の中のコメント (* … *) の ; は、宣言の終わりではない *)
+  let ends l =
+    let n = String.length l in
+    let rec scan i depth =
+      if i >= n then false
+      else if i + 1 < n && l.[i] = '(' && l.[i + 1] = '*' then scan (i + 2) (depth + 1)
+      else if i + 1 < n && l.[i] = '*' && l.[i + 1] = ')' && depth > 0 then scan (i + 2) (depth - 1)
+      else if l.[i] = ';' && depth = 0 then true
+      else scan (i + 1) depth
+    in
+    scan 0 0
+  in
   let rec go acc cur = function
     | [] -> List.rev acc
     | l :: rest ->
         (match cur with
          | Some c ->
              let c = c ^ "\n" ^ l in
-             if String.contains l ';' then go (c :: acc) None rest else go acc (Some c) rest
+             if ends l then go (c :: acc) None rest else go acc (Some c) rest
          | None when starts l ->
-             if String.contains l ';' then go (l :: acc) None rest else go acc (Some l) rest
+             if ends l then go (l :: acc) None rest else go acc (Some l) rest
          | None -> go acc None rest)
   in
   go [] None lines
