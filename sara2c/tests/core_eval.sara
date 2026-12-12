@@ -26,7 +26,7 @@ type Core := CVar Str +| CLet (Str | Core | Core) +| CApp (Core | Core)
            +| CInt Int +| CStr Str +| CChar Int +| CPrim (Prim | Core*) +| CGuard (GArm* | Core);
 
 (* Switch の枝: 和の番号、タグ、中身を受ける名前、本体 *)
-type Arm := Arm (Int | Int | Str | Core);
+type Arm := Arm ( sum: Int | tag: Int | bind: Str | body: Core );
 
 (* Switch の else。ないときは、合う枝がなければ止まる *)
 type Fallback := Stop +| Fall (Str | Core);
@@ -39,7 +39,7 @@ type Prim := Add +| Sub +| Mul +| Div +| Mod +| Cons +| Concat +| CodePoint +| L
 (* UnconsScalar は Str の先頭の 1 字(Char)と残り、SliceSpan は (Str | (start | end)) のバイトの区間を切り出す、
    FromCodePoint は番号の Char(サロゲートと範囲の外は成り立たない) *)
 type Test := Eq +| Lt +| Uncons +| UnconsScalar +| SliceSpan +| FromCodePoint;
-type GArm := GArm (Test | Core* | Str | Core);
+type GArm := GArm ( test: Test | args: Core* | bind: Str | body: Core );
 
 (* プログラムは、定義の組の列。Rec の組の定義は、たがいに(自分も)名前で呼べる *)
 type Def := Def (Str | Core);
@@ -58,7 +58,7 @@ type Env := EnvNil +| EnvBind (Str | Value | Env);
 
 (* 評価するところ: 定義の名前(大域)、局所の名前、いまの深さ、深さの上限。
    関数は局所の名前だけを持ち歩き、定義の名前は呼ばれたときに引く(だから Rec の組はたがいに呼べる) *)
-type Scope := Scope (Env | Env | Int | Int);
+type Scope := Scope ( globals: Env | locals: Env | depth: Int | limit: Int );
 
 (* 失敗の理由。cotta の core.ml の Runtime_error の文面と 1 つずつ対応する *)
 type Fault := Unbound Str +| DivByZero +| CompareFunction +| ConsNotList +| BadArgs Str
@@ -165,15 +165,15 @@ vint := _ -> Value.VInt -> inU;
 
 plus? : Int => Int => u'Value +| d'Fault;
 plus? m := _ -> n |-> {
-  (0 < n)? -> { (maxInt - n < m)? -> overflow ; else -> m + n -> vint } ;
+  (n > 0)? -> { (m > maxInt - n)? -> overflow ; else -> m + n -> vint } ;
   (n < 0)? -> { (m < minInt - n)? -> overflow ; else -> m + n -> vint } ;
   else -> m -> vint
 };
 
 minus? : Int => Int => u'Value +| d'Fault;
 minus? m := _ -> n |-> {
-  (n < 0)? -> { (maxInt + n < m)? -> overflow ; else -> m - n -> vint } ;
-  (0 < n)? -> { (m < minInt + n)? -> overflow ; else -> m - n -> vint } ;
+  (n < 0)? -> { (m > maxInt + n)? -> overflow ; else -> m - n -> vint } ;
+  (n > 0)? -> { (m < minInt + n)? -> overflow ; else -> m - n -> vint } ;
   else -> m -> vint
 };
 
@@ -183,7 +183,7 @@ mixed? p := _ -> q |-> {
   (q = minInt)? -> { (p = 1)? -> q -> vint ; else -> overflow } ;
   else -> (0 - q) -> c |-> (maxInt / c | maxInt mod c) -> (b | r) |->
     { (r = c - 1)? -> b + 1 ; else -> b } -> bound |->
-    { (bound < p)? -> overflow ; else -> p * q -> vint }
+    { (p > bound)? -> overflow ; else -> p * q -> vint }
 };
 
 times? : Int => Int => u'Value +| d'Fault;
@@ -192,12 +192,12 @@ times? m := _ -> n |-> {
   else -> {
     (n = 0)? -> 0 -> vint ;
     else -> {
-      (0 < m)? -> {
-        (0 < n)? -> { (maxInt / n < m)? -> overflow ; else -> m * n -> vint } ;
+      (m > 0)? -> {
+        (n > 0)? -> { (m > maxInt / n)? -> overflow ; else -> m * n -> vint } ;
         else -> n -> mixed? m
       } ;
       else -> {
-        (0 < n)? -> m -> mixed? n ;
+        (n > 0)? -> m -> mixed? n ;
         else -> {
           (m = minInt)? -> overflow ;
           else -> { (n = minInt)? -> overflow ;
@@ -446,7 +446,7 @@ and choose? : Core => Scope => (Str | Value | Core)* => u'Value +| d'Fault;
 
 (* 深さが上限を超えたら止まる *)
 eval? sc := _ -> c |-> sc -> { Scope(g | e | d | m) |->
-  { (m < d)? -> () -> Fault.StackOverflow -> fault ; else -> c -> step? sc } };
+  { (d > m)? -> () -> Fault.StackOverflow -> fault ; else -> c -> step? sc } };
 step? sc := _ -> {
   CVar(x) |-> sc -> lookup? x ;
   CLet(x | v | k) |-> v -> eval? (sc -> deeper) ->? bindThen? x k sc ;
