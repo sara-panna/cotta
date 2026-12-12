@@ -49,6 +49,7 @@ let rec vlen = function
   | Field (e, f) -> vlen e + width f + 1
   | Proj (e, _) -> vlen e + 2
   | Group e | Cond e | In e -> vlen e + 3
+  | QCall e -> vlen e + 1
   | Tuple es -> List.fold_left (fun a e -> max a (vlen e)) 0 es + 2
   | Record fs -> List.fold_left (fun a (l, e) -> max a (width l + 2 + vlen e)) 0 fs + 2
   | List es -> List.fold_left (fun a e -> a + vlen e + 2) 2 es
@@ -159,6 +160,7 @@ let rec ex ?(pat = false) (e : expr) : string =
   | OpFn o -> q ("(" ^ o ^ ")")
   | Cond (In s) -> "thin in thin " ^ ex s ^ " class(\"closing\", \"?\")"
   | Cond e -> "( " ^ ex ~pat e ^ " ) class(\"closing\", \"?\")"
+  | QCall e -> ex ~pat e ^ " class(\"closing\", \"?\")"
   | In s -> "thin in thin " ^ ex s
   | Range (lc, a, b, rc) ->
       "lr(" ^ (if lc then "bracket.l" else "paren.l") ^ " " ^ ex a ^ " comma " ^ ex b ^ " "
