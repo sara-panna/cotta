@@ -651,6 +651,7 @@ at?    : Index => A* => u'A +| d'();
 slice? : Range Index => A* => u'A* +| d'();
 
 map        : (A => B) => [A* => B*];
+try        : (A => B) => A => B;
 fold_left  : B => ((A | B) => B) => [A* => B];
 fold_right : ( ((A | B) => B) | (() => B) ) => [A* => B];
 
@@ -792,9 +793,28 @@ let apply_to (t0 : ty) (args : ty list) (flow : ty option) : result =
   (match flow with Some f -> apply_arg f | None -> ());
   { fn = Some t0; out = !t; err = None }
 
+(* 呼び出しの終わりの ?(x -> same y?、xs -> nth 3?)は、頭の名前の問いの印。
+   頭の名前が ? なしで見つからず ? 付きで見つかるとき、same? y の形に書き直して型を見る(front.ml の resolve_q と同じ見分け方) *)
+let question_text env (text : string) (toks : tok array) : string option =
+  let n = Array.length toks in
+  if n < 2 || toks.(0).k <> Word then None
+  else
+    let h = toks.(0).s in
+    if lookup env h <> None || lookup env (h ^ "?") = None then None
+    else
+      let last = toks.(n - 1) in
+      let rest upto = String.sub text toks.(0).b (upto - toks.(0).b) in
+      if last.k = Punct && last.s = "?" && n >= 3 then Some (h ^ "?" ^ rest last.a)
+      else if last.k = Word && String.length last.s > 1 && String.ends_with ~suffix:"?" last.s then
+        Some (h ^ "?" ^ rest (last.b - 1))
+      else None
+
 (* 段(パイプラインの1つの式)の型。flow は流れてくる値の型(最初の段では None) *)
 let rec typed (env : env) (text : string) ~(flow : ty option) : result =
   let toks = tokenize text in
+  let text, toks =
+    match question_text env text toks with Some t -> (t, tokenize t) | None -> (text, toks)
+  in
   if Array.length toks = 0 then { fn = None; out = fresh (); err = None }
   else
     try typed_toks env text toks ~flow with

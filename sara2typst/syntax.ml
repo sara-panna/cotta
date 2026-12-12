@@ -226,6 +226,7 @@ type expr =
   | OpFn of string                   (* (+.) *)
   | Cond of expr                     (* ( 条件 )? と ∈ 集合? *)
   | App of expr * expr
+  | QCall of expr                   (* same 1? : 呼び出しの終わりの ?(問いの名前の印) *)
   | Bin of string * expr * expr
   | In of expr                       (* ∈ 集合 *)
   | Range of bool * expr * expr * bool   (* 左が閉か, 右が閉か *)
@@ -429,7 +430,9 @@ and starts_atom st =
 
 and application st =
   let rec go f = if starts_atom st then go (App (f, postfix st)) else f in
-  go (postfix st)
+  match go (postfix st) with
+  | App _ as e when accept st "?" -> QCall e   (* x -> same 1?、xs -> nth 3?(sara-lang、2026-12-12) *)
+  | e -> e
 
 and postfix st =
   let rec go a =

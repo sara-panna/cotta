@@ -1,0 +1,51 @@
+(* 出力: main = <"Up", "Down", "Up", "Down", "Up", "Up", "Up", "Up", "Down", "Up", "2,4", "Up", "Down"> *)
+(* 名前の印(sara-lang の言語仕様「名前の印: 問いの ? と試みの try」、2026-12-12)。
+   - 問いの ? は呼び出しの終わりに書く(x -> same y?)。頭の名前が ? なしで見つからず、? 付きで見つかるとき、
+     終わりの ? はその名前の印。keep even? は keep があるので、even? を keep に渡す。
+     前の書き方(same? 3)も読める。
+   - ->? の後ろは、問いか試み(try で始まる名前、try (fn [ ]))なら成否をその関数に任せ、印のない fn [ ] は Up で包む。 *)
+same? : A => A => u'A +| d'A;
+same? y := _ -> x |-> { (x = y)? -> x -> inU ; else -> x -> inD };
+
+nth? : Int => A* => u'A +| d'();
+rec nth? i := _ -> (:)? -> { Up(h | t) |-> { (i = 0)? -> h -> inU ; else -> t -> nth (i - 1)? } ; Down |-> () -> inD };
+
+in? : A* => A => u'A +| d'A;
+rec in? xs := _ -> x |-> xs -> (:)? -> {
+  Up(h | t) |-> x -> same h? -> { Up |-> x -> inU ; Down |-> x -> in t? } ;
+  Down |-> x -> inD
+};
+
+even? : Int => u'Int +| d'Int;
+even? := _ -> x |-> { ((x mod 2) = 0)? -> x -> inU ; else -> x -> inD };
+
+rec keep : (A => u'B +| d'C) => A* => B*;
+rec keep p := _ -> (:)? -> { Up(h | t) |-> h -> p -> { Up(b) |-> (b | (t -> keep p)) -> (:) ; Down |-> t -> keep p } ; Down |-> <> };
+
+tryHalf : Int => u'Int +| d'Int;
+tryHalf := _ -> x |-> { ((x mod 2) = 0)? -> (x / 2) -> inU ; else -> x -> inD };
+
+show : (u'A +| d'B) => Str;
+show := _ -> { Up |-> "Up" ; Down |-> "Down" };
+
+digit : Int => Str;
+digit := _ -> { (_ = 2)? -> "2" ; else -> "4" };
+
+joined : Str* => Str;
+joined := _ -> fold_left "" (fn [ (h | acc) |-> { (acc = "")? -> h ; else -> f"{acc},{h}" } ]);
+
+main := <
+  3 -> same 3? -> show,
+  3 -> same 4? -> show,
+  <1, 2, 3> -> nth 1? -> show,
+  <1, 2, 3> -> nth 5? -> show,
+  <1, 2, 3> -> nth (0 + 1)? -> show,
+  3 -> same? 3 -> show,
+  4 -> tryHalf ->? tryHalf -> show,
+  4 -> tryHalf ->? same 2? -> show,
+  4 -> tryHalf ->? try (fn [ x |-> x -> same 3? ]) -> show,
+  4 -> tryHalf ->? fn [ x |-> x + 1 ] -> show,
+  <1, 2, 3, 4> -> keep even? -> map digit -> joined,
+  "b" -> in <"a", "b">? -> show,
+  "c" -> in <"a", "b">? -> show
+>;
