@@ -881,8 +881,8 @@ let ctor_for (q : string option option) n l : Prelude.ctor =
               | None -> error l (n ^ " は " ^ s ^ " の構成子ではありません(シグネチャの結果の型は " ^ s ^ ")"))
          | None, [ c ] when c.Prelude.cname <> n -> c
          | None, _ ->
-             error l (n ^ " は、位置から型が決まりません。シグネチャの結果の型を書くか、"
-                      ^ "型を明示して 型." ^ n ^ " と書きます"))
+             error l (n ^ " は、ここで何の型になるか分かりません。シグネチャに結果の型を書くか、"
+                      ^ "型の名前を付けて 型." ^ n ^ " と書きます"))
     | Some (Some s) ->
         (match Prelude.ctor_in s n with
          | Some c -> c
@@ -890,8 +890,8 @@ let ctor_for (q : string option option) n l : Prelude.ctor =
     | Some None ->
         (match !expected with
          | None ->
-             error l ("." ^ n ^ " は、期待される型が分からないので使えません。シグネチャの結果の型を書くか、"
-                      ^ "型を明示して 型." ^ n ^ " と書きます")
+             error l ("." ^ n ^ " は、ここで何の型になるか分からないので使えません。シグネチャに結果の型を書くか、"
+                      ^ "型の名前を付けて 型." ^ n ^ " と書きます")
          | Some s ->
              (match Prelude.ctor_in s n with
               | Some c -> c
@@ -1078,7 +1078,7 @@ and stage scope x line = function
       List.iter
         (fun n ->
           if Prelude.reserved n then
-            error l ("「" ^ n ^ "」は標準の構成子の名前です(名前には使えません)"))
+            error l ("「" ^ n ^ "」は構成子の名前です(定義や引数、受ける名前には使えません)"))
         names;
       let scope' = List.fold_left (fun s n -> Names.add n s) scope names in
       (* 受けた名前は、同じ名前の引数とは別物 *)
@@ -1336,7 +1336,7 @@ let run_items ?(pending_ok = false) ?(seen_sigs = []) ~is_std scope items =
     List.iter
       (fun n ->
         if Prelude.reserved n then
-          error d.line ("「" ^ n ^ "」は標準の構成子の名前です(名前には使えません)");
+          error d.line ("「" ^ n ^ "」は構成子の名前です(定義や引数、受ける名前には使えません)");
         if (not is_std) && String.starts_with ~prefix:"std'" n then
           error d.line ("「" ^ n ^ "」は標準が使う名前です(std' で始まる名前は使えません)"))
       (d.dname :: d.params);
