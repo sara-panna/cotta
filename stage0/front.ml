@@ -276,6 +276,9 @@ type expr =
   | ConsTest                         (* (:)? *)
   | Cond of expr * int               (* ( 条件 )? *)
   | Apply of expr * expr             (* f a *)
+  | QCall of expr * int
+      (* same 1? のように、呼び出しの終わりに ? を書いたもの。? は頭の名前の印(問い)。
+         どの名前の印かは、名前の表を見て lower で決める(resolve_q) *)
   | Op of prim * expr * expr
   | Cmp of test * expr * expr        (* 比べる式 a = b、a < b(a > b は b < a)。ガードとセンサーの中だけ *)
   | Pipe of expr * (expr * int) list (* 先頭, 段(式, 行) *)
@@ -433,7 +436,12 @@ and application st =
     else if starts_atom () then go (Apply (f, atom st))
     else f
   in
-  go (atom st)
+  let l = line st in
+  match go (atom st) with
+  | Apply _ as e when peek st = SYM "?" ->
+      (* 呼び出しの終わりの ?(x -> same 1?、xs -> in <1, 2>?)。問いの名前の印(sara-lang、2026-12-12) *)
+      advance st; QCall (e, l)
+  | e -> e
 
 (* 後ろに .1 と付けて、組の何番目かを取れる: _.1、(a | b).2。
    つなげて書くのは許さない。_.1.2 や ①.1 ではなく、(_.1).2、(①).1 のように括弧で囲む
@@ -792,6 +800,7 @@ let rec uses_input = function
   | Pair es | ListLit es -> List.exists uses_input es
   | Cond (e, _) -> uses_input e
   | Apply (f, a) -> uses_input f || uses_input a
+  | QCall (e, _) -> uses_input e
   | Op (_, a, b) | Cmp (_, a, b) -> uses_input a || uses_input b
   | Pipe (head, _) -> uses_input head
   | Guard (clauses, fallback) ->
@@ -903,7 +912,54 @@ let ctor_for (q : string option option) n l : Prelude.ctor =
    | _ -> ());
   c
 
+(* 名前の印(sara-lang の言語仕様「名前の印: 問いの ? と試みの try」、2026-12-12)。
+   - 問いの ? は、呼び出しの終わりに書く: x -> same y?、xs -> nth 3?、x -> in <1, 2>?。
+     頭の名前が ? なしでは見つからず ? 付きで見つかるとき、終わりの ? はその名前の印。
+     keep even? は keep があるので、even? を keep に渡す形のまま。
+     前の書き方(same? y)は、頭の名前 same? がそのまま見つかるので、いまも読める。
+   - 試みの try は、名前の頭に書く: tryEval、try読む、try。try の次の字が英小文字なら印ではない(trying)。 *)
+let builtin_names =
+  [ "concat"; "codePoint"; "lenBytes"; "toStr"; "unconsScalar?"; "fromCodePoint?"; "sliceSpan?"; "uncons"; "eachLane" ]
+
+let found scope n = Names.mem n scope || Prelude.candidates n <> [] || List.mem n builtin_names
+
+let base_name n =
+  match String.rindex_opt n '.' with Some i -> String.sub n (i + 1) (String.length n - i - 1) | None -> n
+
+let try_mark n =
+  let n = base_name n in
+  String.length n >= 3 && String.sub n 0 3 = "try" && (String.length n = 3 || not (n.[3] >= 'a' && n.[3] <= 'z'))
+
+let question_mark n = String.length n > 1 && String.ends_with ~suffix:"?" n
+
+let resolve_q scope e =
+  let qcall, app, l = match e with QCall (a, l) -> (true, a, l) | a -> (false, a, 0) in
+  let rebuild h args = List.fold_left (fun f a -> Apply (f, a)) h args in
+  match spine app [] with
+  | Name (h, hl), (_ :: _ as args) when not (found scope h) && found scope (h ^ "?") ->
+      let args' =
+        if qcall then Some args
+        else
+          match List.rev args with
+          | Name (x, xl) :: rest when question_mark x ->
+              Some (List.rev (Name (String.sub x 0 (String.length x - 1), xl) :: rest))
+          | Cond (t, _) :: rest when not (uses_input t) -> Some (List.rev (t :: rest))   (* nth (i + 1)? *)
+          | _ -> None
+      in
+      (match args' with
+       | Some a -> rebuild (Name (h ^ "?", hl)) a
+       | None -> app)
+  | Name (h, _), _ :: _ when qcall ->
+      if found scope h && found scope (h ^ "?") then
+        error l (h ^ " と " ^ h ^ "? の両方があるので、終わりの ? がどちらの印か決まりません")
+      else if found scope h then
+        error l ("終わりの ? は、問いの名前の印です。" ^ h ^ " は問いではありません(" ^ h ^ "? がありません)")
+      else error l (h ^ "? はまだ定義されていません")
+  | _ when qcall -> error l "終わりの ? は、問いの名前の呼び出し(x -> same y?)の後ろに書きます"
+  | _ -> e
+
 let rec lower scope input line e =
+  let e = resolve_q scope e in
   match e with
   | Name _ | Ctor _ | Pipe _ | Guard _ | Apply _ -> lower_t scope input line e
   | _ -> with_exp None (fun () -> lower_t scope input line e)
@@ -973,6 +1029,7 @@ and lower_t scope input line = function
       (* 条件は単独の段としてだけ書ける(下の stage で扱う) *)
       let x = fresh "x" in
       Lam (x, condition scope x l test)
+  | QCall (_, l) -> error l "終わりの ? は、問いの名前の呼び出しの後ろに書きます"
   | Apply (f, a) ->
       check_apply (Apply (f, a));
       (* 構成子を直接適用する(Circle 3)ときだけ、結果の型が効く *)
@@ -1092,17 +1149,21 @@ and stage scope x line = function
        | ns -> Open (ns, Var x, k))
   | Try (s, l) ->
       (* 成功側(Up)だけを進める。Down は、何も評価せずそのまま通す。
-         後ろに置けるのは関数(名前か呼び出し)だけ。名前が ? で終われば、成否はその関数が返す(flat)。
+         後ろに置けるのは関数(名前、呼び出し、fn [ ])だけ。問いか試みの印があれば、成否はその関数が返す(flat)。
          そうでなければ、結果を Up で包む(lift)。関数の式は、Up のときだけ評価する(遅延) *)
       let rec head_name = function
         | Name (n, _) | Ctor (_, n, _) -> Some n
         | Apply (f, _) -> head_name f
         | _ -> None
       in
+      let s = resolve_q scope s in
+      (* 問い(? で終わる名前)と試み(try で始まる名前)は、成否をその関数に任せる(flat)。
+         try (fn [ ]) は、名前が try の呼び出しなので flat(sara-lang、2026-12-12) *)
       let flat =
-        match head_name s with
-        | Some n -> String.ends_with ~suffix:"?" n
-        | None -> error l "->? の後ろには、関数(名前か呼び出し)を置きます"
+        match s, head_name s with
+        | Box (true, _, _), _ -> false   (* 印のない fn [ ] は inU で包む(lift) *)
+        | _, Some n -> question_mark n || try_mark n
+        | _, None -> error l "->? の後ろには、関数(名前、呼び出し、fn [ ])を置きます"
       in
       check_stage s;
       let f = with_exp None (fun () -> lower scope None l s) in
