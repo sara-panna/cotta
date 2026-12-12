@@ -1,0 +1,3 @@
+(* 期待: コンパイルエラー: 2行目: use extra: さらり(saralib-std)の場所がわかりません。環境変数 SARALIB に書いてください *)
+use extra;
+main := 1;

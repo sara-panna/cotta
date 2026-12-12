@@ -87,6 +87,33 @@ dune build
 
 Core を ISO C23 に変換するコンパイラは [`../sara2c`](../sara2c/README.md) にあります。
 
+## さらり(saralib)を読む: 暗黙の std と use
+
+sara で書いたライブラリ([saralib-std](https://github.com/sara-panna/saralib-std)、さらり)を、環境変数 `SARALIB` の場所から読む(2026-12-11 に決めた形: std は暗黙、ほかは use)。
+
+```bash
+export SARALIB=../saralib-std
+./_build/default/stage0/isara.exe prog.sara
+```
+
+```
+use core.types;      (* ファイルの先頭(コードより前)に、1 つずつ *)
+use extra;
+
+main := <1, 2, 3> -> reverse;   (* std の reverse は use なしで使える *)
+```
+
+- `SARALIB/std/` の直下の `*.sara` は、use なしで、ファイルの名前の順に読まれる(racket/base のような土台)。`SARALIB` がなければ読まない。
+- `use a.b;` は `SARALIB/a/b.sara`、なければ `SARALIB/a/b/b.sara`。読まれるファイルも先頭に `use` を書け、使われるほうが先に読まれる。輪になればエラー。
+- `use` は、ファイルの先頭のコメントと空白(と core の印)のあとにだけ書ける。`SARALIB` がないのに `use` があればエラー。
+- 標準(prelude.sara)と違い、さらりの名前は隠せる。さらりと同じ名前を後から(利用者や、後で読むさらりが)定義すると、後のほうが勝つ。
+  先に読んだほうの定義は `%std_list'splitAt` のように付け替えられ、さらりの中からはそのまま使われる。
+- 型の名前と構成子は、まだ隠せない(さらりの `Opt` と同じ名前の型を利用者が宣言すると「定義済みの型です」)。
+- 使われた定義だけが Core に残る(`--core` で見える。型の宣言とシグネチャも一緒に書き出すので、そのまま読み直せる)。
+- core の印のあるファイル(書き出した Core)は、std を暗黙には読まない(中にもう入っている)。
+- さらりの中の型のまちがいは `さらりの std/list.sara の keep: …` のように、さらりのファイルの行で出る。
+- テストは `sara2c/tests/saralib/`(テスト用のさらりは `saralib/lib/`)。
+
 ## 構成子と標準(prelude.sara)
 
 パーサー・Core・ランタイムは、`Up` / `Down` という名前を知りません。名前は `stage0/prelude.sara`(実行ファイルに埋め込まれ、利用者のソースより先に読まれる)の中の `type` 宣言と別名で決まります。

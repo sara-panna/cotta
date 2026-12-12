@@ -197,7 +197,7 @@ let word_start_len src i =
     let c = src.[i] in
     if (c >= '0' && c <= '9') || c = '\'' then 0 else word_char_len src i
 
-let multi_puncts = [ "|->"; "=>"; "+|"; "->"; ":="; "<>"; "..="; "..<"; "<="; ">="; "!="; "==" ]
+let multi_puncts = [ "++"; "|->"; "=>"; "+|"; "->"; ":="; "<>"; "..="; "..<"; "<="; ">="; "!="; "==" ]
 
 let tokenize (src : string) : tok array =
   let n = String.length src in
@@ -245,7 +245,10 @@ let tokenize (src : string) : tok array =
                 || (let l = utf8_len (Char.code src.[!i + 1]) in !i + 1 + l < n && src.[!i + 1 + l] = '\'')) then begin
       (* 文字 'a' *)
       incr i;
-      if src.[!i] = '\\' then (incr i; i := !i + utf8_len (Char.code src.[!i]))
+      if src.[!i] = '\\' && !i + 2 < n && src.[!i + 1] = 'u' && src.[!i + 2] = '{' then
+        (* '\u{HEX}' は } まで *)
+        (while !i < n && src.[!i] <> '}' do incr i done; incr i)
+      else if src.[!i] = '\\' then (incr i; i := !i + utf8_len (Char.code src.[!i]))
       else i := !i + utf8_len (Char.code src.[!i]);
       i := min n (!i + 1);
       push Chr st !i (String.sub src st (!i - st))
@@ -255,6 +258,15 @@ let tokenize (src : string) : tok array =
         i := !i + (let l = word_char_len src !i in if l = 0 then 1 else l)
       done;
       push Num st !i (String.sub src st (!i - st))
+    end
+    else if c = '%' && word_start_len src (!i + 1) > 0 then begin
+      (* コンパイラが付けた名前(core のファイルだけ)。さらりの隠れた名前 %std_list'revOnto のように ' も含む *)
+      incr i;
+      while !i < n && (word_char_len src !i > 0 || src.[!i] = '\'') do
+        i := !i + (let l = word_char_len src !i in if l = 0 then 1 else l)
+      done;
+      if !i < n && src.[!i] = '?' then incr i;
+      push Word st !i (String.sub src st (!i - st))
     end
     else if word_start_len src !i > 0 then begin
       let continue = ref true in
@@ -313,7 +325,9 @@ let rec subst_gen tbl t =
   | TVar _ -> t
 
 (* 名前が束の別名なら、引数を当てはめた中身にする。引数を書かないところは、わからない型にする *)
-let expand_alias n args =
+let rec expand_alias n args =
+  (* 引数に書いた束の別名も開く(Expr Span の Span) *)
+  let args = List.map (function TCon (m, []) when Hashtbl.mem aliases m -> expand_alias m [] | t -> t) args in
   match Hashtbl.find_opt aliases n with
   | None -> if args = [] then TCon (n, []) else TCon (n, args)
   | Some (params, body) ->
@@ -620,6 +634,7 @@ inD : B => u'A +| d'B;
 (:)? : A* => u'(A | A*) +| d'();
 
 (++)  : (A* | A*) => A*;
+std'append : (A* | A*) => A*;
 (mod) : (Num | Num) => Num;
 partition : (A => u'B +| d'C) => A* => ( kept: B* | dropped: C* );
 keep   : (A => u'B +| d'C) => A* => B*;
@@ -642,7 +657,10 @@ fold_right : ( ((A | B) => B) | (() => B) ) => [A* => B];
 concat        : Str* => Str;
 join          : Str => Str* => Str;
 lenBytes      : Str => Int;
-sliceSpan?    : (Str | Span) => u'Str +| d'();
+codePoint     : Char => Int;
+fromCodePoint? : Int => u'Char +| d'();
+toStr         : Char => Str;
+sliceSpan?    : (Str | ( start: Int | end: Int )) => u'Str +| d'();
 unconsScalar? : Str => u'(Char | Str) +| d'();
 uncons?       : Str => u'(Str | Str) +| d'();
 bytes         : Str => Byte*;
@@ -751,6 +769,9 @@ let infix_at (toks : tok array) =
     match at (fun t -> t.k = Punct && t.s = "=") with
     | _ :: _ as ps -> Some (ps, `Eq)
     | [] ->
+      match at (fun t -> t.k = Punct && t.s = "++") with
+      | _ :: _ as ps -> Some (ps, `Concat)
+      | [] ->
       match at (fun t -> t.k = Punct && (t.s = "+" || t.s = "-")) with
       | _ :: _ as ps -> Some (ps, `Arith)
       | [] ->
@@ -838,6 +859,10 @@ and infix env text toks : result =
   let ts = List.map (fun p -> expr env (String.trim p)) parts in
   match kind with
   | `Eq -> { fn = None; out = TSum (TTup [], TTup []); err = None }
+  | `Concat ->
+    let l = TList (fresh ()) in
+    List.iter (fun t -> unify l t) ts;
+    { fn = None; out = l; err = None }
   | `Arith ->
     let int = TCon ("Int", []) in
     List.iter (fun t -> unify int t) ts;
@@ -1253,14 +1278,16 @@ let decl_errors (src : string) (toks : tok array) : (int * string) list =
         with Parse m -> Some (line_of src st.(0).a, "型が読めません: " ^ m))
     (statements toks)
 
-let check_source (src : string) : (int * string) option =
+let check_source ?(libs = []) (src : string) : (int * string) option =
   let toks = tokenize src in
   match decl_errors src toks with
   | e :: _ -> Some e
   | [] ->
+  (* さらりのファイル(暗黙の std と use)のシグネチャと型も、利用者のものの下に見える。
+     束の別名(LangTag など)は読んだときに覚えるので、利用者のシグネチャより先に読む *)
+  let base = add_source (List.fold_left add_source (Lazy.force std_env) libs) src in
   let user = add_source empty src in
   let defs = definitions toks in
-  let base = add_source (Lazy.force std_env) src in
   let hidden = List.filter (fun (n, _, _, _) -> not (List.mem_assoc n user.sigs)) defs in
   let base = { base with sigs = List.filter (fun (n, _) -> not (List.exists (fun (m, _, _, _) -> m = n) hidden)) base.sigs } in
   let errors =

@@ -85,8 +85,13 @@ let op = function
   | Add -> "+" | Sub -> "-" | Mul -> "*" | Div -> "/" | Mod -> "mod"
   | Cons -> "(:)"
   | Concat -> "concat"
+  | CodePoint -> "codePoint"
+  | ToStr -> "toStr"
+  | LenBytes -> "lenBytes"
 
-let test_op = function Eq -> "=" | Lt -> "<" | Uncons -> "uncons"
+let test_op = function
+  | Eq -> "=" | Lt -> "<" | Uncons -> "uncons"
+  | UnconsScalar -> "unconsScalar" | SliceSpan -> "sliceSpan" | FromCodePoint -> "fromCodePoint"
 
 (* ---- 式のかたち ---- *)
 
@@ -188,6 +193,11 @@ let rec has_let = function
 let uncons_view = function
   | Guard ([ { test = Uncons; args = [ xs ]; gbind; gbody } ], e) ->
       Some (App (App (Var "uncons", Tuple [ Lam (gbind, gbody); Lam ("()", e) ]), xs))
+  (* Str に聞くテストも同じ書き方: s -> unconsScalar ( … | … )、(s | span) -> sliceSpan ( … | … ) *)
+  | Guard ([ { test = (UnconsScalar | FromCodePoint) as t; args = [ s ]; gbind; gbody } ], e) ->
+      Some (App (App (Var (if t = UnconsScalar then "unconsScalar" else "fromCodePoint"), Tuple [ Lam (gbind, gbody); Lam ("()", e) ]), s))
+  | Guard ([ { test = SliceSpan; args = [ s; sp ]; gbind; gbody } ], e) ->
+      Some (App (App (Var "sliceSpan", Tuple [ Lam (gbind, gbody); Lam ("()", e) ]), Tuple [ s; sp ]))
   | _ -> None
 
 let rec flat e =
@@ -196,6 +206,7 @@ let rec flat e =
   | Var x -> nm x
   | Const (Int n) -> Int64.to_string n
   | Const (Str s) -> quote s
+  | Const (Char c) -> Core.quote_char c
   | Tuple [] -> "()"
   | Tuple xs -> "(" ^ String.concat " | " (List.map flat xs) ^ ")"
   | List xs -> "<" ^ String.concat ", " (List.map flat xs) ^ ">"

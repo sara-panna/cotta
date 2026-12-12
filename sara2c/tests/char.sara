@@ -1,0 +1,8 @@
+(* 出力: main = ('a' | 'あ' | '\'' | 12354 | 6 | Up 'a' | Up ('x' | "y") | Up "el" | Down () | "yes" | "no" | Down ()) *)
+digit : Char => Str;
+digit := _ -> (_ -> codePoint | '0' -> codePoint | '9' -> codePoint) -> (x | lo | hi) |-> {
+  (x < lo)? -> "no" ;
+  (hi < x)? -> "no" ;
+  else -> "yes"
+};
+main := ('a' | '\u{3042}' | '\'' | 'あ' -> codePoint | "日本" -> lenBytes | 'a' -> (_ = 'a')? | "xy" -> unconsScalar? | ("hello" | (1 | 3)) -> sliceSpan? | ("日本" | (1 | 3)) -> sliceSpan? | '7' -> digit | 'x' -> digit | "" -> unconsScalar?);

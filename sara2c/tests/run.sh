@@ -11,13 +11,15 @@ S2C=_build/default/sara2c/sara2c.exe
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 ok=0; bad=0
-# core_eval.sara は saralib-std の eval/core_eval.sara の写し。隣に saralib-std があれば(SARALIB で変えられる)、同じかを確かめる
+# core_eval.sara は saralib-std の eval/core_eval.sara の写し。隣に saralib-std があれば(SARALIB で変えられる)、同じかを確かめる。
+# 写しは saralib なしでも動くよう、use core.types; の行を core/types.sara の中身に置き換えたもの
 SARALIB=${SARALIB:-../saralib-std}
+flat_eval() { sed -e '/^use core\.types;$/{r '"$SARALIB/core/types.sara" -e 'd;}' "$SARALIB/eval/core_eval.sara"; }
 if [ -f "$SARALIB/eval/core_eval.sara" ]; then
-  if cmp -s "$SARALIB/eval/core_eval.sara" sara2c/tests/core_eval.sara; then
+  if flat_eval | cmp -s - sara2c/tests/core_eval.sara; then
     ok=$((ok+1)); echo "ok   [写し] core_eval は saralib-std と同じ"
   else
-    bad=$((bad+1)); echo "FAIL [写し] core_eval が saralib-std の eval/core_eval.sara と違います(正本を先に変えて、写します)"
+    bad=$((bad+1)); echo "FAIL [写し] core_eval が saralib-std の eval/core_eval.sara と違います(正本を先に変えて、写します: sh sara2c/tests/copy_core_eval.sh)"
   fi
 else
   echo "skip: [写し] saralib-std がありません($SARALIB)"
@@ -108,13 +110,13 @@ if [ -f "$SARALIB/eval/core_eval.sara" ]; then
     if [ "$code" = 3 ]; then echo "skip [差分] $name: 比べられない結果"; continue; fi
     [ "$code" = 0 ] || { bad=$((bad+1)); echo "FAIL [差分] $name: --core-data が失敗"; continue; }
     cat "$TMP/ev.sara" "$TMP/data.sara" >"$TMP/diff.sara"
-    got=$("$ISARA" "$TMP/diff.sara" 2>&1)
+    got=$(SARALIB=$SARALIB "$ISARA" "$TMP/diff.sara" 2>&1)
     if [ "$got" = 'main = "同じ"' ]; then ok=$((ok+1)); echo "ok   [差分] $name"
     else
       bad=$((bad+1)); echo "FAIL [差分] $name: $got"
       sed 's/^main := .*/main := (got | want);/' "$TMP/data.sara" >"$TMP/data2.sara"
       cat "$TMP/ev.sara" "$TMP/data2.sara" >"$TMP/diff.sara"
-      echo "   (core_eval.sara | core.ml): $("$ISARA" "$TMP/diff.sara" 2>&1)"
+      echo "   (core_eval.sara | core.ml): $(SARALIB=$SARALIB "$ISARA" "$TMP/diff.sara" 2>&1)"
     fi
   done
 else
@@ -124,13 +126,7 @@ fi
 # 結果(通るか、どの定義で何が見つかったか)が同じこと。isara --check-data が、Core と表と ccheck.ml の結果を書き出す。
 # 型の検査の前の段で止まるもの(コンパイルエラー)は、検査まで届かないので数えない。
 if [ -f "$SARALIB/core/check.sara" ]; then
-  # sara にはまだモジュールがないので、Core の型は eval/core_eval.sara と core/check.sara の両方に書いてある。同じかを確かめる
-  core_types() { sed -n '/^(\* ---- Core の形/,/^type Group := /p' "$1"; }
-  if [ "$(core_types "$SARALIB/eval/core_eval.sara")" = "$(core_types "$SARALIB/core/check.sara")" ]; then
-    ok=$((ok+1)); echo "ok   [Core の型] eval/core_eval.sara と core/check.sara で同じ"
-  else
-    bad=$((bad+1)); echo "FAIL [Core の型] eval/core_eval.sara と core/check.sara で違います"
-  fi
+  # Core の型は core/types.sara 1 つにあり、check.sara と core_eval.sara は use core.types; で読む(さらりの場所は SARALIB)
   sed '/^(\* ---- 試し/,$d' "$SARALIB/core/check.sara" >"$TMP/ck.sara"
   for f in sara2c/tests/*.sara sara2c/tests/errors/*.sara; do
     name=${f#sara2c/tests/}; name=${name%.sara}
@@ -138,17 +134,52 @@ if [ -f "$SARALIB/core/check.sara" ]; then
     [ "$code" = 1 ] && continue
     if [ "$code" = 3 ]; then echo "skip [検査の差分] $name: 比べられない結果"; continue; fi
     cat "$TMP/ck.sara" "$TMP/cdata.sara" >"$TMP/cdiff.sara"
-    got=$("$ISARA" "$TMP/cdiff.sara" 2>&1)
+    got=$(SARALIB=$SARALIB "$ISARA" "$TMP/cdiff.sara" 2>&1)
     if [ "$got" = 'main = "同じ"' ]; then ok=$((ok+1)); echo "ok   [検査の差分] $name"
     else
       bad=$((bad+1)); echo "FAIL [検査の差分] $name: $got"
       sed 's/^main := .*/main := (testGot | testWant);/' "$TMP/cdata.sara" >"$TMP/cdata2.sara"
       cat "$TMP/ck.sara" "$TMP/cdata2.sara" >"$TMP/cdiff.sara"
-      echo "   (check.sara | ccheck.ml): $("$ISARA" "$TMP/cdiff.sara" 2>&1)"
+      echo "   (check.sara | ccheck.ml): $(SARALIB=$SARALIB "$ISARA" "$TMP/cdiff.sara" 2>&1)"
     fi
   done
 else
   echo "skip: [検査の差分] saralib-std がありません($SARALIB)"
 fi
+# さらり(saralib)を読むテスト。saralib/lib を SARALIB にして、std/ の直下は use なしで、ほかは use で読まれること。
+# saralib/*.sara は、1 行目の (* 出力: … *) と同じ結果になり、C にしても、Core に書き出して読み直しても同じになること。
+# saralib/errors/*.sara は、1 行目の (* 期待: … *) のコンパイルエラーになること(名前が _nolib で終わるものは SARALIB なしで)。
+FIX=$PWD/sara2c/tests/saralib/lib
+for f in sara2c/tests/saralib/*.sara; do
+  name=saralib/$(basename "$f" .sara)
+  pinned=$(head -1 "$f" | sed -n 's/^(\* 出力: \(.*\) \*)$/\1/p')
+  got=$(SARALIB=$FIX "$ISARA" "$f" 2>&1)
+  if [ -z "$pinned" ] || [ "$got" != "$pinned" ]; then
+    bad=$((bad+1)); echo "FAIL [さらり] $name"; echo "   期待: $pinned"; echo "   実際: $got"; continue
+  fi
+  ok=$((ok+1)); echo "ok   [さらり] $name"
+  SARALIB=$FIX "$ISARA" --core "$f" >"$TMP/srt.sara" 2>&1
+  got=$(SARALIB=$FIX "$ISARA" "$TMP/srt.sara" 2>&1)
+  if [ "$got" = "$pinned" ]; then ok=$((ok+1)); echo "ok   [さらり roundtrip] $name"
+  else bad=$((bad+1)); echo "FAIL [さらり roundtrip] $name: $got"; fi
+  for cc in ${CCS:-gcc clang}; do
+    command -v "$cc" >/dev/null 2>&1 || continue
+    if SARALIB=$FIX "$S2C" "$f" -o "$TMP/s.c" 2>"$TMP/ce" && "$cc" -std=c2x -O2 -Wall -Wextra -pedantic -Werror "$TMP/s.c" -o "$TMP/s" 2>"$TMP/cc.err" \
+       && [ "$("$TMP/s" 2>&1)" = "$pinned" ]; then ok=$((ok+1)); echo "ok   [さらり $cc] $name"
+    else bad=$((bad+1)); echo "FAIL [さらり $cc] $name: $(cat "$TMP/ce" "$TMP/cc.err" | head -3)"; fi
+  done
+done
+for f in sara2c/tests/saralib/errors/*.sara; do
+  name=saralib/errors/$(basename "$f" .sara)
+  want=$(head -1 "$f" | sed -n 's/^(\* 期待: \(.*\) \*)$/\1/p')
+  case "$name" in *_nolib) lib="" ;; *) lib=$FIX ;; esac
+  e1=$(env -u SARALIB ${lib:+SARALIB=$lib} "$ISARA" "$f" 2>&1 >/dev/null); c1=$?
+  e2=$(env -u SARALIB ${lib:+SARALIB=$lib} "$S2C" "$f" -o "$TMP/e.c" 2>&1 >/dev/null); c2=$?
+  if [ -n "$want" ] && [ "$c1" = 1 ] && [ "$c2" = 1 ] && [ "$e1" = "$want" ] && [ "$e2" = "$want" ]; then
+    ok=$((ok+1)); echo "ok   [さらり compile-error] $name"
+  else
+    bad=$((bad+1)); echo "FAIL [さらり compile-error] $name"; echo "   期待: $want"; echo "   isara: $e1"; echo "   sara2c: $e2"
+  fi
+done
 echo "$ok passed, $bad failed"
 [ $bad = 0 ]

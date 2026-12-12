@@ -1,0 +1,5 @@
+(* use extra; で読まれる(extra/extra.sara) *)
+use a.b;
+
+addB : Int => Int;
+addB := _ -> n |-> n + bee;

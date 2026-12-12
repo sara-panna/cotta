@@ -23,6 +23,7 @@ type token =
   | NAME of string
   | NUM of int64
   | STR of string
+  | CHR of int                     (* 'a' *)
   | FSTR of fpart list             (* f"…{式}…" *)
   | HOLE_AT of int
   | SYM of string
@@ -31,7 +32,7 @@ type token =
 let symbols =
   (* 長いものを先に調べる *)
   [ "|->"; "->?"; "->"; ":="; "=>"; "+|"; "("; ")"; "{"; "}"; "<"; ">"; "|"; ";";
-    ":"; "?"; "#"; "["; "]"; "+"; "-"; "*"; "/"; "="; "." ; ","]
+    ":"; "?"; "#"; "["; "]"; "++"; "+"; "-"; "*"; "/"; "="; "." ; ","]
 
 (* いま読んだファイルに (*# core #*) の印があったか *)
 let core_file = ref false
@@ -167,8 +168,10 @@ let lex ?(line0 = 1) (src : string) : (token * int) array =
       let go = ref true in
       while !go && !j < n do
         let cp, len, ok = decode !j in
-        if ok && Unicode_ident.is_continue cp then j := !j + len else go := false
+        if (ok && Unicode_ident.is_continue cp) || cp = 0x27 then j := !j + len else go := false
       done;
+      (* ' と末尾の ? は、ふつうの名前と同じく名前の一部(さらりの定義を付け替えた名前 %std_list'find? など) *)
+      if !j < n && src.[!j] = '?' then incr j;
       push (NAME (String.sub src !i (!j - !i)));
       i := !j
     end
@@ -209,6 +212,26 @@ let lex ?(line0 = 1) (src : string) : (token * int) array =
        | Some v when Int64.compare v 0L >= 0 -> push (NUM v)
        | _ -> error !line ("整数が大きすぎます: " ^ w));
       i := !j
+    end
+    else if c = '\'' then begin
+      (* 'a' は Char(Unicode のスカラ値 1 つ)。エスケープは文字列と同じ(\n \t \u{HEX} \' \\) *)
+      let b = Buffer.create 4 in
+      let j =
+        if !i + 1 < n && src.[!i + 1] = '\\' && !i + 2 < n then escape !line src (!i + 2) b
+        else if !i + 1 < n && src.[!i + 1] <> '\'' && src.[!i + 1] <> '\n' then begin
+          let _, len, ok = decode (!i + 1) in
+          if not ok then error !line "Char が正しい UTF-8 ではありません";
+          Buffer.add_string b (String.sub src (!i + 1) len);
+          !i + 1 + len
+        end
+        else error !line "Char の中身がありません('a' のように 1 字を書きます)"
+      in
+      let text = Buffer.contents b in
+      if j >= n || src.[j] <> '\'' then error !line "Char は 1 字です('a' のように書き、' で閉じます)";
+      let d = String.get_utf_8_uchar text 0 in
+      if Uchar.utf_decode_length d <> String.length text then error !line "Char は 1 字です('a' のように書き、' で閉じます)";
+      push (CHR (Uchar.to_int (Uchar.utf_decode_uchar d)));
+      i := j + 1
     end
     else if c = '"' then begin
       let b = Buffer.create 16 in
@@ -366,11 +389,17 @@ let rec pipeline st =
   match stages [] with [] -> head | s -> Pipe (head, s)
 
 and comparison st =
-  let a = additive st in
-  if accept st "=" then Cmp (Eq, a, additive st)
-  else if accept st "<" then Cmp (Lt, a, additive st)
-  else if (not st.in_list) && accept st ">" then Cmp (Lt, additive st, a)
+  let a = concatenation st in
+  if accept st "=" then Cmp (Eq, a, concatenation st)
+  else if accept st "<" then Cmp (Lt, a, concatenation st)
+  else if (not st.in_list) && accept st ">" then Cmp (Lt, concatenation st, a)
   else a
+
+(* a ++ b はリストをつなぐ(右結合、+ より弱く、比較より強い)。prelude の std'append の呼び出しにする *)
+and concatenation st =
+  let a = additive st in
+  let l = line st in
+  if accept st "++" then Apply (Name ("std'append", l), Pair [ a; concatenation st ]) else a
 
 and additive st =
   let rec go a =
@@ -393,7 +422,7 @@ and application st =
   let starts_atom () =
     match peek st with
     | NAME ("mod" | "and" | "rec") -> false
-    | NAME _ | NUM _ | STR _ | HOLE_AT _ | SYM "(" -> true
+    | NAME _ | NUM _ | STR _ | FSTR _ | CHR _ | HOLE_AT _ | SYM "(" -> true
     | SYM "<list" -> true
     | _ -> false
   in
@@ -437,6 +466,7 @@ and atom_head st =
   match peek st with
   | NUM n -> advance st; Lit (Int n)
   | STR s -> advance st; Lit (Str s)
+  | CHR c -> advance st; Lit (Char c)
   | FSTR parts -> advance st; fstring parts l
   | HOLE_AT i -> advance st; Dot (Hole, i)
   | NAME "_" -> advance st; Hole
@@ -649,6 +679,8 @@ let program (toks : (token * int) array) : item list =
       if is_rec then advance st;
       let item =
         match peek st, peek2 st with
+        | NAME "use", NAME _ when not is_rec ->
+            error (line st) "use は、ファイルの先頭(コードより前)にだけ書けます"
         | NAME _, SYM ":" ->
             (* シグネチャは => で区切って、各部分が名前ひとつなら、その型として覚える(あとで型の検査に使う)。
                rec a : 型 and b : 型 と and でつなぐと、たがいに呼び合う組の宣言になる *)
@@ -889,6 +921,23 @@ and lower_t scope input line = function
       let x = fresh "x" in
       Lam (x, Inject (c.Prelude.csumid, c.Prelude.ctag, Var x))
   | Name ("concat", _) when not (Names.mem "concat" scope) -> lower scope input line ConcatFn
+  | Name (("codePoint" | "lenBytes" | "toStr") as f, _) when not (Names.mem f scope) ->
+      (* codePoint : Char => Int、lenBytes : Str => Int、toStr : Char => Str(Core の演算) *)
+      let x = fresh "x" in
+      Lam (x, Prim ((match f with "codePoint" -> CodePoint | "lenBytes" -> LenBytes | _ -> ToStr), [ Var x ]))
+  | Name (("unconsScalar?" | "fromCodePoint?") as f, _) when not (Names.mem f scope) ->
+      (* unconsScalar? : Str => u'(Char | Str) +| d'()。先頭の 1 字と残り。
+         fromCodePoint? : Int => u'Char +| d'()。番号の Char(サロゲートと範囲の外は Down) *)
+      let x = fresh "x" and p = fresh "p" in
+      let test = if f = "unconsScalar?" then UnconsScalar else FromCodePoint in
+      Lam (x, Guard ([ { test; args = [ Var x ]; gbind = p; gbody = Inject (sum1, tag1, Var p) } ],
+                     Inject (sum1, tag2, Tuple [])))
+  | Name ("sliceSpan?", _) when not (Names.mem "sliceSpan?" scope) ->
+      (* sliceSpan? : (Str | Span) => u'Str +| d'()。Span はバイトの半開区間で、両端が字の境目でなければ Down *)
+      let x = fresh "x" and s = fresh "s" and sp = fresh "sp" and p = fresh "p" in
+      Lam (x, Open ([ s; sp ], Var x,
+                    Guard ([ { test = SliceSpan; args = [ Var s; Var sp ]; gbind = p; gbody = Inject (sum1, tag1, Var p) } ],
+                           Inject (sum1, tag2, Tuple []))))
   | Name (x, l) ->
       if not (Names.mem x scope) then
         if Names.mem x !waiting then
@@ -944,6 +993,25 @@ and lower_t scope input line = function
         | Name (v, _) when Names.mem v scope -> List.assoc_opt v !arg_types
         | _ -> None
       in
+      (* eachLane f は、束の成分の数がわかるときだけ展開できる。数は、手前の束の式か、次の段の (x | y) |-> から知る *)
+      let arr = Array.of_list stages in
+      let width_of = function Pair es when List.length es >= 2 -> Some (List.length es) | _ -> None in
+      let lane_width = Array.make (n + 1) None in
+      lane_width.(0) <- width_of head;
+      Array.iteri
+        (fun k (s, _) ->
+          let i = k + 1 in
+          lane_width.(i) <-
+            (match s with
+             | Apply (Name ("eachLane", _), _) when not (Names.mem "eachLane" scope) ->
+                 (match lane_width.(i - 1) with
+                  | Some w -> Some w
+                  | None ->
+                      (match if i < n then Some (fst arr.(i)) else None with
+                       | Some (Recv (names, _, _)) when List.length names >= 2 -> Some (List.length names)
+                       | _ -> None))
+             | s -> width_of s))
+        arr;
       let _, v =
         List.fold_left
           (fun (i, value) (s, l) ->
@@ -952,7 +1020,21 @@ and lower_t scope input line = function
             let old = !flow in
             flow := (if i = 1 then head_type else None);
             let r =
-              try with_exp (if i = n then exp else None) (fun () -> stage scope x l s)
+              try
+                match s with
+                | Apply (Name ("eachLane", l2), f) when not (Names.mem "eachLane" scope) ->
+                    (* eachLane f: 束の各レーンに f をかける。(a | b | c) -> eachLane f は (a -> f | b -> f | c -> f) *)
+                    let w =
+                      match lane_width.(i) with
+                      | Some w -> w
+                      | None ->
+                          error l2 ("eachLane は、束の成分の数がわかるところで使います。"
+                                    ^ "(a | b) -> eachLane f のように束に続けるか、eachLane f -> (x | y) |-> のように受けます")
+                    in
+                    (* f はレーンごとに書く(その場で呼ぶ fn なら、引数の型がレーンの型から決まる) *)
+                    let xs = List.init w (fun _ -> fresh "x") in
+                    Open (xs, Var x, Tuple (List.map (fun xi -> App (with_exp None (fun () -> lower scope input l f), Var xi)) xs))
+                | _ -> with_exp (if i = n then exp else None) (fun () -> stage scope x l s)
               with ex -> flow := old; raise ex
             in
             flow := old;
@@ -1041,6 +1123,20 @@ and stage scope x line = function
       let yes = with_exp None (fun () -> lower scope None l yes)
       and no = with_exp None (fun () -> lower scope None l no) in
       Guard ([ { test = Uncons; args = [ Var x ]; gbind = p; gbody = App (yes, Var p) } ], App (no, Tuple []))
+  | Apply (Name (("unconsScalar" | "sliceSpan" | "fromCodePoint") as f, l), Pair [ (Box (true, _, _) as yes); (Box (true, _, _) as no) ])
+    when not (Names.mem f scope) ->
+      (* s -> unconsScalar ( fn [ (c | rest) |-> … ] | fn [ () |-> … ] ) と
+         (s | span) -> sliceSpan ( fn [ t |-> … ] | fn [ () |-> … ] ): Str に聞くテスト(Core を書き出した形) *)
+      let p = fresh "p" in
+      let yes = with_exp None (fun () -> lower scope None l yes)
+      and no = with_exp None (fun () -> lower scope None l no) in
+      let test, args =
+        match f with
+        | "unconsScalar" -> (UnconsScalar, [ Var x ])
+        | "fromCodePoint" -> (FromCodePoint, [ Var x ])
+        | _ -> (SliceSpan, [ Proj (1, Var x); Proj (2, Var x) ])
+      in
+      Guard ([ { test; args; gbind = p; gbody = App (yes, Var p) } ], App (no, Tuple []))
   | Cond (test, l) ->
       if not (uses_input test) then error l ("条件の中で _ を使っていません。x -> (_ = 0)? のように調べる値を流すか、"
                  ^ "{ (x = 0)? -> ... ; else -> ... } のガードを使ってください");
@@ -1209,7 +1305,10 @@ let lower_single scope is_rec d : Core.group =
   { Core.recursive = is_rec; defs = [ { Core.name = d.dname; value = lambdas args body } ] }
 
 (* 項目の列を展開する。シグネチャは、項目の列の中だけで効く *)
-let run_items ?(pending_ok = false) ~is_std scope items =
+let run_items ?(pending_ok = false) ?(seen_sigs = []) ~is_std scope items =
+  (* seen_sigs: 上で読んださらりのシグネチャ(利用者が隠していないもの)。さらりの関数を呼ぶところにも効かせる *)
+  let all_items = items in
+  let items = seen_sigs @ items in
   (* シグネチャの結果の型が、宣言した和の名前なら、その定義の結果の位置の構成子はその型 *)
   brackets :=
     List.filter_map (function Signature (n, _, Some k) -> Some (n, k) | _ -> None) items;
@@ -1230,6 +1329,7 @@ let run_items ?(pending_ok = false) ~is_std scope items =
             Some (n, List.map (function Some t when List.mem t (Prelude.sums ()) -> t | _ -> "") args)
         | _ -> None)
       items;
+  let items = all_items in
   (* rec a : 型 and b : 型; で宣言して、まだ全員を定義していない組 *)
   let pending : (string list * int * (string * Core.def) list ref) list ref = ref [] in
   let check_names d is_rec =
@@ -1293,6 +1393,147 @@ let run_items ?(pending_ok = false) ~is_std scope items =
   waiting := Names.empty;
   (scope, out)
 
+(* ---- さらり(saralib-std)を読む: 暗黙の std と use(sara-lang、持ち主の決定 2026-12-11) ----
+   - std は racket/base のように最初からある。さらりの std/ の直下の .sara を、名前の順に全部読む。
+   - ほかは、ファイルの先頭(コードより前)に use a.b; と書いて読む。a/b.sara か、なければ a/b/b.sara。
+   - さらりの場所は環境変数 SARALIB。ないときは std を読まず、use はエラー。
+   - core の印のあるファイル(コンパイラの書いた Core)は、std を読まない(使った定義はもう中に書いてある)。
+   - 利用者(や後から読んだファイル)の定義は、さらりの同じ名前の定義を隠す。隠された定義は、
+     さらりの中から呼ばれる分だけ残り、名前を %std_list'名前 のように付け替える。
+   - さらりの定義は、使うものだけを出力に足す(prelude の rec の組と同じ)。 *)
+
+type lib = {
+  rel : string;                          (* さらりの中の場所(std/list.sara) *)
+  tag : string;                          (* 付け替えた名前に使う札(std_list) *)
+  text : string;                         (* use の行を空白にしたソース *)
+  mutable renames : (string * string) list;   (* 隠されて付け替えた名前: (元, 新) *)
+}
+
+(* 最後に compile したプログラムが読んだ、さらりのファイル(--core の書き出しと、差分テストのデータに使う) *)
+let last_libs : lib list ref = ref []
+
+let saralib_root () = match Sys.getenv_opt "SARALIB" with Some s when s <> "" -> Some s | _ -> None
+
+(* 先頭の use の文を読み取って、その字を空白にする(行の数は変えない)。
+   (モジュールの名前, 行) の列、残りのソース、core の印があったか *)
+let take_uses (src : string) : (string * int) list * string * bool =
+  let n = String.length src in
+  let b = Bytes.of_string src in
+  let i = ref 0 and line = ref 1 and uses = ref [] and core = ref false and go = ref true in
+  let starts s = let k = String.length s in !i + k <= n && String.sub src !i k = s in
+  let is_name_char c = c = '.' || c = '_' || c = '\'' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || Char.code c >= 0x80 in
+  while !go && !i < n do
+    let c = src.[!i] in
+    if c = '\n' then (incr line; incr i)
+    else if c = ' ' || c = '\t' || c = '\r' then incr i
+    else if starts "(*" then begin
+      if starts "(*# core #*)" then core := true;
+      let d = ref 0 in
+      let fin = ref false in
+      while not !fin && !i < n do
+        if starts "(*" then (incr d; i := !i + 2)
+        else if starts "*)" then (decr d; i := !i + 2; if !d = 0 then fin := true)
+        else (if src.[!i] = '\n' then incr line; incr i)
+      done
+    end
+    else if starts "use" && !i + 3 < n && (src.[!i + 3] = ' ' || src.[!i + 3] = '\t') then begin
+      let l = !line and j0 = !i in
+      let semi = try String.index_from src !i ';' with Not_found -> error l "use の文が ; で終わっていません" in
+      let m = String.trim (String.sub src (j0 + 3) (semi - j0 - 3)) in
+      if m = "" || not (String.for_all is_name_char m) || String.contains m '\n' then
+        error l "use の後には、モジュールの名前を 1 つ書きます(例: use core.types;)";
+      uses := (m, l) :: !uses;
+      for k = j0 to semi do if Bytes.get b k <> '\n' then Bytes.set b k ' ' done;
+      i := semi + 1
+    end
+    else go := false
+  done;
+  (List.rev !uses, Bytes.to_string b, !core)
+
+let read_text path = In_channel.with_open_bin path In_channel.input_all
+
+let resolve_use root (m, l) =
+  let parts = String.split_on_char '.' m in
+  if List.mem "" parts then error l ("use " ^ m ^ ": モジュールの名前の形が読めません");
+  let rel_dir = String.concat "/" parts in
+  let last = List.nth parts (List.length parts - 1) in
+  let cands = [ rel_dir ^ ".sara"; rel_dir ^ "/" ^ last ^ ".sara" ] in
+  match List.find_opt (fun r -> Sys.file_exists (Filename.concat root r)) cands with
+  | Some r -> r
+  | None -> ignore root; error l ("use " ^ m ^ ": さらりに " ^ String.concat " も " cands ^ " もありません")
+
+(* 読むファイルを、使われる順(使うものが先)に並べる *)
+let collect_libs ~(core : bool) (uses : (string * int) list) : lib list =
+  match saralib_root () with
+  | None ->
+      (match uses with
+       | (m, l) :: _ -> error l ("use " ^ m ^ ": さらり(saralib-std)の場所がわかりません。環境変数 SARALIB に書いてください")
+       | [] -> [])
+  | Some root ->
+      let out = ref [] and seen = ref [] and doing = ref [] in
+      let tag_of rel = String.map (fun c -> if c = '/' || c = '.' || c = '-' then '_' else c) (Filename.remove_extension rel) in
+      let rec visit rel =
+        if List.mem rel !seen then ()
+        else if List.mem rel !doing then begin
+          (* doing は新しいものが先。rel から今までの道を、古い順に *)
+          let rec upto = function [] -> [] | r :: rest -> if r = rel then [ r ] else r :: upto rest in
+          let path = List.rev (upto !doing) @ [ rel ] in
+          raise (Compile_error ("さらりの use が輪になっています: " ^ String.concat " → " path))
+        end
+        else begin
+          doing := rel :: !doing;
+          let raw = read_text (Filename.concat root rel) in
+          let us, text, _ =
+            try take_uses raw with Compile_error m -> raise (Compile_error ("さらりの " ^ rel ^ " の " ^ m))
+          in
+          List.iter (fun u ->
+              let r = try resolve_use root u with Compile_error m -> raise (Compile_error ("さらりの " ^ rel ^ " の " ^ m)) in
+              visit r) us;
+          doing := List.tl !doing;
+          seen := rel :: !seen;
+          out := { rel; tag = tag_of rel; text; renames = [] } :: !out
+        end
+      in
+      (if not core then
+         let dir = Filename.concat root "std" in
+         if Sys.file_exists dir && Sys.is_directory dir then
+           Sys.readdir dir |> Array.to_list
+           |> List.filter (fun f -> Filename.check_suffix f ".sara" && not (Sys.is_directory (Filename.concat dir f)))
+           |> List.sort compare
+           |> List.iter (fun f -> visit ("std/" ^ f)));
+      List.iter (fun u -> visit (resolve_use root u)) uses;
+      List.rev !out
+
+(* 自由に出てくる名前 x を y にする(x を受け直すところから内側は、別の x なので変えない) *)
+let rec rename_free x y (e : core) : core =
+  let r = rename_free x y in
+  let under b k = if b = x then k else r k in
+  match e with
+  | Var v when v = x -> Var y
+  | Var _ | Const _ -> e
+  | Let (v, a, k) -> Let (v, r a, under v k)
+  | App (a, b) -> App (r a, r b)
+  | Tuple xs -> Tuple (List.map r xs)
+  | List xs -> List (List.map r xs)
+  | Prim (p, xs) -> Prim (p, List.map r xs)
+  | Inject (s, t, p) -> Inject (s, t, r p)
+  | Proj (i, t) -> Proj (i, r t)
+  | Open (vs, t, k) -> Open (vs, r t, if List.mem x vs then k else r k)
+  | Lam (v, b) -> Lam (v, under v b)
+  | Switch (sv, arms, fb) ->
+      Switch (r sv, List.map (fun (a : arm) -> { a with body = under a.bind a.body }) arms,
+              Option.map (fun f -> { f with ebody = under f.ebind f.ebody }) fb)
+  | Guard (arms, e) -> Guard (List.map (fun g -> { g with args = List.map r g.args; gbody = under g.gbind g.gbody }) arms, r e)
+
+(* 項目の列が定義する名前 *)
+let defined_names (items : item list) : string list =
+  List.concat_map
+    (function
+      | Group (_, ds) -> List.map (fun d -> d.dname) ds
+      | Declare (ns, _) -> ns
+      | _ -> [])
+    items
+
 (* check: シグネチャを頼りに、定義の型を検査する(Types.check_source)。REPL で式を評価するときは false
    (REPL は値と型のヒントを並べて見せるので、型が合わなくても値を出す) *)
 (* 標準の関数(prelude.sara の rec の組)の名前。compile が出力に足す。--core の表示では書かない *)
@@ -1313,37 +1554,85 @@ let compile ?(check = true) ?(core_check = true) ?(pending_ok = false) (src : st
   Opt.std_defs :=
     List.concat_map (fun (g : Core.group) -> List.map (fun (d : Core.def) -> (d.name, d.value)) g.defs) std_sugar;
   Prelude.limit := max_int;
+  (* さらり: 先頭の use と、暗黙の std *)
+  let uses, src, is_core = take_uses src in
+  let libs = collect_libs ~core:is_core uses in
+  last_libs := libs;
+  let in_lib (lb : lib) f = try f () with Compile_error m -> raise (Compile_error ("さらりの " ^ lb.rel ^ " の " ^ m)) in
+  (* 先に全部を読む(type の宣言は読んだ時点で登録される。さらりの型が先、利用者の型が後) *)
+  let lib_items = List.map (fun lb -> core_file := false; (lb, in_lib lb (fun () -> program (lex lb.text)))) libs in
   core_file := false;
   let items = program (lex src) in
-  let _, defs = run_items ~pending_ok ~is_std:false std_scope items in
+  (* 定義を Core にする。後から定義する名前が、さらりの同じ名前を隠す *)
+  let owner : (string, lib) Hashtbl.t = Hashtbl.create 64 in
+  let lib_groups : Core.group list ref = ref [] in
+  let scope = ref std_scope in
+  let hide (names : string list) =
+    List.iter
+      (fun x ->
+        match Hashtbl.find_opt owner x with
+        | Some lb when Names.mem x !scope ->
+            let y = "%" ^ lb.tag ^ "'" ^ x in
+            lb.renames <- (x, y) :: lb.renames;
+            lib_groups :=
+              List.map
+                (fun (g : Core.group) ->
+                  { g with defs = List.map (fun (d : Core.def) ->
+                        { name = (if d.name = x then y else d.name); value = rename_free x y d.value }) g.defs })
+                !lib_groups;
+            scope := Names.remove x !scope;
+            Hashtbl.remove owner x
+        | _ -> ())
+      names
+  in
+  List.iter
+    (fun (lb, its) ->
+      hide (defined_names its);
+      let sc, defs = in_lib lb (fun () -> run_items ~is_std:false !scope its) in
+      Prelude.limit := max_int;
+      scope := sc;
+      List.iter (fun n -> Hashtbl.replace owner n lb) (defined_names its);
+      lib_groups := !lib_groups @ defs)
+    lib_items;
+  hide (defined_names items);
+  let mine = defined_names items in
+  let seen_sigs =
+    List.concat_map
+      (fun (_, its) -> List.filter (function Signature (n, _, _) -> not (List.mem n mine) | _ -> false) its)
+      lib_items
+  in
+  let _, defs = run_items ~pending_ok ~seen_sigs ~is_std:false !scope items in
   Prelude.limit := max_int;
+  let lib_texts = List.map (fun lb -> lb.text) libs in
   (if check then
-     match Types.check_source src with
+     match Types.check_source ~libs:lib_texts src with
      | Some (l, m) -> error l m
      | None -> ());
   (* 糖衣は標準の定義の呼び出しになっているので、展開して片付ける。標準の定義そのものは出力しない *)
-  let out =
-  List.map
-    (fun (g : Core.group) ->
-      { g with
-        defs =
-          List.map
-            (fun (d : Core.def) ->
-              let value = Opt.simplify d.value in
-              (match Opt.mentions_std value with
-               | Some g -> error 1 ("標準の定義 " ^ g ^ " を展開できませんでした")
-               | None -> ());
-              { d with value })
-            g.defs })
-    defs
+  let simplify_groups gs =
+    List.map
+      (fun (g : Core.group) ->
+        { g with
+          defs =
+            List.map
+              (fun (d : Core.def) ->
+                let value = Opt.simplify d.value in
+                (match Opt.mentions_std value with
+                 | Some g -> error 1 ("標準の定義 " ^ g ^ " を展開できませんでした")
+                 | None -> ());
+                { d with value })
+              g.defs })
+      gs
   in
-  (* 使っている標準の関数(rec の組)を、利用者の定義より前に足す。使わないものは足さない *)
+  let out = simplify_groups defs in
+  (* 使っている標準の関数(rec の組)と、さらりの定義を、利用者の定義より前に足す。使わないものは足さない *)
   let out =
     let simplified =
       List.map
         (fun (g : Core.group) ->
           { g with defs = List.map (fun (d : Core.def) -> { d with value = Opt.simplify d.value }) g.defs })
         std_lib
+      @ simplify_groups !lib_groups
     in
     let names_of (g : Core.group) = List.map (fun (d : Core.def) -> d.name) g.defs in
     let uses (g : Core.group) =
@@ -1363,7 +1652,8 @@ let compile ?(check = true) ?(core_check = true) ?(pending_ok = false) (src : st
   (* Core は型の検査を必要とする(sara-lang の core-and-execution-model.md「Core の型」)。
      どのプログラムも、Core にしたあとで、わからないものを通さずに確かめる *)
   (if check && core_check then
-     match Ccheck.check_groups src out with
+     let libs = List.map (fun lb -> (lb.rel, lb.text, lb.renames)) libs in
+     match Ccheck.check_groups ~libs src out with
      | Some (l, m) -> error l m
      | None -> ());
   out

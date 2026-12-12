@@ -1,0 +1,12 @@
+(* テスト用のさらり。std/ の直下のファイルは、use なしで読まれる *)
+
+type Box A := Box A;
+
+twice : (A => A) => A => A;
+twice f := _ -> f -> f;
+
+revOnto : A* => A* => A*;
+rec revOnto acc := _ -> (:)? -> { Up(h | t) |-> t -> revOnto ((h | acc) -> (:)) ; Down |-> acc };
+
+reverse : A* => A*;
+reverse := _ -> revOnto <>;

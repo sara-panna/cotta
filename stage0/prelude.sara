@@ -35,6 +35,10 @@ rec map : (A => B) => [A* => B*];
 rec map f := _ -> (:)? -> { Up(h | t) |-> ((h -> f) | (t -> map f)) -> (:) ; Down |-> <> };
 
 (* fold_left 初期値 一歩。左から回す *)
+(* a ++ b の展開先。左のリストを写して、右のリストにつなぐ *)
+rec std'append : (A* | A*) => A*;
+rec std'append := _ -> (xs | ys) |-> xs -> (:)? -> { Up(h | t) |-> (h | ((t | ys) -> std'append)) -> (:) ; Down |-> ys };
+
 rec fold_left : B => ((A | B) => B) => [A* => B];
 rec fold_left z step := _ -> (:)? -> { Up(h | t) |-> t -> fold_left ((h | z) -> step) step ; Down |-> z };
 

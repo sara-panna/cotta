@@ -1,0 +1,4 @@
+(* std の 2 つめのファイル。ファイルの名前の順に読まれるので、base.sara の定義を使える *)
+
+backTwice : A* => A*;
+backTwice := _ -> twice reverse;

@@ -15,13 +15,15 @@
    (Let の値、App の関数と引数、束・リスト・演算・Guard の引数、Inject の中身、Switch・Proj・Open の相手)。
    末尾の位置(Let の続き、枝、関数の本体)は深さを増やさない。上限は run? に渡す。 *)
 
-(* ---- Core の形(cotta の stage0/core.ml の core と同じ) ---- *)
+(* Core の形。cotta の stage0/core.ml の core と同じ。
+   core/check.sara(検査)と eval/core_eval.sara(評価)は、どちらも use core.types; でこれを読む。 *)
 
+(* Char の定数 CChar は、その番号(Unicode のスカラ値)で持つ *)
 type Core := CVar Str +| CLet (Str | Core | Core) +| CApp (Core | Core)
            +| CTuple Core* +| CList Core* +| CInject (Int | Int | Core)
            +| CSwitch (Core | Arm* | Fallback) +| CProj (Int | Core)
            +| COpen (Str* | Core | Core) +| CLam (Str | Core)
-           +| CInt Int +| CStr Str +| CPrim (Prim | Core*) +| CGuard (GArm* | Core);
+           +| CInt Int +| CStr Str +| CChar Int +| CPrim (Prim | Core*) +| CGuard (GArm* | Core);
 
 (* Switch の枝: 和の番号、タグ、中身を受ける名前、本体 *)
 type Arm := Arm (Int | Int | Str | Core);
@@ -29,20 +31,26 @@ type Arm := Arm (Int | Int | Str | Core);
 (* Switch の else。ないときは、合う枝がなければ止まる *)
 type Fallback := Stop +| Fall (Str | Core);
 
-type Prim := Add +| Sub +| Mul +| Div +| Mod +| Cons;
+(* Concat は Str* をつなぐ。CodePoint は Char の番号、LenBytes は Str の UTF-8 のバイト数、ToStr は Char を 1 字の Str にする *)
+type Prim := Add +| Sub +| Mul +| Div +| Mod +| Cons +| Concat +| CodePoint +| LenBytes +| ToStr;
 
 (* Guard の腕: テスト、その引数、成り立ったときに受け取るものの名前、本体。
    腕は並列で、順番はない *)
-type Test := Eq +| Lt +| Uncons;
+(* UnconsScalar は Str の先頭の 1 字(Char)と残り、SliceSpan は (Str | (start | end)) のバイトの区間を切り出す、
+   FromCodePoint は番号の Char(サロゲートと範囲の外は成り立たない) *)
+type Test := Eq +| Lt +| Uncons +| UnconsScalar +| SliceSpan +| FromCodePoint;
 type GArm := GArm (Test | Core* | Str | Core);
 
 (* プログラムは、定義の組の列。Rec の組の定義は、たがいに(自分も)名前で呼べる *)
 type Def := Def (Str | Core);
 type Group := Plain Def* +| Rec Def*;
 
+(* Core の形は core/types.sara *)
+
 (* ---- 値と、名前の表 ---- *)
 
-type Value := VInt Int +| VStr Str +| VTuple Value* +| VList Value*
+(* Char は番号(Unicode のスカラ値)で持つ *)
+type Value := VInt Int +| VStr Str +| VChar Int +| VTuple Value* +| VList Value*
             +| VInject (Int | Int | Value) +| VFun (Str | Core | Env);
 
 (* 名前に値を結ぶ札を、新しいものから順に重ねる。見つかった最初のものが効く *)
@@ -120,6 +128,13 @@ rec splitAt n := _ -> (:)? -> {
   Down |-> (<> | <>)
 };
 
+(* ちょうど 1 つ *)
+one : A* => u'A +| d'();
+one := _ -> (:)? -> {
+  Up(a | r) |-> r -> (:)? -> { Up(x | more) |-> () -> inD ; Down |-> a -> inU } ;
+  Down |-> () -> inD
+};
+
 (* ちょうど 2 つ *)
 two : A* => u'(A | A) +| d'();
 two := _ -> (:)? -> {
@@ -131,10 +146,11 @@ two := _ -> (:)? -> {
 };
 
 primName : Prim => Str;
-primName := _ -> { Add |-> "add" ; Sub |-> "sub" ; Mul |-> "mul" ; Div |-> "div" ; Mod |-> "mod" ; Cons |-> "cons" };
+primName := _ -> { Add |-> "add" ; Sub |-> "sub" ; Mul |-> "mul" ; Div |-> "div" ; Mod |-> "mod" ; Cons |-> "cons"
+                    ; Concat |-> "concat" ; CodePoint |-> "codePoint" ; LenBytes |-> "lenBytes" ; ToStr |-> "toStr" };
 
 testName : Test => Str;
-testName := _ -> { Eq |-> "eq" ; Lt |-> "lt" ; Uncons |-> "uncons" };
+testName := _ -> { Eq |-> "eq" ; Lt |-> "lt" ; Uncons |-> "uncons" ; UnconsScalar |-> "unconsScalar" ; SliceSpan |-> "sliceSpan" ; FromCodePoint |-> "fromCodePoint" };
 
 (* ---- 演算 ---- *)
 
@@ -200,7 +216,7 @@ calc? op m := _ -> n |-> op -> {
   Div |-> { (n = 0)? -> () -> Fault.DivByZero -> fault ;
             else -> { ((m | n) = (minInt | 0 - 1))? -> overflow ; else -> m / n -> vint } } ;
   Mod |-> { (n = 0)? -> () -> Fault.DivByZero -> fault ; else -> m mod n -> Value.VInt -> inU } ;
-  Cons |-> op -> primName -> Fault.BadArgs -> fault
+  else |-> op -> primName -> Fault.BadArgs -> fault
 };
 
 (* 2 つの Int に演算をする。そうでなければ、引数が合わない *)
@@ -217,9 +233,40 @@ consOnto? := _ -> (h | t) |-> t -> {
   else |-> () -> Fault.ConsNotList -> fault
 };
 
+(* 値の組み立て(失敗しないので ? なし。->? の後ろに置くと、結果が Up で包まれる) *)
+consTo : A => A* => A*;
+consTo h := _ -> (h | _) -> (:);
+
+(* concat は、リストの中の Str をつなぐ *)
+strsOf? : Value* => u'Str* +| d'Fault;
+rec strsOf? := _ -> (:)? -> {
+  Up(v | rest) |-> v -> { VStr(s) |-> rest -> strsOf? ->? consTo s ; else |-> "concat" -> Fault.BadArgs -> inD } ;
+  Down |-> <> -> inU
+};
+
+joined : Str* => Value;
+joined := _ -> concat -> Value.VStr;
+
+concatValue? : Value => u'Value +| d'Fault;
+concatValue? := _ -> { VList(xs) |-> xs -> strsOf? ->? joined ; else |-> "concat" -> Fault.BadArgs -> fault };
+
+codePointOf? : Value => u'Value +| d'Fault;
+codePointOf? := _ -> { VChar(c) |-> c -> Value.VInt -> inU ; else |-> "codePoint" -> Fault.BadArgs -> fault };
+
+toStrOf? : Value => u'Value +| d'Fault;
+toStrOf? := _ -> { VChar(c) |-> c -> fromCodePoint? -> { Up(ch) |-> ch -> toStr -> Value.VStr -> inU ; Down |-> "toStr" -> Fault.BadArgs -> fault } ;
+                   else |-> "toStr" -> Fault.BadArgs -> fault };
+
+lenBytesOf? : Value => u'Value +| d'Fault;
+lenBytesOf? := _ -> { VStr(s) |-> s -> lenBytes -> Value.VInt -> inU ; else |-> "lenBytes" -> Fault.BadArgs -> fault };
+
 prim? : Prim => Value* => u'Value +| d'Fault;
 prim? op := _ -> vs |-> op -> {
   Cons |-> vs -> two -> { Up(p) |-> p -> consOnto? ; Down |-> () -> Fault.ConsNotList -> fault } ;
+  Concat |-> vs -> one -> { Up(v) |-> v -> concatValue? ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
+  CodePoint |-> vs -> one -> { Up(v) |-> v -> codePointOf? ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
+  LenBytes |-> vs -> one -> { Up(v) |-> v -> lenBytesOf? ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
+  ToStr |-> vs -> one -> { Up(v) |-> v -> toStrOf? ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
   else |-> vs -> two -> { Up(p) |-> p -> ints? op ; Down |-> op -> primName -> Fault.BadArgs -> fault }
 };
 
@@ -245,6 +292,7 @@ equal? x := _ -> y |-> y -> {
     VFun |-> cannotCompare ;
     VInt(m) |-> y -> { VInt(n) |-> (m | n) -> verdict -> same ; else |-> () -> Verdict.Differ -> same } ;
     VStr(s) |-> y -> { VStr(t) |-> (s | t) -> verdict -> same ; else |-> () -> Verdict.Differ -> same } ;
+    VChar(m) |-> y -> { VChar(n) |-> (m | n) -> verdict -> same ; else |-> () -> Verdict.Differ -> same } ;
     VTuple(xs) |-> y -> { VTuple(ys) |-> ys -> equalAll? xs ; else |-> () -> Verdict.Differ -> same } ;
     VList(xs) |-> y -> { VList(ys) |-> ys -> equalAll? xs ; else |-> () -> Verdict.Differ -> same } ;
     VInject(s | t | p) |-> y -> {
@@ -302,18 +350,58 @@ unconsList? := _ -> (:)? -> {
   Down |-> () -> Fault.UnconsNotList -> inD
 };
 
+(* Str の先頭の 1 字と残り。空なら成り立たない *)
+scalarOf? : Value => u'Hit +| d'Fault;
+scalarOf? := _ -> {
+  VStr(s) |-> s -> unconsScalar? -> {
+    Up(c | rest) |-> <c -> codePoint -> Value.VChar, rest -> Value.VStr> -> Value.VTuple -> Hit.Holds -> inU ;
+    Down |-> () -> Hit.Fails -> inU
+  } ;
+  else |-> () -> Test.UnconsScalar -> badTest
+};
+
+(* (start | end) の 2 つの Int *)
+intPair : Value => u'(Int | Int) +| d'();
+intPair := _ -> {
+  VTuple(ab) |-> ab -> two -> {
+    Up(a | b) |-> a -> { VInt(m) |-> b -> { VInt(n) |-> (m | n) -> inU ; else |-> () -> inD } ; else |-> () -> inD } ;
+    Down |-> () -> inD
+  } ;
+  else |-> () -> inD
+};
+
+(* バイトの区間 [start, end) を切り出す。両端が字の切れ目にないとき、範囲の外のときは、成り立たない *)
+sliceOf? : (Value | Value) => u'Hit +| d'Fault;
+sliceOf? := _ -> (x | y) |-> x -> {
+  VStr(s) |-> y -> intPair -> {
+    Up(m | n) |-> (s | (m | n)) -> sliceSpan? -> {
+      Up(t) |-> t -> Value.VStr -> Hit.Holds -> inU ;
+      Down |-> () -> Hit.Fails -> inU
+    } ;
+    Down |-> () -> Test.SliceSpan -> badTest
+  } ;
+  else |-> () -> Test.SliceSpan -> badTest
+};
+
+(* 番号の Char。サロゲートと範囲の外は、成り立たない *)
+charOf? : Value => u'Hit +| d'Fault;
+charOf? := _ -> {
+  VInt(n) |-> n -> fromCodePoint? -> { Up(c) |-> c -> codePoint -> Value.VChar -> Hit.Holds -> inU ; Down |-> () -> Hit.Fails -> inU } ;
+  else |-> () -> Test.FromCodePoint -> badTest
+};
+
 test? : Test => Value* => u'Hit +| d'Fault;
 test? t := _ -> vs |-> t -> {
   Eq |-> vs -> two -> { Up(x | y) |-> y -> equal? x ->? holdsIf ; Down |-> t -> badTest } ;
   Lt |-> vs -> two -> { Up(p) |-> p -> less? ; Down |-> t -> badTest } ;
-  Uncons |-> vs -> unconsList?
+  Uncons |-> vs -> unconsList? ;
+  UnconsScalar |-> vs -> one -> { Up(v) |-> v -> scalarOf? ; Down |-> t -> badTest } ;
+  SliceSpan |-> vs -> two -> { Up(p) |-> p -> sliceOf? ; Down |-> t -> badTest } ;
+  FromCodePoint |-> vs -> one -> { Up(v) |-> v -> charOf? ; Down |-> t -> badTest }
 };
 
 (* ---- 本体 ---- *)
 
-(* 値の組み立て(失敗しないので ? なし。->? の後ろに置くと、結果が Up で包まれる) *)
-consTo : A => A* => A*;
-consTo h := _ -> (h | _) -> (:);
 
 injectAs : Int => Int => Value => Value;
 injectAs s t := _ -> (s | t | _) -> Value.VInject;
@@ -372,6 +460,7 @@ step? sc := _ -> {
   CLam(x | b) |-> sc -> { Scope(g | e | d | m) |-> (x | b | e) -> Value.VFun -> inU } ;
   CInt(n) |-> n -> Value.VInt -> inU ;
   CStr(s) |-> s -> Value.VStr -> inU ;
+  CChar(c) |-> c -> Value.VChar -> inU ;
   CPrim(op | args) |-> args -> evalAll? (sc -> deeper) ->? prim? op ;
   CGuard(arms | k) |-> arms -> argsOf -> evalAll? (sc -> deeper) ->? guard? arms k sc
 };

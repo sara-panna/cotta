@@ -23,14 +23,21 @@
 type const =
   | Int of int64
   | Str of string
+  | Char of int        (* 文字 'a'。Unicode のスカラ値(サロゲートを除く)。値は番号で持つ *)
 
 type prim =
   | Add | Sub | Mul | Div | Mod
   | Cons               (* (:) は先頭に 1 つ足す *)
   | Concat             (* concat: Str* を 1 つの Str につなぐ(f"…" の展開先) *)
+  | CodePoint          (* codePoint: Char の番号(Unicode のスカラ値)。Char の大小は、これで番号にしてから比べる *)
+  | LenBytes           (* lenBytes: Str の UTF-8 のバイト数 *)
+  | ToStr              (* toStr: Char を 1 字の Str にする *)
 
-(* テスト。腕が受け取るもの: Eq と Lt は ()、Uncons は (先頭 | 残り) *)
-type test = Eq | Lt | Uncons
+(* テスト。腕が受け取るもの: Eq と Lt は ()、Uncons は (先頭 | 残り)、
+   UnconsScalar は Str の (先頭の Char | 残りの Str)、SliceSpan は切り出した Str、
+   FromCodePoint は番号の Char(サロゲートと範囲の外は成り立たない)。
+   Str を読む操作のうち、Str の決まり(正しい UTF-8)を壊しうるものだけを Core が持つ(2026-12-11 に決めた線) *)
+type test = Eq | Lt | Uncons | UnconsScalar | SliceSpan | FromCodePoint
 
 type core =
   | Var of string
@@ -74,8 +81,13 @@ let prim_name = function
   | Add -> "add" | Sub -> "sub" | Mul -> "mul" | Div -> "div" | Mod -> "mod"
   | Cons -> "cons"
   | Concat -> "concat"
+  | CodePoint -> "codePoint"
+  | LenBytes -> "lenBytes"
+  | ToStr -> "toStr"
 
-let test_name = function Eq -> "eq" | Lt -> "lt" | Uncons -> "uncons"
+let test_name = function
+  | Eq -> "eq" | Lt -> "lt" | Uncons -> "uncons"
+  | UnconsScalar -> "unconsScalar" | SliceSpan -> "sliceSpan" | FromCodePoint -> "fromCodePoint"
 
 (* OCaml の %S は日本語を数字の列にしてしまうので、自分でエスケープする *)
 let quote s =
@@ -92,6 +104,19 @@ let quote s =
     s;
   Buffer.add_char b '"';
   Buffer.contents b
+
+(* 文字 'a' の書き方。読み直せる形にする(' と \ はエスケープ、改行とタブは \n \t、ほかの制御文字は \u{…}) *)
+let quote_char c =
+  let body =
+    match c with
+    | 0x27 -> "\\'"
+    | 0x5C -> "\\\\"
+    | 0x0A -> "\\n"
+    | 0x09 -> "\\t"
+    | c when c < 0x20 || c = 0x7F -> Printf.sprintf "\\u{%X}" c
+    | c -> let b = Buffer.create 4 in Buffer.add_utf_8_uchar b (Uchar.of_int c); Buffer.contents b
+  in
+  "'" ^ body ^ "'"
 
 type sexp = Atom of string | Node of sexp list
 
@@ -114,6 +139,7 @@ let rec to_sexp = function
   | Lam (x, b) -> node "lam" [ Atom x; to_sexp b ]
   | Const (Int n) -> node "const" [ Atom (Int64.to_string n) ]
   | Const (Str s) -> node "const" [ Atom (quote s) ]
+  | Const (Char c) -> node "const" [ Atom (quote_char c) ]
   | Prim (p, args) ->
       node "prim" (Atom (prim_name p) :: List.map to_sexp args)
   | Guard (arms, e) ->
@@ -150,22 +176,6 @@ let rec pretty indent s =
 let def_sexp { name; value } = node "def" [ Atom name; to_sexp value ]
 
 (* rec の組は (rec (def …) (def …))、そうでなければ (def …) *)
-(* その演算を使っているか(差分テストで、正本 core_eval.sara がまだ知らない演算を飛ばすため) *)
-let rec uses_prim p = function
-  | Var _ | Const _ -> false
-  | Let (_, a, b) | App (a, b) | Open (_, a, b) -> uses_prim p a || uses_prim p b
-  | Tuple xs | List xs -> List.exists (uses_prim p) xs
-  | Inject (_, _, a) | Proj (_, a) | Lam (_, a) -> uses_prim p a
-  | Switch (s, arms, fb) ->
-      uses_prim p s || List.exists (fun a -> uses_prim p a.body) arms
-      || (match fb with Some f -> uses_prim p f.ebody | None -> false)
-  | Prim (q, xs) -> q = p || List.exists (uses_prim p) xs
-  | Guard (arms, e) ->
-      uses_prim p e || List.exists (fun a -> List.exists (uses_prim p) a.args || uses_prim p a.gbody) arms
-
-let groups_use_prim p groups =
-  List.exists (fun g -> List.exists (fun d -> uses_prim p d.value) g.defs) groups
-
 let group_to_string { recursive; defs } =
   if recursive then pretty 0 (node "rec" (List.map def_sexp defs))
   else String.concat "\n" (List.map (fun d -> pretty 0 (def_sexp d)) defs)
@@ -180,6 +190,7 @@ module Env = Map.Make (String)
 type value =
   | VInt of int64
   | VStr of string
+  | VChar of int                           (* 文字。Unicode のスカラ値 *)
   | VTuple of value array                  (* () は 0 個の組 *)
   | VList of value list                    (* リスト。stage0 は意味を決める実装なので、OCaml のリストで持つ *)
   | VInject of int * int * value           (* 和の番号, タグ, 中身 *)
@@ -224,7 +235,7 @@ let arith p a b =
       else if p = Div then (if b > 0L then Int64.pred q else Int64.succ q)
       else if b > 0L then Int64.add r b
       else Int64.sub r b
-  | Cons | Concat -> fail "算術ではありません"
+  | Cons | Concat | CodePoint | LenBytes | ToStr -> fail "算術ではありません"
 
 (* 構造の等しさ。関数を含まないデータなら、どの型でも比べられる。
    型が違えば(別の和の構成子、Int と Str など)等しくない。関数に当たったら止まる(関数の等しさは決められない)。
@@ -234,6 +245,7 @@ let rec equal a b =
   | VFun _, _ | _, VFun _ -> fail "関数は比べられません"
   | VInt x, VInt y -> Int64.equal x y
   | VStr x, VStr y -> String.equal x y
+  | VChar x, VChar y -> x = y
   | VTuple xs, VTuple ys ->
       let n = Array.length xs in
       n = Array.length ys
@@ -260,6 +272,9 @@ let prim p args =
   | Concat, [ VList xs ] ->
       VStr (String.concat "" (List.map (function VStr s -> s | _ -> fail "concat はリストの中の Str だけをつなぎます") xs))
   | Concat, _ -> fail "concat は Str のリストを受けます"
+  | CodePoint, [ VChar c ] -> VInt (Int64.of_int c)
+  | ToStr, [ VChar c ] -> let b = Buffer.create 4 in Buffer.add_utf_8_uchar b (Uchar.of_int c); VStr (Buffer.contents b)
+  | LenBytes, [ VStr s ] -> VInt (Int64.of_int (String.length s))
   | _ -> fail ("演算の引数が合いません: " ^ prim_name p)
 
 (* テストを調べる。成り立てば、腕が受け取るもの *)
@@ -271,6 +286,21 @@ let test t args =
   | Uncons, [ VList (h :: t) ] -> Some (VTuple [| h; VList t |])
   | Uncons, [ VList [] ] -> None
   | Uncons, _ -> fail "(:)? はリストにだけ聞けます"
+  | FromCodePoint, [ VInt n ] ->
+      if Int64.compare n 0L >= 0 && Int64.compare n 0x10FFFFL <= 0 && Uchar.is_valid (Int64.to_int n)
+      then Some (VChar (Int64.to_int n)) else None
+  | UnconsScalar, [ VStr "" ] -> None
+  | UnconsScalar, [ VStr s ] ->
+      let d = String.get_utf_8_uchar s 0 in
+      let k = Uchar.utf_decode_length d in
+      Some (VTuple [| VChar (Uchar.to_int (Uchar.utf_decode_uchar d)); VStr (String.sub s k (String.length s - k)) |])
+  | SliceSpan, [ VStr s; VTuple [| VInt a; VInt b |] ] ->
+      (* [a, b) のバイトの区間。両端が字の切れ目にないとき、範囲の外のときは、切り出せない *)
+      let n = Int64.of_int (String.length s) in
+      let edge i = i = 0 || i = String.length s || Char.code s.[i] land 0xC0 <> 0x80 in
+      if 0L <= a && a <= b && b <= n && edge (Int64.to_int a) && edge (Int64.to_int b) then
+        Some (VStr (String.sub s (Int64.to_int a) (Int64.to_int (Int64.sub b a))))
+      else None
   | _ -> fail ("演算の引数が合いません: " ^ test_name t)
 
 let overlap = "2つの条件が同時に成り立ちました"
@@ -345,6 +375,7 @@ let exec (start : start) : value =
     | Lam (x, b) -> ret (VFun (x, b, env))
     | Const (Int n) -> ret (VInt n)
     | Const (Str s) -> ret (VStr s)
+    | Const (Char c) -> ret (VChar c)
     | Prim (p, []) -> ret (prim p [])
     | Prim (p, x :: xs) -> push (KPrim (p, [], xs, env)); go env x
     | Guard (arms, e) ->
@@ -430,6 +461,7 @@ let rec show v =
   match v with
   | VInt n -> Int64.to_string n
   | VStr s -> quote s
+  | VChar c -> quote_char c
   | VTuple xs ->
       "(" ^ String.concat " | " (Array.to_list (Array.map show xs)) ^ ")"
   | VList xs -> "<" ^ String.concat ", " (List.map show xs) ^ ">"

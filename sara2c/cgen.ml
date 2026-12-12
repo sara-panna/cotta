@@ -154,6 +154,9 @@ let const g c =
     | Int n ->
         ( "i" ^ Int64.to_string n,
           fun name -> Printf.sprintf "%s = pn_const_int(%s);" name (c_int n) )
+    | Char c ->
+        ( "c" ^ string_of_int c,
+          fun name -> Printf.sprintf "%s = pn_const_char(%d);" name c )
     | Str s ->
         ( "s" ^ s,
           fun name ->
@@ -254,10 +257,10 @@ let rec expr g fc env (e : core) : string =
       let t = fresh g "t" in
       emit fc "pn_val %s = %s(%s, %s);" t (prim_fn p) ta tb;
       t
-  | Prim (Concat, [ a ]) ->
+  | Prim ((Concat | CodePoint | LenBytes | ToStr) as p, [ a ]) ->
       let ta = expr g fc env a in
       let t = fresh g "t" in
-      emit fc "pn_val %s = pn_concat(%s);" t ta;
+      emit fc "pn_val %s = %s(%s);" t (prim_fn p) ta;
       t
   | Prim (p, _) -> error ("演算の引数の数が合いません: " ^ prim_name p)
   | Lam (x, b) -> closure g fc env ~param:x ~body:b
@@ -420,7 +423,8 @@ and guard g fc env ~tail (arms : garm list) e : string =
         let n = List.length a.args in
         (a, List.filteri (fun i _ -> i < n) ts) :: split rest (List.filteri (fun i _ -> i >= n) ts)
   in
-  (* 腕ごとに、成り立つかの C の変数と、(:)? なら聞いたリスト(所有) *)
+  (* 腕ごとに、成り立つかの C の変数と、腕が持つ値(所有):
+     (:)? と unconsScalar? は聞いた相手(選ばれたら分ける)、sliceSpan? は切り出した Str(成り立たなければ nullptr) *)
   let tested =
     List.map
       (fun (a, ts) ->
@@ -432,6 +436,19 @@ and guard g fc env ~tail (arms : garm list) e : string =
         | Uncons, [ tx ] ->
             emit fc "bool %s = pn_list_nonempty(%s);" c tx;
             (a, c, Some tx)
+        | UnconsScalar, [ tx ] ->
+            emit fc "bool %s = pn_str_nonempty(%s);" c tx;
+            (a, c, Some tx)
+        | SliceSpan, [ ts; tsp ] ->
+            let sl = fresh g "sl" in
+            emit fc "pn_val %s = pn_slice_span(%s, %s);" sl ts tsp;
+            emit fc "bool %s = %s != nullptr;" c sl;
+            (a, c, Some sl)
+        | FromCodePoint, [ tn ] ->
+            let ch = fresh g "ch" in
+            emit fc "pn_val %s = pn_from_code_point(%s);" ch tn;
+            emit fc "bool %s = %s != nullptr;" c ch;
+            (a, c, Some ch)
         | _ -> error ("テストの引数の数が合いません: " ^ test_name a.test))
       (split arms ts)
   in
@@ -450,9 +467,15 @@ and guard g fc env ~tail (arms : garm list) e : string =
     end
   in
   let indented f = fc.ind <- fc.ind + 1; f (); fc.ind <- fc.ind - 1 in
-  (* 選ばれなかった (:)? のリストを捨てる *)
+  (* 選ばれなかった腕の値を捨てる(sliceSpan? の nullptr は捨てない) *)
   let drop_others keep =
-    List.iter (fun (_, _, tx) -> match tx with Some t when Some t <> keep -> emit fc "pn_drop(%s);" t | _ -> ()) tested
+    List.iter
+      (fun (a, _, tx) ->
+        match tx with
+        | Some t when Some t <> keep ->
+            if a.test = SliceSpan || a.test = FromCodePoint then emit fc "if (%s) pn_drop(%s);" t t else emit fc "pn_drop(%s);" t
+        | _ -> ())
+      tested
   in
   List.iteri
     (fun i (a, c, tx) ->
@@ -461,6 +484,12 @@ and guard g fc env ~tail (arms : garm list) e : string =
           drop_others tx;
           match tx with
           | None -> finish { env with vars = M.add a.gbind "pn_unit" env.vars } [] a.gbody
+          | Some tx when a.test = SliceSpan || a.test = FromCodePoint ->
+              finish { env with vars = M.add a.gbind tx env.vars; owned = tx :: env.owned } [ tx ] a.gbody
+          | Some tx when a.test = UnconsScalar ->
+              let b = fresh g "b" in
+              emit fc "pn_val %s = pn_uncons_scalar(%s);" b tx;
+              finish { env with vars = M.add a.gbind b env.vars; owned = b :: env.owned } [ b ] a.gbody
           | Some tx -> (
               match a.gbody with
               | Open ([ h; t ], Var y, k) when y = a.gbind && not (S.mem y (fv k)) ->

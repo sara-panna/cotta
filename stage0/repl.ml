@@ -214,6 +214,7 @@ let rec type_of (v : Core.value) : string =
   match v with
   | Core.VInt _ -> "Int"
   | Core.VStr _ -> "Str"
+  | Core.VChar _ -> "Char"
   | Core.VTuple xs -> "(" ^ String.concat " | " (Array.to_list (Array.map type_of xs)) ^ ")"
   | Core.VFun _ -> "関数"
   | Core.VList [] -> "A*"
