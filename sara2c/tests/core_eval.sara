@@ -102,8 +102,8 @@ rec seek name := _ -> {
 };
 
 (* 局所の名前を先に、なければ定義の名前を引く *)
-lookup? : Str => Scope => u'Value +| d'Fault;
-lookup? name := _ -> { Scope(g | e | d | m) |-> e -> seek name -> {
+tryLookup : Str => Scope => u'Value +| d'Fault;
+tryLookup name := _ -> { Scope(g | e | d | m) |-> e -> seek name -> {
   Up(v) |-> v -> inU ;
   Down |-> g -> seek name -> { Up(v) |-> v -> inU ; Down |-> name -> Fault.Unbound -> fault }
 } };
@@ -163,41 +163,41 @@ overflow := () -> Fault.Overflow -> inD;
 vint : Int => u'Value +| d'Fault;
 vint := _ -> Value.VInt -> inU;
 
-plus? : Int => Int => u'Value +| d'Fault;
-plus? m := _ -> n |-> {
+tryPlus : Int => Int => u'Value +| d'Fault;
+tryPlus m := _ -> n |-> {
   (n > 0)? -> { (m > maxInt - n)? -> overflow ; else -> m + n -> vint } ;
   (n < 0)? -> { (m < minInt - n)? -> overflow ; else -> m + n -> vint } ;
   else -> m -> vint
 };
 
-minus? : Int => Int => u'Value +| d'Fault;
-minus? m := _ -> n |-> {
+tryMinus : Int => Int => u'Value +| d'Fault;
+tryMinus m := _ -> n |-> {
   (n < 0)? -> { (m > maxInt + n)? -> overflow ; else -> m - n -> vint } ;
   (n > 0)? -> { (m < minInt + n)? -> overflow ; else -> m - n -> vint } ;
   else -> m -> vint
 };
 
 (* p は正、q は負。積は負で、あふれるのは p × |q| が maxInt + 1 より大きいとき *)
-mixed? : Int => Int => u'Value +| d'Fault;
-mixed? p := _ -> q |-> {
+tryMixed : Int => Int => u'Value +| d'Fault;
+tryMixed p := _ -> q |-> {
   (q = minInt)? -> { (p = 1)? -> q -> vint ; else -> overflow } ;
   else -> (0 - q) -> c |-> (maxInt / c | maxInt mod c) -> (b | r) |->
     { (r = c - 1)? -> b + 1 ; else -> b } -> bound |->
     { (p > bound)? -> overflow ; else -> p * q -> vint }
 };
 
-times? : Int => Int => u'Value +| d'Fault;
-times? m := _ -> n |-> {
+tryTimes : Int => Int => u'Value +| d'Fault;
+tryTimes m := _ -> n |-> {
   (m = 0)? -> 0 -> vint ;
   else -> {
     (n = 0)? -> 0 -> vint ;
     else -> {
       (m > 0)? -> {
         (n > 0)? -> { (m > maxInt / n)? -> overflow ; else -> m * n -> vint } ;
-        else -> n -> mixed? m
+        else -> n -> tryMixed m
       } ;
       else -> {
-        (n > 0)? -> m -> mixed? n ;
+        (n > 0)? -> m -> tryMixed n ;
         else -> {
           (m = minInt)? -> overflow ;
           else -> { (n = minInt)? -> overflow ;
@@ -208,11 +208,11 @@ times? m := _ -> n |-> {
   }
 };
 
-calc? : Prim => Int => Int => u'Value +| d'Fault;
-calc? op m := _ -> n |-> op -> {
-  Add |-> n -> plus? m ;
-  Sub |-> n -> minus? m ;
-  Mul |-> n -> times? m ;
+tryCalc : Prim => Int => Int => u'Value +| d'Fault;
+tryCalc op m := _ -> n |-> op -> {
+  Add |-> n -> tryPlus m ;
+  Sub |-> n -> tryMinus m ;
+  Mul |-> n -> tryTimes m ;
   Div |-> { (n = 0)? -> () -> Fault.DivByZero -> fault ;
             else -> { ((m | n) = (minInt | 0 - 1))? -> overflow ; else -> m / n -> vint } } ;
   Mod |-> { (n = 0)? -> () -> Fault.DivByZero -> fault ; else -> m mod n -> Value.VInt -> inU } ;
@@ -220,15 +220,15 @@ calc? op m := _ -> n |-> op -> {
 };
 
 (* 2 つの Int に演算をする。そうでなければ、引数が合わない *)
-ints? : Prim => (Value | Value) => u'Value +| d'Fault;
-ints? op := _ -> (x | y) |-> x -> {
-  VInt(m) |-> y -> { VInt(n) |-> n -> calc? op m ; else |-> op -> primName -> Fault.BadArgs -> fault } ;
+tryInts : Prim => (Value | Value) => u'Value +| d'Fault;
+tryInts op := _ -> (x | y) |-> x -> {
+  VInt(m) |-> y -> { VInt(n) |-> n -> tryCalc op m ; else |-> op -> primName -> Fault.BadArgs -> fault } ;
   else |-> op -> primName -> Fault.BadArgs -> fault
 };
 
 (* (:) は先頭に 1 つ足す *)
-consOnto? : (Value | Value) => u'Value +| d'Fault;
-consOnto? := _ -> (h | t) |-> t -> {
+tryConsOnto : (Value | Value) => u'Value +| d'Fault;
+tryConsOnto := _ -> (h | t) |-> t -> {
   VList(xs) |-> (h | xs) -> (:) -> Value.VList -> inU ;
   else |-> () -> Fault.ConsNotList -> fault
 };
@@ -238,36 +238,36 @@ consTo : A => A* => A*;
 consTo h := _ -> (h | _) -> (:);
 
 (* concat は、リストの中の Str をつなぐ *)
-strsOf? : Value* => u'Str* +| d'Fault;
-rec strsOf? := _ -> (:)? -> {
-  Up(v | rest) |-> v -> { VStr(s) |-> rest -> strsOf? ->? consTo s ; else |-> "concat" -> Fault.BadArgs -> inD } ;
+tryStrsOf : Value* => u'Str* +| d'Fault;
+rec tryStrsOf := _ -> (:)? -> {
+  Up(v | rest) |-> v -> { VStr(s) |-> rest -> tryStrsOf ->? consTo s ; else |-> "concat" -> Fault.BadArgs -> inD } ;
   Down |-> <> -> inU
 };
 
 joined : Str* => Value;
 joined := _ -> concat -> Value.VStr;
 
-concatValue? : Value => u'Value +| d'Fault;
-concatValue? := _ -> { VList(xs) |-> xs -> strsOf? ->? joined ; else |-> "concat" -> Fault.BadArgs -> fault };
+tryConcatValue : Value => u'Value +| d'Fault;
+tryConcatValue := _ -> { VList(xs) |-> xs -> tryStrsOf ->? joined ; else |-> "concat" -> Fault.BadArgs -> fault };
 
-codePointOf? : Value => u'Value +| d'Fault;
-codePointOf? := _ -> { VChar(c) |-> c -> Value.VInt -> inU ; else |-> "codePoint" -> Fault.BadArgs -> fault };
+tryCodePointOf : Value => u'Value +| d'Fault;
+tryCodePointOf := _ -> { VChar(c) |-> c -> Value.VInt -> inU ; else |-> "codePoint" -> Fault.BadArgs -> fault };
 
-toStrOf? : Value => u'Value +| d'Fault;
-toStrOf? := _ -> { VChar(c) |-> c -> fromCodePoint? -> { Up(ch) |-> ch -> toStr -> Value.VStr -> inU ; Down |-> "toStr" -> Fault.BadArgs -> fault } ;
+tryToStrOf : Value => u'Value +| d'Fault;
+tryToStrOf := _ -> { VChar(c) |-> c -> fromCodePoint? -> { Up(ch) |-> ch -> toStr -> Value.VStr -> inU ; Down |-> "toStr" -> Fault.BadArgs -> fault } ;
                    else |-> "toStr" -> Fault.BadArgs -> fault };
 
-lenBytesOf? : Value => u'Value +| d'Fault;
-lenBytesOf? := _ -> { VStr(s) |-> s -> lenBytes -> Value.VInt -> inU ; else |-> "lenBytes" -> Fault.BadArgs -> fault };
+tryLenBytesOf : Value => u'Value +| d'Fault;
+tryLenBytesOf := _ -> { VStr(s) |-> s -> lenBytes -> Value.VInt -> inU ; else |-> "lenBytes" -> Fault.BadArgs -> fault };
 
-prim? : Prim => Value* => u'Value +| d'Fault;
-prim? op := _ -> vs |-> op -> {
-  Cons |-> vs -> two -> { Up(p) |-> p -> consOnto? ; Down |-> () -> Fault.ConsNotList -> fault } ;
-  Concat |-> vs -> one -> { Up(v) |-> v -> concatValue? ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
-  CodePoint |-> vs -> one -> { Up(v) |-> v -> codePointOf? ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
-  LenBytes |-> vs -> one -> { Up(v) |-> v -> lenBytesOf? ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
-  ToStr |-> vs -> one -> { Up(v) |-> v -> toStrOf? ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
-  else |-> vs -> two -> { Up(p) |-> p -> ints? op ; Down |-> op -> primName -> Fault.BadArgs -> fault }
+tryPrim : Prim => Value* => u'Value +| d'Fault;
+tryPrim op := _ -> vs |-> op -> {
+  Cons |-> vs -> two -> { Up(p) |-> p -> tryConsOnto ; Down |-> () -> Fault.ConsNotList -> fault } ;
+  Concat |-> vs -> one -> { Up(v) |-> v -> tryConcatValue ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
+  CodePoint |-> vs -> one -> { Up(v) |-> v -> tryCodePointOf ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
+  LenBytes |-> vs -> one -> { Up(v) |-> v -> tryLenBytesOf ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
+  ToStr |-> vs -> one -> { Up(v) |-> v -> tryToStrOf ; Down |-> op -> primName -> Fault.BadArgs -> fault } ;
+  else |-> vs -> two -> { Up(p) |-> p -> tryInts op ; Down |-> op -> primName -> Fault.BadArgs -> fault }
 };
 
 (* ---- 等しさ ----
@@ -282,33 +282,33 @@ answered := _ -> inU;
 verdict : (A | A) => Verdict;
 verdict := _ -> (a | b) |-> { (a = b)? -> () -> Verdict.Same ; else -> () -> Verdict.Differ };
 
-rec equal? : Value => Value => u'Verdict +| d'Fault
-and equalAll? : Value* => Value* => u'Verdict +| d'Fault
-and equalRest? : Value* => Value* => Verdict => u'Verdict +| d'Fault;
+rec tryEqual : Value => Value => u'Verdict +| d'Fault
+and tryEqualAll : Value* => Value* => u'Verdict +| d'Fault
+and tryEqualRest : Value* => Value* => Verdict => u'Verdict +| d'Fault;
 
-equal? x := _ -> y |-> y -> {
+tryEqual x := _ -> y |-> y -> {
   VFun |-> cannotCompare ;
   else |-> x -> {
     VFun |-> cannotCompare ;
     VInt(m) |-> y -> { VInt(n) |-> (m | n) -> verdict -> answered ; else |-> () -> Verdict.Differ -> answered } ;
     VStr(s) |-> y -> { VStr(t) |-> (s | t) -> verdict -> answered ; else |-> () -> Verdict.Differ -> answered } ;
     VChar(m) |-> y -> { VChar(n) |-> (m | n) -> verdict -> answered ; else |-> () -> Verdict.Differ -> answered } ;
-    VTuple(xs) |-> y -> { VTuple(ys) |-> ys -> equalAll xs? ; else |-> () -> Verdict.Differ -> answered } ;
-    VList(xs) |-> y -> { VList(ys) |-> ys -> equalAll xs? ; else |-> () -> Verdict.Differ -> answered } ;
+    VTuple(xs) |-> y -> { VTuple(ys) |-> ys -> tryEqualAll xs ; else |-> () -> Verdict.Differ -> answered } ;
+    VList(xs) |-> y -> { VList(ys) |-> ys -> tryEqualAll xs ; else |-> () -> Verdict.Differ -> answered } ;
     VInject(s | t | p) |-> y -> {
-      VInject(s2 | t2 | q) |-> { ((s | t) = (s2 | t2))? -> q -> equal? p ; else -> () -> Verdict.Differ -> answered } ;
+      VInject(s2 | t2 | q) |-> { ((s | t) = (s2 | t2))? -> q -> tryEqual p ; else -> () -> Verdict.Differ -> answered } ;
       else |-> () -> Verdict.Differ -> answered
     }
   }
 };
 (* 長さが違えば、中を見ずに等しくない *)
-equalAll? xs := _ -> ys |-> { ((xs -> count) = (ys -> count))? -> () -> Verdict.Same -> equalRest xs ys? ;
+tryEqualAll xs := _ -> ys |-> { ((xs -> count) = (ys -> count))? -> () -> Verdict.Same -> tryEqualRest xs ys ;
                               else -> () -> Verdict.Differ -> answered };
-equalRest? xs ys := _ -> {
+tryEqualRest xs ys := _ -> {
   Differ |-> () -> Verdict.Differ -> answered ;
   Same |-> xs -> (:)? -> {
     Up(x | xr) |-> ys -> (:)? -> {
-      Up(y | yr) |-> y -> equal? x ->? equalRest xr yr? ;
+      Up(y | yr) |-> y -> tryEqual x ->? tryEqualRest xr yr ;
       Down |-> () -> Verdict.Same -> answered
     } ;
     Down |-> () -> Verdict.Same -> answered
@@ -328,15 +328,15 @@ lessStr s := _ -> t |-> { (s < t)? -> unitValue -> Hit.Holds ; else -> () -> Hit
 badTest : Test => u'Hit +| d'Fault;
 badTest := _ -> testName -> Fault.BadArgs -> inD;
 
-less? : (Value | Value) => u'Hit +| d'Fault;
-less? := _ -> (x | y) |-> x -> {
+tryLess : (Value | Value) => u'Hit +| d'Fault;
+tryLess := _ -> (x | y) |-> x -> {
   VInt(m) |-> y -> { VInt(n) |-> n -> lessInt m -> inU ; else |-> () -> Test.Lt -> badTest } ;
   VStr(s) |-> y -> { VStr(t) |-> t -> lessStr s -> inU ; else |-> () -> Test.Lt -> badTest } ;
   else |-> () -> Test.Lt -> badTest
 };
 
-unconsList? : Value* => u'Hit +| d'Fault;
-unconsList? := _ -> (:)? -> {
+tryUnconsList : Value* => u'Hit +| d'Fault;
+tryUnconsList := _ -> (:)? -> {
   Up(v | rest) |-> v -> {
     VList(xs) |-> rest -> (:)? -> {
       Up(more | others) |-> () -> Fault.UnconsNotList -> inD ;
@@ -351,8 +351,8 @@ unconsList? := _ -> (:)? -> {
 };
 
 (* Str の先頭の 1 字と残り。空なら成り立たない *)
-scalarOf? : Value => u'Hit +| d'Fault;
-scalarOf? := _ -> {
+tryScalarOf : Value => u'Hit +| d'Fault;
+tryScalarOf := _ -> {
   VStr(s) |-> s -> unconsScalar? -> {
     Up(c | rest) |-> <c -> codePoint -> Value.VChar, rest -> Value.VStr> -> Value.VTuple -> Hit.Holds -> inU ;
     Down |-> () -> Hit.Fails -> inU
@@ -371,8 +371,8 @@ intPair := _ -> {
 };
 
 (* バイトの区間 [start, end) を切り出す。両端が字の切れ目にないとき、範囲の外のときは、成り立たない *)
-sliceOf? : (Value | Value) => u'Hit +| d'Fault;
-sliceOf? := _ -> (x | y) |-> x -> {
+trySliceOf : (Value | Value) => u'Hit +| d'Fault;
+trySliceOf := _ -> (x | y) |-> x -> {
   VStr(s) |-> y -> intPair -> {
     Up(m | n) |-> (s | (m | n)) -> sliceSpan? -> {
       Up(t) |-> t -> Value.VStr -> Hit.Holds -> inU ;
@@ -384,20 +384,20 @@ sliceOf? := _ -> (x | y) |-> x -> {
 };
 
 (* 番号の Char。サロゲートと範囲の外は、成り立たない *)
-charOf? : Value => u'Hit +| d'Fault;
-charOf? := _ -> {
+tryCharOf : Value => u'Hit +| d'Fault;
+tryCharOf := _ -> {
   VInt(n) |-> n -> fromCodePoint? -> { Up(c) |-> c -> codePoint -> Value.VChar -> Hit.Holds -> inU ; Down |-> () -> Hit.Fails -> inU } ;
   else |-> () -> Test.FromCodePoint -> badTest
 };
 
-test? : Test => Value* => u'Hit +| d'Fault;
-test? t := _ -> vs |-> t -> {
-  Eq |-> vs -> two -> { Up(x | y) |-> y -> equal? x ->? holdsIf ; Down |-> t -> badTest } ;
-  Lt |-> vs -> two -> { Up(p) |-> p -> less? ; Down |-> t -> badTest } ;
-  Uncons |-> vs -> unconsList? ;
-  UnconsScalar |-> vs -> one -> { Up(v) |-> v -> scalarOf? ; Down |-> t -> badTest } ;
-  SliceSpan |-> vs -> two -> { Up(p) |-> p -> sliceOf? ; Down |-> t -> badTest } ;
-  FromCodePoint |-> vs -> one -> { Up(v) |-> v -> charOf? ; Down |-> t -> badTest }
+tryTest : Test => Value* => u'Hit +| d'Fault;
+tryTest t := _ -> vs |-> t -> {
+  Eq |-> vs -> two -> { Up(x | y) |-> y -> tryEqual x ->? holdsIf ; Down |-> t -> badTest } ;
+  Lt |-> vs -> two -> { Up(p) |-> p -> tryLess ; Down |-> t -> badTest } ;
+  Uncons |-> vs -> tryUnconsList ;
+  UnconsScalar |-> vs -> one -> { Up(v) |-> v -> tryScalarOf ; Down |-> t -> badTest } ;
+  SliceSpan |-> vs -> two -> { Up(p) |-> p -> trySliceOf ; Down |-> t -> badTest } ;
+  FromCodePoint |-> vs -> one -> { Up(v) |-> v -> tryCharOf ; Down |-> t -> badTest }
 };
 
 (* ---- 本体 ---- *)
@@ -406,8 +406,8 @@ test? t := _ -> vs |-> t -> {
 injectAs : Int => Int => Value => Value;
 injectAs s t := _ -> (s | t | _) -> Value.VInject;
 
-proj? : Int => Value => u'Value +| d'Fault;
-proj? i := _ -> {
+tryProj : Int => Value => u'Value +| d'Fault;
+tryProj i := _ -> {
   VTuple(xs) |-> xs -> nth i? -> { Up(v) |-> v -> inU ; Down |-> () -> Fault.CannotProject -> fault } ;
   else |-> () -> Fault.CannotProject -> fault
 };
@@ -429,85 +429,85 @@ rec bindAll xs vs := _ -> sc |-> xs -> (:)? -> {
 argsOf : GArm* => Core*;
 rec argsOf := _ -> (:)? -> { Up(a | rest) |-> a -> { GArm(t | args | x | body) |-> args -> append (rest -> argsOf) } ; Down |-> <> };
 
-rec eval? : Scope => Core => u'Value +| d'Fault
-and step? : Scope => Core => u'Value +| d'Fault
-and evalAll? : Scope => Core* => u'Value* +| d'Fault
-and consRest? : Core* => Scope => Value => u'Value* +| d'Fault
-and bindThen? : Str => Core => Scope => Value => u'Value +| d'Fault
-and applyTo? : Core => Scope => Value => u'Value +| d'Fault
-and apply? : Scope => Value => Value => u'Value +| d'Fault
-and branch? : Arm* => Fallback => Scope => Value => u'Value +| d'Fault
-and fallBack? : Fallback => Scope => Value => u'Value +| d'Fault
-and open? : Str* => Core => Scope => Value => u'Value +| d'Fault
-and guard? : GArm* => Core => Scope => Value* => u'Value +| d'Fault
-and hits? : GArm* => Value* => u'(Str | Value | Core)* +| d'Fault
-and keepHit? : Str => Core => GArm* => Value* => Hit => u'(Str | Value | Core)* +| d'Fault
-and choose? : Core => Scope => (Str | Value | Core)* => u'Value +| d'Fault;
+rec tryEval : Scope => Core => u'Value +| d'Fault
+and tryStep : Scope => Core => u'Value +| d'Fault
+and tryEvalAll : Scope => Core* => u'Value* +| d'Fault
+and tryConsRest : Core* => Scope => Value => u'Value* +| d'Fault
+and tryBindThen : Str => Core => Scope => Value => u'Value +| d'Fault
+and tryApplyTo : Core => Scope => Value => u'Value +| d'Fault
+and tryApply : Scope => Value => Value => u'Value +| d'Fault
+and tryBranch : Arm* => Fallback => Scope => Value => u'Value +| d'Fault
+and tryFallBack : Fallback => Scope => Value => u'Value +| d'Fault
+and tryOpen : Str* => Core => Scope => Value => u'Value +| d'Fault
+and tryGuard : GArm* => Core => Scope => Value* => u'Value +| d'Fault
+and tryHits : GArm* => Value* => u'(Str | Value | Core)* +| d'Fault
+and tryKeepHit : Str => Core => GArm* => Value* => Hit => u'(Str | Value | Core)* +| d'Fault
+and tryChoose : Core => Scope => (Str | Value | Core)* => u'Value +| d'Fault;
 
 (* 深さが上限を超えたら止まる *)
-eval? sc := _ -> c |-> sc -> { Scope(g | e | d | m) |->
-  { (d > m)? -> () -> Fault.StackOverflow -> fault ; else -> c -> step? sc } };
-step? sc := _ -> {
-  CVar(x) |-> sc -> lookup? x ;
-  CLet(x | v | k) |-> v -> eval? (sc -> deeper) ->? bindThen x k sc? ;
-  CApp(f | a) |-> f -> eval? (sc -> deeper) ->? applyTo a sc? ;
-  CTuple(xs) |-> xs -> evalAll (sc -> deeper)? ->? Value.VTuple ;
-  CList(xs) |-> xs -> evalAll (sc -> deeper)? ->? Value.VList ;
-  CInject(s | t | p) |-> p -> eval? (sc -> deeper) ->? injectAs s t ;
-  CSwitch(s | arms | fb) |-> s -> eval? (sc -> deeper) ->? branch arms fb sc? ;
-  CProj(i | t) |-> t -> eval? (sc -> deeper) ->? proj? i ;
-  COpen(xs | t | k) |-> t -> eval? (sc -> deeper) ->? open xs k sc? ;
+tryEval sc := _ -> c |-> sc -> { Scope(g | e | d | m) |->
+  { (d > m)? -> () -> Fault.StackOverflow -> fault ; else -> c -> tryStep sc } };
+tryStep sc := _ -> {
+  CVar(x) |-> sc -> tryLookup x ;
+  CLet(x | v | k) |-> v -> tryEval (sc -> deeper) ->? tryBindThen x k sc ;
+  CApp(f | a) |-> f -> tryEval (sc -> deeper) ->? tryApplyTo a sc ;
+  CTuple(xs) |-> xs -> tryEvalAll (sc -> deeper) ->? Value.VTuple ;
+  CList(xs) |-> xs -> tryEvalAll (sc -> deeper) ->? Value.VList ;
+  CInject(s | t | p) |-> p -> tryEval (sc -> deeper) ->? injectAs s t ;
+  CSwitch(s | arms | fb) |-> s -> tryEval (sc -> deeper) ->? tryBranch arms fb sc ;
+  CProj(i | t) |-> t -> tryEval (sc -> deeper) ->? tryProj i ;
+  COpen(xs | t | k) |-> t -> tryEval (sc -> deeper) ->? tryOpen xs k sc ;
   CLam(x | b) |-> sc -> { Scope(g | e | d | m) |-> (x | b | e) -> Value.VFun -> inU } ;
   CInt(n) |-> n -> Value.VInt -> inU ;
   CStr(s) |-> s -> Value.VStr -> inU ;
   CChar(c) |-> c -> Value.VChar -> inU ;
-  CPrim(op | args) |-> args -> evalAll (sc -> deeper)? ->? prim? op ;
-  CGuard(arms | k) |-> arms -> argsOf -> evalAll (sc -> deeper)? ->? guard arms k sc?
+  CPrim(op | args) |-> args -> tryEvalAll (sc -> deeper) ->? tryPrim op ;
+  CGuard(arms | k) |-> arms -> argsOf -> tryEvalAll (sc -> deeper) ->? tryGuard arms k sc
 };
-evalAll? sc := _ -> (:)? -> {
-  Up(h | t) |-> h -> eval? sc ->? consRest t sc? ;
+tryEvalAll sc := _ -> (:)? -> {
+  Up(h | t) |-> h -> tryEval sc ->? tryConsRest t sc ;
   Down |-> <> -> inU
 };
-consRest? t sc := _ -> v |-> t -> evalAll sc? ->? consTo v;
-bindThen? x k sc := _ -> r |-> k -> eval? (sc -> bind x r);
-applyTo? a sc := _ -> fv |-> a -> eval? (sc -> deeper) ->? apply sc fv?;
-apply? sc f := _ -> a |-> f -> {
-  VFun(x | b | e) |-> b -> step? (sc -> enter (e -> bindIn x a)) ;
+tryConsRest t sc := _ -> v |-> t -> tryEvalAll sc ->? consTo v;
+tryBindThen x k sc := _ -> r |-> k -> tryEval (sc -> bind x r);
+tryApplyTo a sc := _ -> fv |-> a -> tryEval (sc -> deeper) ->? tryApply sc fv;
+tryApply sc f := _ -> a |-> f -> {
+  VFun(x | b | e) |-> b -> tryStep (sc -> enter (e -> bindIn x a)) ;
   else |-> () -> Fault.NotFunction -> fault
 };
-branch? arms fb sc := _ -> v |-> v -> {
+tryBranch arms fb sc := _ -> v |-> v -> {
   VInject(s | t | p) |-> arms -> findArm s t -> {
-    Up(x | body) |-> body -> eval? (sc -> bind x p) ;
-    Down |-> v -> fallBack fb sc?
+    Up(x | body) |-> body -> tryEval (sc -> bind x p) ;
+    Down |-> v -> tryFallBack fb sc
   } ;
   else |-> () -> Fault.NotTagged -> fault
 };
-fallBack? fb sc := _ -> v |-> fb -> {
-  Fall(x | k) |-> k -> eval? (sc -> bind x v) ;
+tryFallBack fb sc := _ -> v |-> fb -> {
+  Fall(x | k) |-> k -> tryEval (sc -> bind x v) ;
   Stop |-> () -> Fault.NoArm -> fault
 };
-open? xs k sc := _ -> v |-> v -> {
-  VTuple(vs) |-> { ((xs -> count) = (vs -> count))? -> k -> eval? (sc -> bindAll xs vs) ;
+tryOpen xs k sc := _ -> v |-> v -> {
+  VTuple(vs) |-> { ((xs -> count) = (vs -> count))? -> k -> tryEval (sc -> bindAll xs vs) ;
                    else -> (xs -> count | vs -> count) -> Fault.OpenMismatch -> fault } ;
   else |-> () -> Fault.NotTuple -> fault
 };
 (* 引数を全部評価してから、テストを全部調べる。成り立つ腕が 1 つならその腕、なければ else、2 つ以上なら止まる *)
-guard? arms k sc := _ -> vs |-> vs -> hits arms? ->? choose k sc?;
-hits? arms := _ -> vs |-> arms -> (:)? -> {
+tryGuard arms k sc := _ -> vs |-> vs -> tryHits arms ->? tryChoose k sc;
+tryHits arms := _ -> vs |-> arms -> (:)? -> {
   Up(a | rest) |-> a -> { GArm(t | args | x | body) |->
-    vs -> splitAt (args -> count) -> (mine | others) |-> mine -> test? t ->? keepHit x body rest others? } ;
+    vs -> splitAt (args -> count) -> (mine | others) |-> mine -> tryTest t ->? tryKeepHit x body rest others } ;
   Down |-> <> -> inU
 };
-keepHit? x body rest others := _ -> {
-  Holds(p) |-> others -> hits rest? ->? consTo (x | p | body) ;
-  Fails |-> others -> hits rest?
+tryKeepHit x body rest others := _ -> {
+  Holds(p) |-> others -> tryHits rest ->? consTo (x | p | body) ;
+  Fails |-> others -> tryHits rest
 };
-choose? k sc := _ -> hs |-> hs -> (:)? -> {
+tryChoose k sc := _ -> hs |-> hs -> (:)? -> {
   Up(h | more) |-> more -> (:)? -> {
     Up(h2 | rest) |-> () -> Fault.Overlap -> fault ;
-    Down |-> h -> (x | p | body) |-> body -> eval? (sc -> bind x p)
+    Down |-> h -> (x | p | body) |-> body -> tryEval (sc -> bind x p)
   } ;
-  Down |-> k -> eval? sc
+  Down |-> k -> tryEval sc
 };
 
 (* ---- プログラム ----
@@ -518,41 +518,41 @@ choose? k sc := _ -> hs |-> hs -> (:)? -> {
 define : Str => Scope => Value => Scope;
 define x sc := _ -> v |-> sc -> { Scope(g | e | d | m) |-> (g -> bindIn x v | e | d | m) -> Scope.Scope };
 
-rec definePlain? : Scope => Def* => u'Scope +| d'Fault
-and definePlainFrom? : Def* => Scope => u'Scope +| d'Fault;
-definePlain? sc := _ -> (:)? -> {
-  Up(d | rest) |-> d -> { Def(x | c) |-> c -> eval? sc ->? define x sc ->? definePlainFrom rest? } ;
+rec tryDefinePlain : Scope => Def* => u'Scope +| d'Fault
+and tryDefinePlainFrom : Def* => Scope => u'Scope +| d'Fault;
+tryDefinePlain sc := _ -> (:)? -> {
+  Up(d | rest) |-> d -> { Def(x | c) |-> c -> tryEval sc ->? define x sc ->? tryDefinePlainFrom rest } ;
   Down |-> sc -> inU
 };
-definePlainFrom? rest := _ -> sc |-> rest -> definePlain? sc;
+tryDefinePlainFrom rest := _ -> sc |-> rest -> tryDefinePlain sc;
 
-defineRec? : Scope => Def* => u'Scope +| d'Fault;
-rec defineRec? sc := _ -> (:)? -> {
+tryDefineRec : Scope => Def* => u'Scope +| d'Fault;
+rec tryDefineRec sc := _ -> (:)? -> {
   Up(d | rest) |-> d -> { Def(x | c) |-> c -> {
-    CLam(y | b) |-> rest -> defineRec? ((y | b | empty) -> Value.VFun -> define x sc) ;
+    CLam(y | b) |-> rest -> tryDefineRec ((y | b | empty) -> Value.VFun -> define x sc) ;
     else |-> x -> Fault.RecNotFunction -> inD
   } } ;
   Down |-> sc -> inU
 };
 
-rec defineAll? : Scope => Group* => u'Scope +| d'Fault
-and defineAllFrom? : Group* => Scope => u'Scope +| d'Fault;
-defineAll? sc := _ -> (:)? -> {
+rec tryDefineAll : Scope => Group* => u'Scope +| d'Fault
+and tryDefineAllFrom : Group* => Scope => u'Scope +| d'Fault;
+tryDefineAll sc := _ -> (:)? -> {
   Up(gr | rest) |-> gr -> {
-    Plain(ds) |-> ds -> definePlain? sc ->? defineAllFrom rest? ;
-    Rec(ds) |-> ds -> defineRec? sc ->? defineAllFrom rest?
+    Plain(ds) |-> ds -> tryDefinePlain sc ->? tryDefineAllFrom rest ;
+    Rec(ds) |-> ds -> tryDefineRec sc ->? tryDefineAllFrom rest
   } ;
   Down |-> sc -> inU
 };
-defineAllFrom? rest := _ -> sc |-> rest -> defineAll? sc;
+tryDefineAllFrom rest := _ -> sc |-> rest -> tryDefineAll sc;
 
-mainOf? : Scope => u'Value +| d'Fault;
-mainOf? := _ -> { Scope(g | e | d | m) |->
+tryMainOf : Scope => u'Value +| d'Fault;
+tryMainOf := _ -> { Scope(g | e | d | m) |->
   g -> seek "main" -> { Up(v) |-> v -> inU ; Down |-> "main" -> Fault.Unbound -> fault } };
 
 (* プログラムを動かして、main の値を返す。limit はスタックの深さの上限(core.ml は 1000000) *)
-run? : Int => Group* => u'Value +| d'Fault;
-run? limit := _ -> defineAll? ((empty | empty | 0 | limit) -> Scope.Scope) ->? mainOf?;
+tryRun : Int => Group* => u'Value +| d'Fault;
+tryRun limit := _ -> tryDefineAll ((empty | empty | 0 | limit) -> Scope.Scope) ->? tryMainOf;
 
 (* ---- 試し: Core の木を手で組む ---- *)
 
@@ -597,10 +597,10 @@ notFn := capp (cint 1) (cint 2);
 divZero := cprim div (cint 1) (cint 0);
 badAdd := cprim add (cint 1) (cstr "a");
 
-main := ( square -> program -> run? 1000000
-        | (capp (cvar "sumto") (cint 10)) -> program -> run? 1000000
-        | (capp (cvar "sumto") (cint 100)) -> program -> run? 1000000
-        | unbound -> program -> run? 1000000
-        | notFn -> program -> run? 1000000
-        | divZero -> program -> run? 1000000
-        | badAdd -> program -> run? 1000000 );
+main := ( square -> program -> tryRun 1000000
+        | (capp (cvar "sumto") (cint 10)) -> program -> tryRun 1000000
+        | (capp (cvar "sumto") (cint 100)) -> program -> tryRun 1000000
+        | unbound -> program -> tryRun 1000000
+        | notFn -> program -> tryRun 1000000
+        | divZero -> program -> tryRun 1000000
+        | badAdd -> program -> tryRun 1000000 );

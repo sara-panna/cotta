@@ -140,6 +140,6 @@ let differential groups =
     (fun w ->
       "prog : Group*;\nprog := " ^ program groups ^ ";\n\n"
       ^ "want : u'Value +| d'Fault;\nwant := " ^ w ^ ";\n\n"
-      ^ "got := prog -> run? " ^ string_of_int limit ^ ";\n\n"
+      ^ "got := prog -> tryRun " ^ string_of_int limit ^ ";\n\n"
       ^ "main := got -> g |-> { (g = want)? -> \"同じ\" ; else -> \"違う\" };\n")
     want
