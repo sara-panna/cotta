@@ -137,14 +137,27 @@ type item =
   | Shape of ty * ty list * ty list * arm list * bool  (* 分ける: 値、枝の和、構成子の和の並び、枝、else がないか *)
   | Join of ty list * ty * ty * ty                     (* まとめる: 枝の型、結果、上、下 *)
 
-type scope = { env : env; locals : (string * ty) list; known : (string * ty) list }
+(* lams: 名前に束縛した fn(Let (%…, Lam …))。引数の型は、呼ぶところで外から決める。
+   中身は、束縛したところの locals と、引数の名前と本体(2026-12-13) *)
+type scope = {
+  env : env;
+  locals : (string * ty) list;
+  known : (string * ty) list;
+  lams : (string * ((string * ty) list * string * core)) list;
+}
 
 let with_local sc x t = { sc with locals = (x, t) :: sc.locals }
+
+let is_made_name x = String.length x >= 1 && x.[0] = '%'
 
 let lam_unknown x = Fail ("fn [ " ^ x ^ " |-> … ] の引数の型が、外から決まりません")
 
 let rec gather sc e : ty * item list =
   match e with
+  | Var x when not (List.mem_assoc x sc.locals) && List.mem_assoc x sc.lams ->
+      (* 名前に束縛した fn を、呼ばずに使う: fn そのものとして見る *)
+      let ls, y, b = List.assoc x sc.lams in
+      gather { sc with locals = ls } (Lam (y, b))
   | Var x ->
       (match List.assoc_opt x sc.locals with
        | Some t -> (t, [])
@@ -155,15 +168,21 @@ let rec gather sc e : ty * item list =
   | Const (Int _) -> (int, [])
   | Const (Str _) -> (str, [])
   | Const (Char _) -> (chr, [])
+  | Let (x, Lam (y, b), k) when is_made_name x ->
+      (* コンパイラが名前に束縛した fn(枝の中の枝で、続きを何か所からも呼ぶとき)。
+         引数の型は、呼ぶところで決める *)
+      gather { sc with lams = (x, (sc.locals, y, b)) :: sc.lams } k
   | Let (x, v, k) ->
       let tv, iv = gather sc v in
       let tk, ik = gather (with_local sc x tv) k in
       (tk, iv @ ik)
-  | App (Lam (x, b), a) ->
-      (* その場で呼ぶ fn: 引数の型が、fn の引数の型になる(let と同じ) *)
+  | App (f, a) when as_lam sc f <> None ->
+      (* その場で呼ぶ fn: 引数の型が、fn の引数の型になる(let と同じ)。
+         名前に束縛した fn(lams)と、fn を返す fn を呼んだもの(f () a)も同じ *)
+      let sc', x, b, is = Option.get (as_lam sc f) in
       let ta, ia = gather sc a in
-      let tb, ib = gather (with_local sc x ta) b in
-      (tb, ia @ ib)
+      let tb, ib = gather (with_local sc' x ta) b in
+      (tb, is @ ia @ ib)
   | App (f, a) ->
       let tf, ifn = gather sc f in
       (match prune tf with
@@ -226,6 +245,22 @@ let rec gather sc e : ty * item list =
       let te, ie = gather sc e in
       let r = fresh () and up = fresh () and down = fresh () in
       (r, List.concat_map snd parts @ ie @ [ Join (List.map fst parts @ [ te ], r, up, down) ])
+
+(* 呼ぶと fn [ x |-> b ] になるもの: fn そのもの、名前に束縛した fn、それを呼んで fn が返るもの。
+   本体を見る scope と、ここまでに確かめること *)
+and as_lam sc f =
+  match f with
+  | Lam (x, b) -> Some (sc, x, b, [])
+  | Var y when (not (List.mem_assoc y sc.locals)) && List.mem_assoc y sc.lams ->
+      let ls, x, b = List.assoc y sc.lams in
+      Some ({ sc with locals = ls }, x, b, [])
+  | App (g, a) ->
+      (match as_lam sc g with
+       | Some (sc', x, Lam (x2, b2), is) ->
+           let ta, ia = gather sc a in
+           Some (with_local sc' x ta, x2, b2, is @ ia)
+       | _ -> None)
+  | _ -> None
 
 (* 期待する型 want に合わせて見る。fn は、引数の型を外から決める *)
 and check sc e want : item list =
@@ -374,7 +409,7 @@ let check_groups ?(libs = []) (src : string) (groups : Core.group list) : (int *
   in
   let lib_known = List.filter (fun (n, _) -> List.mem n defined) lsigs in
   let known = ref (user.sigs @ lib_known @ std_known) in
-  let sc () = { env; locals = []; known = !known } in
+  let sc () = { env; locals = []; known = !known; lams = [] } in
   let is_fun = function Lam _ -> true | _ -> false in
   List.find_map
     (fun (g : Core.group) ->

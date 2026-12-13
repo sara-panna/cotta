@@ -1,0 +1,10 @@
+(* 出力: main = (Down "odd" | Up 6 | Down "odd") *)
+(* ->? の左が { } の枝のとき。続きの fn は、枝ごとに呼べるよう名前に束縛され(Let (%…, Lam …))、
+   Core の検査は、その引数の型を呼ぶところで決める(2026-12-13) *)
+half : Int => u'Int +| d'Str;
+half := _ -> x |-> { ((x mod 2) = 0)? -> (x / 2) -> inU ; else -> "odd" -> inD };
+big? : Int => u'Int +| d'Int;
+big? := _ -> x |-> { (x > 9)? -> x -> inU ; else -> x -> inD };
+f : Int => u'Int +| d'Str;
+f := _ -> x |-> x -> big? -> { Up |-> x -> half ; Down |-> (x + 2) -> half } ->? try (fn [ y |-> y -> half ]);
+main := (4 -> f | 24 -> f | 8 -> f);
