@@ -117,7 +117,7 @@ rec append ys := _ -> (:)? -> { Up(h | t) |-> (h | t -> append ys) -> (:) ; Down
 (* i 番目(1 始まり) *)
 nth? : Int => A* => u'A +| d'();
 rec nth? i := _ -> (:)? -> {
-  Up(h | t) |-> { (i = 1)? -> h -> inU ; else -> t -> nth? (i - 1) } ;
+  Up(h | t) |-> { (i = 1)? -> h -> inU ; else -> t -> nth (i - 1)? } ;
   Down |-> () -> inD
 };
 
@@ -293,8 +293,8 @@ equal? x := _ -> y |-> y -> {
     VInt(m) |-> y -> { VInt(n) |-> (m | n) -> verdict -> answered ; else |-> () -> Verdict.Differ -> answered } ;
     VStr(s) |-> y -> { VStr(t) |-> (s | t) -> verdict -> answered ; else |-> () -> Verdict.Differ -> answered } ;
     VChar(m) |-> y -> { VChar(n) |-> (m | n) -> verdict -> answered ; else |-> () -> Verdict.Differ -> answered } ;
-    VTuple(xs) |-> y -> { VTuple(ys) |-> ys -> equalAll? xs ; else |-> () -> Verdict.Differ -> answered } ;
-    VList(xs) |-> y -> { VList(ys) |-> ys -> equalAll? xs ; else |-> () -> Verdict.Differ -> answered } ;
+    VTuple(xs) |-> y -> { VTuple(ys) |-> ys -> equalAll xs? ; else |-> () -> Verdict.Differ -> answered } ;
+    VList(xs) |-> y -> { VList(ys) |-> ys -> equalAll xs? ; else |-> () -> Verdict.Differ -> answered } ;
     VInject(s | t | p) |-> y -> {
       VInject(s2 | t2 | q) |-> { ((s | t) = (s2 | t2))? -> q -> equal? p ; else -> () -> Verdict.Differ -> answered } ;
       else |-> () -> Verdict.Differ -> answered
@@ -302,13 +302,13 @@ equal? x := _ -> y |-> y -> {
   }
 };
 (* 長さが違えば、中を見ずに等しくない *)
-equalAll? xs := _ -> ys |-> { ((xs -> count) = (ys -> count))? -> () -> Verdict.Same -> equalRest? xs ys ;
+equalAll? xs := _ -> ys |-> { ((xs -> count) = (ys -> count))? -> () -> Verdict.Same -> equalRest xs ys? ;
                               else -> () -> Verdict.Differ -> answered };
 equalRest? xs ys := _ -> {
   Differ |-> () -> Verdict.Differ -> answered ;
   Same |-> xs -> (:)? -> {
     Up(x | xr) |-> ys -> (:)? -> {
-      Up(y | yr) |-> y -> equal? x ->? equalRest? xr yr ;
+      Up(y | yr) |-> y -> equal? x ->? equalRest xr yr? ;
       Down |-> () -> Verdict.Same -> answered
     } ;
     Down |-> () -> Verdict.Same -> answered
@@ -408,7 +408,7 @@ injectAs s t := _ -> (s | t | _) -> Value.VInject;
 
 proj? : Int => Value => u'Value +| d'Fault;
 proj? i := _ -> {
-  VTuple(xs) |-> xs -> nth? i -> { Up(v) |-> v -> inU ; Down |-> () -> Fault.CannotProject -> fault } ;
+  VTuple(xs) |-> xs -> nth i? -> { Up(v) |-> v -> inU ; Down |-> () -> Fault.CannotProject -> fault } ;
   else |-> () -> Fault.CannotProject -> fault
 };
 
@@ -449,28 +449,28 @@ eval? sc := _ -> c |-> sc -> { Scope(g | e | d | m) |->
   { (d > m)? -> () -> Fault.StackOverflow -> fault ; else -> c -> step? sc } };
 step? sc := _ -> {
   CVar(x) |-> sc -> lookup? x ;
-  CLet(x | v | k) |-> v -> eval? (sc -> deeper) ->? bindThen? x k sc ;
-  CApp(f | a) |-> f -> eval? (sc -> deeper) ->? applyTo? a sc ;
-  CTuple(xs) |-> xs -> evalAll? (sc -> deeper) ->? Value.VTuple ;
-  CList(xs) |-> xs -> evalAll? (sc -> deeper) ->? Value.VList ;
+  CLet(x | v | k) |-> v -> eval? (sc -> deeper) ->? bindThen x k sc? ;
+  CApp(f | a) |-> f -> eval? (sc -> deeper) ->? applyTo a sc? ;
+  CTuple(xs) |-> xs -> evalAll (sc -> deeper)? ->? Value.VTuple ;
+  CList(xs) |-> xs -> evalAll (sc -> deeper)? ->? Value.VList ;
   CInject(s | t | p) |-> p -> eval? (sc -> deeper) ->? injectAs s t ;
-  CSwitch(s | arms | fb) |-> s -> eval? (sc -> deeper) ->? branch? arms fb sc ;
+  CSwitch(s | arms | fb) |-> s -> eval? (sc -> deeper) ->? branch arms fb sc? ;
   CProj(i | t) |-> t -> eval? (sc -> deeper) ->? proj? i ;
-  COpen(xs | t | k) |-> t -> eval? (sc -> deeper) ->? open? xs k sc ;
+  COpen(xs | t | k) |-> t -> eval? (sc -> deeper) ->? open xs k sc? ;
   CLam(x | b) |-> sc -> { Scope(g | e | d | m) |-> (x | b | e) -> Value.VFun -> inU } ;
   CInt(n) |-> n -> Value.VInt -> inU ;
   CStr(s) |-> s -> Value.VStr -> inU ;
   CChar(c) |-> c -> Value.VChar -> inU ;
-  CPrim(op | args) |-> args -> evalAll? (sc -> deeper) ->? prim? op ;
-  CGuard(arms | k) |-> arms -> argsOf -> evalAll? (sc -> deeper) ->? guard? arms k sc
+  CPrim(op | args) |-> args -> evalAll (sc -> deeper)? ->? prim? op ;
+  CGuard(arms | k) |-> arms -> argsOf -> evalAll (sc -> deeper)? ->? guard arms k sc?
 };
 evalAll? sc := _ -> (:)? -> {
-  Up(h | t) |-> h -> eval? sc ->? consRest? t sc ;
+  Up(h | t) |-> h -> eval? sc ->? consRest t sc? ;
   Down |-> <> -> inU
 };
-consRest? t sc := _ -> v |-> t -> evalAll? sc ->? consTo v;
+consRest? t sc := _ -> v |-> t -> evalAll sc? ->? consTo v;
 bindThen? x k sc := _ -> r |-> k -> eval? (sc -> bind x r);
-applyTo? a sc := _ -> fv |-> a -> eval? (sc -> deeper) ->? apply? sc fv;
+applyTo? a sc := _ -> fv |-> a -> eval? (sc -> deeper) ->? apply sc fv?;
 apply? sc f := _ -> a |-> f -> {
   VFun(x | b | e) |-> b -> step? (sc -> enter (e -> bindIn x a)) ;
   else |-> () -> Fault.NotFunction -> fault
@@ -478,7 +478,7 @@ apply? sc f := _ -> a |-> f -> {
 branch? arms fb sc := _ -> v |-> v -> {
   VInject(s | t | p) |-> arms -> findArm s t -> {
     Up(x | body) |-> body -> eval? (sc -> bind x p) ;
-    Down |-> v -> fallBack? fb sc
+    Down |-> v -> fallBack fb sc?
   } ;
   else |-> () -> Fault.NotTagged -> fault
 };
@@ -492,15 +492,15 @@ open? xs k sc := _ -> v |-> v -> {
   else |-> () -> Fault.NotTuple -> fault
 };
 (* 引数を全部評価してから、テストを全部調べる。成り立つ腕が 1 つならその腕、なければ else、2 つ以上なら止まる *)
-guard? arms k sc := _ -> vs |-> vs -> hits? arms ->? choose? k sc;
+guard? arms k sc := _ -> vs |-> vs -> hits arms? ->? choose k sc?;
 hits? arms := _ -> vs |-> arms -> (:)? -> {
   Up(a | rest) |-> a -> { GArm(t | args | x | body) |->
-    vs -> splitAt (args -> count) -> (mine | others) |-> mine -> test? t ->? keepHit? x body rest others } ;
+    vs -> splitAt (args -> count) -> (mine | others) |-> mine -> test? t ->? keepHit x body rest others? } ;
   Down |-> <> -> inU
 };
 keepHit? x body rest others := _ -> {
-  Holds(p) |-> others -> hits? rest ->? consTo (x | p | body) ;
-  Fails |-> others -> hits? rest
+  Holds(p) |-> others -> hits rest? ->? consTo (x | p | body) ;
+  Fails |-> others -> hits rest?
 };
 choose? k sc := _ -> hs |-> hs -> (:)? -> {
   Up(h | more) |-> more -> (:)? -> {
@@ -521,7 +521,7 @@ define x sc := _ -> v |-> sc -> { Scope(g | e | d | m) |-> (g -> bindIn x v | e 
 rec definePlain? : Scope => Def* => u'Scope +| d'Fault
 and definePlainFrom? : Def* => Scope => u'Scope +| d'Fault;
 definePlain? sc := _ -> (:)? -> {
-  Up(d | rest) |-> d -> { Def(x | c) |-> c -> eval? sc ->? define x sc ->? definePlainFrom? rest } ;
+  Up(d | rest) |-> d -> { Def(x | c) |-> c -> eval? sc ->? define x sc ->? definePlainFrom rest? } ;
   Down |-> sc -> inU
 };
 definePlainFrom? rest := _ -> sc |-> rest -> definePlain? sc;
@@ -539,8 +539,8 @@ rec defineAll? : Scope => Group* => u'Scope +| d'Fault
 and defineAllFrom? : Group* => Scope => u'Scope +| d'Fault;
 defineAll? sc := _ -> (:)? -> {
   Up(gr | rest) |-> gr -> {
-    Plain(ds) |-> ds -> definePlain? sc ->? defineAllFrom? rest ;
-    Rec(ds) |-> ds -> defineRec? sc ->? defineAllFrom? rest
+    Plain(ds) |-> ds -> definePlain? sc ->? defineAllFrom rest? ;
+    Rec(ds) |-> ds -> defineRec? sc ->? defineAllFrom rest?
   } ;
   Down |-> sc -> inU
 };
