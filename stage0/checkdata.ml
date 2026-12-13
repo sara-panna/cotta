@@ -99,6 +99,6 @@ let differential ?(libs = []) src groups =
       ^ "testCtors : Ctor*;\ntestCtors := " ^ list ctors ^ ";\n\n"
       ^ "testSigs : (Str | Ty)*;\ntestSigs := " ^ list sigs ^ ";\n\n"
       ^ "testWant : u'() +| d'Failure;\ntestWant := " ^ w ^ ";\n\n"
-      ^ "testGot := testProg -> checkProgram? testCtors testSigs;\n\n"
+      ^ "testGot := testProg -> tryCheckProgram testCtors testSigs;\n\n"
       ^ "main := testGot -> g |-> { (g = testWant)? -> \"同じ\" ; else -> \"違う\" };\n")
     want
