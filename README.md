@@ -42,7 +42,7 @@ dune build
 </details>
 
 > [!WARNING]
-> Early and experimental. There is no type checker yet: signatures are read, not checked.
+> Early and experimental. Signatures are checked (stage0's `check_source`, and `ccheck.ml` on Core), but types are not inferred: named functions keep the signatures you write. Filling in the type of a `fn [ ]` from how it is used inside its definition is planned (see `TODO.md` in sara-lang).
 
 ## Docs
 
