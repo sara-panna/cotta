@@ -1,0 +1,75 @@
+/* 1 番目と 2 番目の構成子(Up と Down)の名前 */
+enum : uint8_t { PN_UP = PN_TAG_1, PN_DOWN = PN_TAG_2 };
+enum : uint8_t { 上 = PN_UP, 下 = PN_DOWN };
+
+/* ---- 定数と大域変数 ---- */
+static pn_val int_0;
+static pn_val int_1;
+static pn_val int_2;
+static pn_val int_10;
+static pn_val int_3;
+static pn_val loop;
+static pn_val sumList;
+static pn_val main_value; /* main */
+
+/* ---- 関数 ---- */
+
+static pn_val loop_fn2(pn_obj *clo, pn_val n) {
+  pn_val acc = pn_take(clo, 0);
+  if (pn_eq_b(pn_dup(n), int_0)) {
+    pn_drop(n);
+    return acc;
+  }
+  pn_val x = pn_sub(n, int_1);
+  return pn_tailcall(pn_apply(pn_dup(loop), pn_add(acc, int_2)), x);
+}
+
+static pn_val loop_fn(pn_obj *, pn_val acc) {
+  return pn_closure(loop_fn2, 1, (pn_val[]){ acc });
+}
+
+static pn_val sumList_fn(pn_obj *, pn_val in) {
+  if (pn_list_nonempty(in)) {
+    pn_val h, t;
+    pn_uncons_split(in, &h, &t);
+    return pn_add(h, pn_apply(pn_dup(sumList), t));
+  }
+  pn_drop(in);
+  return int_0;
+}
+
+static void sara_consts(void) {
+  int_0 = pn_const_int(INT64_C(0));
+  int_1 = pn_const_int(INT64_C(1));
+  int_2 = pn_const_int(INT64_C(2));
+  int_10 = pn_const_int(INT64_C(10));
+  int_3 = pn_const_int(INT64_C(3));
+}
+
+static void sara_init(void) {
+  loop = pn_closure(loop_fn, 0, nullptr);
+  sumList = pn_closure(sumList_fn, 0, nullptr);
+  pn_val tmp = pn_apply(pn_apply(pn_dup(loop), int_0), int_10);
+  main_value = pn_tuple(2, (pn_val[]){ tmp, pn_apply(pn_dup(sumList), pn_list(3, (pn_val[]){ int_1, int_2, int_3 })) });
+}
+
+static void sara_cleanup(void) {
+  pn_drop(loop);
+  pn_drop(sumList);
+  pn_drop(main_value);
+}
+
+/* ---- 構成子の名前の表(和ごと。0 番目は使わない) ---- */
+static const char *const pn_names_1[] = { nullptr, "Up", "Down" };
+
+int main(void) {
+  pn_sum_names[1] = pn_names_1;
+  pn_init();
+  sara_consts();
+  sara_init();
+  fputs("main = ", stdout);
+  pn_show(stdout, main_value);
+  fputc('\n', stdout);
+  sara_cleanup();
+  return pn_finish();
+}

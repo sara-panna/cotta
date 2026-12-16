@@ -1,0 +1,8 @@
+(* 末尾再帰のループと、リストの分解。生成した C の見た目を tests/golden/loop_and_list.c.golden で確かめる *)
+loop : Int => Int => Int;
+rec loop acc := _ -> n |-> { (n = 0)? -> acc ; else -> (n - 1) -> loop (acc + 2) };
+
+sumList : Int* => Int;
+rec sumList := _ -> (:)? -> { Up(h | t) |-> h + (t -> sumList) ; Down |-> 0 };
+
+main := ( 10 -> loop 0 | <1, 2, 3> -> sumList );

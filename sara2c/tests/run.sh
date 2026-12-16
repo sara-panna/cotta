@@ -181,5 +181,27 @@ for f in sara2c/tests/saralib/errors/*.sara; do
     bad=$((bad+1)); echo "FAIL [さらり compile-error] $name"; echo "   期待: $want"; echo "   isara: $e1"; echo "   sara2c: $e2"
   fi
 done
+# 生成した C の見た目のテスト。golden/*.sara を変換して、ランタイム(pn_rt.h)より後ろの部分が
+# golden/*.c.golden と同じこと(生成器を変えて見た目が変わるときは、差分を読んでから
+# UPDATE_GOLDEN=1 sh sara2c/tests/run.sh で書き直す)。動かした結果も stage0 と同じこと。
+for f in sara2c/tests/golden/*.sara; do
+  name=golden/$(basename "$f" .sara)
+  gold=${f%.sara}.c.golden
+  if ! "$S2C" "$f" -o "$TMP/g.c" 2>"$TMP/ce"; then
+    bad=$((bad+1)); echo "FAIL [見た目] $name: sara2c が失敗: $(cat "$TMP/ce")"; continue
+  fi
+  sed -n '/^\/\* 1 番目と 2 番目の構成子/,$p' "$TMP/g.c" >"$TMP/g.part"
+  if [ -n "${UPDATE_GOLDEN:-}" ]; then cp "$TMP/g.part" "$gold"; fi
+  if cmp -s "$TMP/g.part" "$gold"; then ok=$((ok+1)); echo "ok   [見た目] $name"
+  else bad=$((bad+1)); echo "FAIL [見た目] $name: 生成した C が $gold と違います"; diff -u "$gold" "$TMP/g.part" | head -20; fi
+  want=$("$ISARA" "$f" 2>&1)
+  for cc in ${CCS:-gcc clang}; do
+    command -v "$cc" >/dev/null 2>&1 || continue
+    if "$cc" -std=c2x -O2 -Wall -Wextra -pedantic -Werror "$TMP/g.c" -o "$TMP/g" 2>"$TMP/cc.err" \
+       && [ "$(PN_STATS=1 "$TMP/g" 2>"$TMP/ge")" = "$want" ] && grep -q ' live=0$' "$TMP/ge"; then
+      ok=$((ok+1)); echo "ok   [見た目 $cc] $name"
+    else bad=$((bad+1)); echo "FAIL [見た目 $cc] $name: $(head -3 "$TMP/cc.err")"; fi
+  done
+done
 echo "$ok passed, $bad failed"
 [ $bad = 0 ]

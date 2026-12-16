@@ -1,0 +1,146 @@
+/* 1 番目と 2 番目の構成子(Up と Down)の名前 */
+enum : uint8_t { PN_UP = PN_TAG_1, PN_DOWN = PN_TAG_2 };
+enum : uint8_t { 上 = PN_UP, 下 = PN_DOWN };
+
+/* ---- 定数と大域変数 ---- */
+static pn_val str_Red;
+static pn_val str_Green;
+static pn_val str_Blue;
+static pn_val str_赤;
+static pn_val str_ほか;
+static pn_val int_0;
+static pn_val str_負;
+static pn_val str_零;
+static pn_val str_正;
+static pn_val int_10;
+static pn_val int_3;
+static pn_val int_12;
+static pn_val int_2;
+static pn_val 名前;
+static pn_val 赤か;
+static pn_val sign;
+static pn_val 両方;
+static pn_val 足す;
+static pn_val main_value; /* main */
+
+/* ---- 宣言した和の構成子の番号 ---- */
+enum PN_AUTOGEN_色_RED_色_GREEN_色_BLUE : uint32_t { PN_色_RED = 1, PN_色_GREEN = 2, PN_色_BLUE = 3 };
+
+/* ---- 関数 ---- */
+
+static pn_val 名前_fn(pn_obj *, pn_val in) {
+  pn_check_sum(in, 2);
+  switch (pn_tag(in)) {
+  case PN_色_RED: {
+    pn_drop(in);
+    return str_Red;
+  }
+  case PN_色_GREEN: {
+    pn_drop(in);
+    return str_Green;
+  }
+  case PN_色_BLUE: {
+    pn_drop(in);
+    return str_Blue;
+  }
+  default: pn_fail("合う枝がありません");
+  }
+}
+
+static pn_val 赤か_fn(pn_obj *, pn_val in) {
+  (void)pn_tag(in);
+  if (pn_is(in, 2, 1)) {
+    pn_drop(in);
+    return str_赤;
+  }
+  pn_drop(in);
+  return str_ほか;
+}
+
+static pn_val sign_fn(pn_obj *, pn_val in) {
+  bool c = pn_lt_b(pn_dup(in), int_0);
+  bool c2 = pn_eq_b(in, int_0);
+  if ((int)c + (int)c2 > 1) pn_fail("2つの条件が同時に成り立ちました");
+  if (c) {
+    return str_負;
+  } else if (c2) {
+    return str_零;
+  }
+  return str_正;
+}
+
+static pn_val 両方_fn(pn_obj *, pn_val n) {
+  pn_val tmp = pn_apply(pn_dup(sign), pn_dup(n));
+  pn_val r;
+  if (pn_lt_b(pn_dup(n), int_10)) {
+    r = n;
+  } else {
+    r = int_10;
+    pn_drop(n);
+  }
+  return pn_tuple(2, (pn_val[]){ tmp, r });
+}
+
+static pn_val 足す_fn2(pn_obj *clo, pn_val b) {
+  pn_val a = pn_take(clo, 0);
+  return pn_add(a, b);
+}
+
+static pn_val 足す_fn(pn_obj *, pn_val a) {
+  return pn_closure(足す_fn2, 1, (pn_val[]){ a });
+}
+
+static void sara_consts(void) {
+  str_Red = pn_const_str("Red", 3);
+  str_Green = pn_const_str("Green", 5);
+  str_Blue = pn_const_str("Blue", 4);
+  str_赤 = pn_const_str("赤", 3);
+  str_ほか = pn_const_str("ほか", 6);
+  int_0 = pn_const_int(INT64_C(0));
+  str_負 = pn_const_str("負", 3);
+  str_零 = pn_const_str("零", 3);
+  str_正 = pn_const_str("正", 3);
+  int_10 = pn_const_int(INT64_C(10));
+  int_3 = pn_const_int(INT64_C(3));
+  int_12 = pn_const_int(INT64_C(12));
+  int_2 = pn_const_int(INT64_C(2));
+}
+
+static void sara_init(void) {
+  名前 = pn_closure(名前_fn, 0, nullptr);
+  赤か = pn_closure(赤か_fn, 0, nullptr);
+  sign = pn_closure(sign_fn, 0, nullptr);
+  両方 = pn_closure(両方_fn, 0, nullptr);
+  足す = pn_closure(足す_fn, 0, nullptr);
+  pn_val tmp = pn_apply(pn_dup(名前), pn_inject(2, 2, pn_unit));
+  pn_val tmp2 = pn_apply(pn_dup(赤か), pn_inject(2, 3, pn_unit));
+  pn_val tmp3 = pn_apply(pn_dup(両方), pn_sub(int_0, int_3));
+  pn_val tmp4 = pn_apply(pn_dup(両方), int_12);
+  main_value = pn_tuple(5, (pn_val[]){ tmp, tmp2, tmp3, tmp4, pn_apply(pn_apply(pn_dup(足す), int_3), int_2) });
+}
+
+static void sara_cleanup(void) {
+  pn_drop(名前);
+  pn_drop(赤か);
+  pn_drop(sign);
+  pn_drop(両方);
+  pn_drop(足す);
+  pn_drop(main_value);
+}
+
+/* ---- 構成子の名前の表(和ごと。0 番目は使わない) ---- */
+static const char *const pn_names_1[] = { nullptr, "Up", "Down" };
+static const char *const pn_names_2[] = { nullptr, "Red", "Green", "Blue" };
+
+int main(void) {
+  pn_sum_names[1] = pn_names_1;
+  pn_sum_names[2] = pn_names_2;
+  pn_init();
+  sara_consts();
+  sara_init();
+  fputs("main = ", stdout);
+  pn_show(stdout, main_value);
+  fputc('\n', stdout);
+  sara_cleanup();
+  return pn_finish();
+}
