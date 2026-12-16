@@ -23,8 +23,13 @@ PN_STATS=1 ./prog                                       # main の値と、確�
 - 整数は `int64_t`。あふれは `ckd_add` / `ckd_sub` / `ckd_mul`(`<stdckdint.h>`、なければ `__builtin_*_overflow`)で検出して止めます。0 除算も止めます。
 - 末尾でない再帰に備えて、起動時にスタックの上限を 256MiB まで上げ、あふれたら「実行時エラー: スタックがあふれました」で止まります(POSIX 系のみ)。
 - 表示(`main = ...`)の書式は stage0 のインタプリタと同じです。
+- 生成する C は、人が読めるように書きます(見本は `tests/golden/*.c.golden`)。
+  - 名前は sara の名前から作ります。大域変数は定義の名前(`main` だけは `main_value`)、関数は `定義_fn`、`定義_fn2` …、引数と局所変数は sara の名前、定数は値から(`int_0`、`int_neg1`、`char_a`、`str_赤`、`str_1` …)。`?` は `_q`、`'` は `_p` にし、C のキーワード、ヘッダーのマクロや宣言(`exit`、`EOF` など。`reserved/gen.sh` で作った表)とぶつかれば `_` や番号をつけます。
+  - 式は C の式のまま入れ子にします(`return pn_tailcall(pn_apply(pn_dup(loop), pn_add(acc, int_2)), x);`)。失敗しうる呼び出し(`pn_apply` や算術)は、書いた順に評価されるよう、1 つの式に 1 つまで、最後に評価される位置にだけ置き、ほかは一時変数に入れます。
+  - 移した変数に `pn_unit` を入れ直しません。どの変数をもう持っていないかを生成するときに数え、持っているものだけを `pn_drop` します。分岐では、ある枝で移した変数を、移さなかった枝の終わりで捨ててそろえます。
+  - 末尾の分岐は、どの枝も `return` するので、最後の枝を `else` に入れずに続けて書きます。腕が 1 本の条件ガードは、比較をそのまま `if` に書きます。
 
-使っている C23 の機能: `nullptr`、`bool`、`[[noreturn]]`、`[[maybe_unused]]`、基底型つきの `enum`、`unreachable()`、`static_assert`、`<stdckdint.h>`。
+使っている C23 の機能: `nullptr`、`bool`、`[[noreturn]]`、`[[maybe_unused]]`、基底型つきの `enum`、名前のない引数(`pn_obj *`)、識別子の Unicode の字、`static_assert`、`<stdckdint.h>`。
 
 ## テスト
 

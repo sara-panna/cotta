@@ -10,7 +10,22 @@
     (cat pn_rt.h)
     (echo "|pnrt}\n")))))
 
+; 生成する C の名前がぶつからないよう避ける名前(reserved/gen.sh で作る)
+(rule
+ (targets reserved.ml)
+ (deps reserved/decls.txt reserved/macros.txt)
+ (action
+  (with-stdout-to
+   reserved.ml
+   (progn
+    (echo "let decls = {reserved|")
+    (cat reserved/decls.txt)
+    (echo "|reserved}\n")
+    (echo "let macros = {reserved|")
+    (cat reserved/macros.txt)
+    (echo "|reserved}\n")))))
+
 (executable
  (name sara2c)
- (modules sara2c cgen runtime)
+ (modules sara2c cgen runtime reserved)
  (libraries sara_core))

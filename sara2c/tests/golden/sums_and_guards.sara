@@ -1,0 +1,24 @@
+(* 宣言した和の分岐、else のある分岐、条件ガード、捕まえる関数。生成した C の見た目を tests/golden/sums_and_guards.c.golden で確かめる *)
+type 色 := Red +| Green +| Blue;
+
+名前 : 色 => Str;
+名前 := _ -> { Red |-> "Red" ; Green |-> "Green" ; Blue |-> "Blue" };
+
+赤か : 色 => Str;
+赤か := _ -> { Red |-> "赤" ; else |-> "ほか" };
+
+sign : Int => Str;
+sign := _ -> {
+  (_ < 0)? -> "負" ;
+  (_ = 0)? -> "零" ;
+  else -> "正"
+};
+
+(* 分岐の値を組に入れる(末尾でない分岐) *)
+両方 : Int => (Str | Int);
+両方 := _ -> n |-> ( n -> sign | n -> (_ < 10)? -> { Up(x) |-> x ; Down |-> 10 } );
+
+足す : Int => Int => Int;
+足す := _ -> a |-> fn [ b |-> a + b ];
+
+main := ( () -> 色.Green -> 名前 | () -> 色.Blue -> 赤か | (0 - 3) -> 両方 | 12 -> 両方 | 2 -> 足す 3 );
