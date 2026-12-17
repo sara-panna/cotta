@@ -54,7 +54,20 @@ let rec fv = function
 
 (* ---- 生成の状態 ---- *)
 
+(* 引数がそろった呼び出しを、中間のクロージャを作らずに呼べる大域の定義。
+   定義が Lam を arity 枚重ねたもの(x1 … xk、本体 inner_body)のとき、いちばん内側の関数 dname を直接呼ぶ。
+   その関数が pn_take で取る値(捕まえる名前、名前の辞書順)は capnames。使わない引数は呼ぶ側で捨てる *)
+type direct = {
+  arity : int;
+  init_params : string list; (* x1 … x(k-1) *)
+  inner_param : string; (* xk *)
+  inner_body : core;
+  capnames : string list;
+  dname : string; (* いちばん内側の関数の C の名前 *)
+}
+
 type g = {
+  directs : (string, direct) Hashtbl.t; (* 定義の C の名前 → 直接呼べる情報 *)
   consts : (string, string) Hashtbl.t; (* 定数の値 → C の名前 *)
   statics : (string, unit) Hashtbl.t; (* 不滅の値の C の名前(drop も dup も要らない。移さない) *)
   const_decls : Buffer.t;
@@ -432,6 +445,24 @@ let rec may_fail = function
   | Let (_, v, k) -> may_fail v || may_fail k
   | Open _ | App _ | Prim _ | Proj _ | Switch _ | Guard _ -> true
 
+(* ---- 直接呼び ---- *)
+
+(* e が、引数がちょうどそろった大域の定義の呼び出し(x a1 … ak)なら、その定義と引数 *)
+let direct_call g env (e : core) : (direct * core list) option =
+  let rec flat e acc = match e with App (f, a) -> flat f (a :: acc) | Var x -> Some (x, acc) | _ -> None in
+  match flat e [] with
+  | Some (x, args) when not (M.mem x env.vars) -> (
+      match List.assoc_opt x g.globals with
+      | Some c -> (
+          match Hashtbl.find_opt g.directs c with
+          | Some d when List.length args = d.arity -> Some (d, args)
+          | _ -> None)
+      | None -> None)
+  | _ -> None
+
+let caps_array (vs : v list) =
+  if vs = [] then "nullptr" else Printf.sprintf "(pn_val[]){ %s }" (String.concat ", " (List.map (fun v -> v.code) vs))
+
 (* ---- 式 ---- *)
 
 let rec expr g fc env (e : core) : v =
@@ -443,9 +474,16 @@ let rec expr g fc env (e : core) : v =
       let r = expr g fc env' k in
       close_scope g fc env env' r
   | App (f, a) -> (
-      match seq g fc env [ f; a ] with
-      | [ vf; va ] -> combine ~call:true (Printf.sprintf "pn_apply(%s, %s)" vf.code va.code) [ vf; va ]
-      | _ -> assert false)
+      match direct_call g env e with
+      | Some (d, args) ->
+          let caps, last = direct_parts g fc env d args in
+          combine ~call:true
+            (Printf.sprintf "pn_direct(%s, %d, %s, %s)" d.dname (List.length caps) (caps_array caps) last.code)
+            (caps @ [ last ])
+      | None -> (
+          match seq g fc env [ f; a ] with
+          | [ vf; va ] -> combine ~call:true (Printf.sprintf "pn_apply(%s, %s)" vf.code va.code) [ vf; va ]
+          | _ -> assert false))
   | Tuple [] -> atom "pn_unit" (* () は不滅の 0 個の組を 1 つだけ持つ *)
   | Tuple xs ->
       let vs = seq g fc env xs in
@@ -584,9 +622,18 @@ and ret g fc env v =
 and tail_expr g fc env (e : core) : unit =
   match e with
   | App (f, a) -> (
-      match seq g fc env [ f; a ] with
-      | [ vf; va ] -> ret g fc env (combine ~call:false (Printf.sprintf "pn_tailcall(%s, %s)" vf.code va.code) [ vf; va ])
-      | _ -> assert false)
+      match direct_call g env e with
+      | Some (d, args) ->
+          let caps, last = direct_parts g fc env d args in
+          ret g fc env
+            (combine ~call:false
+               (Printf.sprintf "pn_tailcall_direct(%s, %d, %s, %s)" d.dname (List.length caps) (caps_array caps) last.code)
+               (caps @ [ last ]))
+      | None -> (
+          match seq g fc env [ f; a ] with
+          | [ vf; va ] ->
+              ret g fc env (combine ~call:false (Printf.sprintf "pn_tailcall(%s, %s)" vf.code va.code) [ vf; va ])
+          | _ -> assert false))
   | Let (x, v, k) -> tail_expr g fc (bind g fc env x (fv k) v) k
   | Open (xs, t, k) -> tail_expr g fc (open_tuple g fc env xs t k) k
   | Switch _ | Guard _ -> branch g fc env ~res:None e
@@ -888,6 +935,20 @@ and guard g fc env ~res (arms : garm list) e =
     emit fc "}"
   end
 
+(* 直接呼びの引数を、書いた順に評価する。使わない引数は、評価したあとで捨てる。
+   返すのは、内側の関数が捕まえる値(名前の辞書順)と、最後の引数 *)
+and direct_parts g fc env (d : direct) args : v list * v =
+  let vs = seq g fc env args in
+  let init = List.filteri (fun i _ -> i < d.arity - 1) vs in
+  let last = List.nth vs (d.arity - 1) in
+  let tagged = List.combine d.init_params init in
+  List.iter
+    (fun (x, (v : v)) ->
+      if not (List.mem x d.capnames) then
+        match v.dup_of with Some _ -> () | None -> emit fc "pn_drop(%s);" (own_base g fc v))
+    tagged;
+  (List.map (fun x -> List.assoc x tagged) d.capnames, last)
+
 (* lam を C の関数に切り出して、使う名前を捕まえたクロージャを作る。
    定義(大域の名前)は捕まえず、呼ばれたときに C の大域変数から読む。rec の組の仲間も、そうしてたがいに呼べる。
    中の関数は外の関数より先に書くので、前方宣言は要らない *)
@@ -897,7 +958,11 @@ and closure g fc env ~param ~body : v =
     (fun x -> if not (M.mem x env.vars) && not (List.mem_assoc x g.globals) then error ("未定義の名前: " ^ x))
     free;
   let caps = List.filter (fun x -> M.mem x env.vars) (S.elements free) in
-  let fname = file_name g (fc.def ^ "_fn") in
+  let fname =
+    match Hashtbl.find_opt g.directs fc.def with
+    | Some d when d.inner_body == body && d.inner_param = param -> d.dname
+    | _ -> file_name g (fc.def ^ "_fn")
+  in
   let fc2 = new_fc ~def:fc.def ~ind:1 in
   let a = local_name g fc2 (mangle param) in
   (* 捕まえた名前は、入口で pn_take して自分のものにする(関数が共有されていなければ移す) *)
@@ -934,6 +999,7 @@ let generate ~(source : string) (groups : group list) : string =
   Hashtbl.reset seen_enums;
   let g =
     {
+      directs = Hashtbl.create 16;
       consts = Hashtbl.create 16;
       statics = table [ "pn_unit"; "pn_nil"; "pn_tag1_unit"; "pn_tag2_unit" ];
       const_decls = Buffer.create 256;
@@ -959,6 +1025,34 @@ let generate ~(source : string) (groups : group list) : string =
       groups
   in
   let cname (d : def) = List.assq d names in
+  (* 直接呼べる定義を先に調べる。Lam を 2 枚以上重ねた定義で、引数の名前が重ならず、
+     いちばん内側の関数が捕まえる値が PN_MAX_DIRECT 個以下のもの *)
+  let direct_order = ref [] in
+  List.iter
+    (fun { defs; _ } ->
+      List.iter
+        (fun (d : def) ->
+          let rec peel = function
+            | Lam (x, b) ->
+                let ps, inner = peel b in
+                (x :: ps, inner)
+            | e -> ([], e)
+          in
+          let ps, inner = peel d.value in
+          let k = List.length ps in
+          if k >= 2 && List.length (List.sort_uniq compare ps) = k then begin
+            let init = List.filteri (fun i _ -> i < k - 1) ps in
+            let last = List.nth ps (k - 1) in
+            let capnames = List.filter (fun x -> List.mem x init) (S.elements (S.remove last (fv inner))) in
+            if List.length capnames <= 8 then begin
+              let dname = file_name g (cname d ^ "_direct") in
+              Hashtbl.replace g.directs (cname d)
+                { arity = k; init_params = init; inner_param = last; inner_body = inner; capnames; dname };
+              direct_order := dname :: !direct_order
+            end
+          end)
+        defs)
+    groups;
   let init = new_fc ~def:"" ~ind:1 in
   let global_decls = Buffer.create 256 in
   let empty = { vars = M.empty; owned = []; after = S.empty } in
@@ -1012,6 +1106,10 @@ let generate ~(source : string) (groups : group list) : string =
   add "\n/* ---- 定数と大域変数 ---- */\n";
   Buffer.add_buffer b g.const_decls;
   Buffer.add_buffer b global_decls;
+  if !direct_order <> [] then begin
+    add "\n/* ---- 直接呼ぶ関数の宣言 ---- */\n";
+    List.iter (fun n -> add (Printf.sprintf "static pn_val %s(pn_obj *, pn_val);\n" n)) (List.rev !direct_order)
+  end;
   if Buffer.length g.members > 0 then begin
     add "\n/* ---- 宣言した和の構成子の番号 ---- */\n";
     Buffer.add_buffer b g.members
