@@ -4,6 +4,7 @@
 #   - 各 tests/*.sara を stage0 のインタプリタで実行した結果と、
 #     sara2c で C23 に変換して gcc / clang でビルドした結果を比べる(標準出力・エラー出力・終了コード)。
 #   - 正常終了するものは PN_STATS=1 で live=0(メモリを残さない)も確かめる。
+#   - lib/ は sara2c --lib の試験(lib/run.sh。ghc があれば Haskell から呼ぶ)。
 #   - errors/*.sara はコンパイルエラーのテスト(下を参照)。コンパイラに依らないので 1 回だけ実行する。
 cd "$(dirname "$0")/../.." || exit 2
 ISARA=_build/default/stage0/isara.exe
@@ -203,5 +204,12 @@ for f in sara2c/tests/golden/*.sara; do
     else bad=$((bad+1)); echo "FAIL [見た目 $cc] $name: $(head -3 "$TMP/cc.err")"; fi
   done
 done
+# sara2c --lib の試験(Haskell と C から呼ぶ。中身は lib/run.sh)
+sh sara2c/tests/lib/run.sh >"$TMP/lib.out" 2>&1
+sed '$d' "$TMP/lib.out"
+lib_ok=$(tail -1 "$TMP/lib.out" | sed -n 's/^\([0-9]*\) passed, \([0-9]*\) failed$/\1/p')
+lib_bad=$(tail -1 "$TMP/lib.out" | sed -n 's/^\([0-9]*\) passed, \([0-9]*\) failed$/\2/p')
+if [ -n "$lib_ok" ]; then ok=$((ok+lib_ok)); bad=$((bad+lib_bad))
+else bad=$((bad+1)); echo "FAIL [lib] lib/run.sh が最後まで動きませんでした"; tail -1 "$TMP/lib.out"; fi
 echo "$ok passed, $bad failed"
 [ $bad = 0 ]

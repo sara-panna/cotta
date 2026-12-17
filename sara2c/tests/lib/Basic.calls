@@ -1,0 +1,17 @@
+answer
+loop 0 10
+loop 1 0
+count 5
+count (0 - 3)
+count 1000000000
+divmod 7 3
+divmod (0 - 7) 3
+divmod 7 0
+divmod 7 (0 - 3)
+twice 4611686018427387903
+twice 4611686018427387904
+sumTo 0
+sumTo 100
+sumTo 100000
+greetLen 12345
+greetLen 0

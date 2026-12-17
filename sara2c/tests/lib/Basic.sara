@@ -1,0 +1,22 @@
+(* sara2c --lib の試験。シグネチャを書いた、Int だけを受け渡す定義が公開される *)
+answer : Int;
+answer := 6 * 7;
+loop : Int => Int => Int;
+rec loop acc := _ -> n |-> { (n = 0)? -> acc ; else -> (n - 1) -> loop (acc + 2) };
+count : Int => Int;
+rec count := _ -> (_ = 0)? -> { Up |-> 0 ; Down |-> ((_ - 1) -> count) + 1 };
+divmod : Int => Int => Int;
+divmod a := _ -> b |-> (a / b) * 1000 + (a mod b);
+twice : Int => Int;
+twice := _ -> _ * 2;
+(* 中ではリストを作って畳む(呼び出しごとに確保して、全部解放されること) *)
+build : Int* => Int => Int*;
+rec build acc := _ -> (n) |-> { (n = 0)? -> acc ; else -> (n - 1) -> build ((n | acc) -> (:)) };
+sumTo : Int => Int;
+sumTo := _ -> build <> -> fold_left 0 (fn [ (h | r) |-> h + r ]);
+(* 公開しない(文字列を受け渡す)。警告が出るだけ *)
+greet : Int => Str;
+greet := _ -> (_ = 0)? -> { Up |-> "0" ; Down |-> "ほか" };
+(* 公開した関数から、公開しない関数を使ってよい *)
+greetLen : Int => Int;
+greetLen := _ -> greet -> lenBytes;

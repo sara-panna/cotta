@@ -31,6 +31,23 @@ PN_STATS=1 ./prog                                       # main の値と、確�
 
 使っている C23 の機能: `nullptr`、`bool`、`[[noreturn]]`、`[[maybe_unused]]`、基底型つきの `enum`、名前のない引数(`pn_obj *`)、識別子の Unicode の字、`static_assert`、`<stdckdint.h>`。
 
+## ライブラリにして Haskell から呼ぶ(`--lib`、試作)
+
+sara で書いた純粋な関数を、Haskell からふつうの関数として呼べるようにします。いまは `Int` だけを受け渡す試作です。
+
+```bash
+./_build/default/sara2c/sara2c.exe --lib calc.sara -o out/Calc   # out/Calc.hs、out/Calc_sara.c、out/Calc_sara.h
+ghc -threaded -optc-std=c2x Main.hs out/Calc.hs out/Calc_sara.c   # C の側は C23 のコンパイラが要る
+```
+
+- **公開するもの**: シグネチャを書いた定義のうち、引数も結果も `Int` だけのもの(`main` は除く)。ほかのシグネチャは警告を出して公開しません。公開しない定義も、中から使えます。
+- **Haskell の側**: `sumTo : Int => Int` は `sumTo :: Int64 -> Either SaraError Int64` になります(引数のない `answer : Int` は `answer :: Either SaraError Int64`)。`SaraError` のメッセージは、インタプリタの「実行時エラー: 」のあとと同じ文面です。呼び出しは `foreign import ccall safe` を `unsafePerformIO` で包んだもので、どのスレッドからでも同時に呼べます。名前が Haskell のキーワードなら `'` を足し、`?` は `_q` に、大文字で始まる名前は `sara` を前につけます。
+- **C の側**: `int Calc_sumTo(int64_t a1, int64_t *out, char *err, size_t err_cap)`。0 なら成功で `*out` に結果、1 なら実行時エラーで `err` にメッセージ(UTF-8)。C の名前にできない(ASCII でない)名前は `Calc_f3` のような番号の名前になります(`.h` のコメントに元のシグネチャがあります)。
+- **エラーは値で返します**: 0 除算、あふれ、スタックあふれのどれでも、プロセスを止めずに呼び出しの入口へ戻り(`setjmp` / `longjmp`)、その呼び出しで確保した値を全部解放してから、エラーを返します。
+- **状態はスレッドごと**(`thread_local`)です。大域の値は、最初の呼び出しのときに一度だけ(`pthread_once`)全部計算し、不滅の値にして、スレッドの間で共有します。そこで失敗すると、どの呼び出しも同じエラーを返します(isara も大域の値を全部先に計算するので、結果は同じです)。
+- **再帰の深さ**: ライブラリは呼んだ側のスレッドのスタックで動くので、末尾でない再帰の深さは、そのスタックの大きさで決まります(8MiB のスレッドで約 3 万 8 千段。プログラムにしたときは上限を 256MiB に上げるので、もっと深くまで行けます)。あふれる前に「スタックがあふれました」のエラーを返します。
+- 試験は `tests/lib/`(下)。
+
 ## テスト
 
 ```
@@ -38,6 +55,7 @@ dune build && CCS="gcc-13 gcc-14 clang-18 clang-19 clang-20" sh sara2c/tests/run
 ```
 
 - `tests/*.sara`: インタプリタと、C に変換してビルドしたものの出力(標準出力・標準エラー・終了コード)を比べる。正常終了するものは `live=0` も確かめる。
+- `tests/lib/`: `--lib` の試験(`tests/lib/run.sh`。`run.sh` からも呼ぶ)。`<Mod>.sara` を変換して、`<Mod>.calls` の 1 行ごとの呼び出し(sara でも Haskell でもそのまま読める形。負の数は `(0 - 3)`)を、インタプリタと Haskell から呼んだ結果とで比べる。同じ呼び出しを Haskell の 8 つのスレッドから繰り返しても結果が同じで、値が残らないことも見る。gcc の ThreadSanitizer が使えれば、C から同時に呼ぶ試験(`tsan.c`)も行う。ghc がなければ Haskell の試験は飛ばす。
 - `tests/errors/*.sara`: コンパイルエラーのテスト。1 行目に `(* 期待: コンパイルエラー: 4行目: … *)` と、期待するメッセージを丸ごと書く。インタプリタ(isara)と sara2c のどちらも、そのメッセージを標準エラー出力に出して、終了コード 1 で止まること。メッセージは仕様の一部なので、行番号と文面まで一致を見る(行番号は、1 行目の期待の行も数える)。コンパイラに依らないので 1 回だけ実行する。
 
 ## 制約
