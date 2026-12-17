@@ -157,7 +157,14 @@ PN_API inline void pn_drop(pn_val v) {
 
 /* ---- 構築 ---- */
 
+/* 小さな整数(木の高さ、0、1、2 など、よく出る値)は、起動時に作った不滅の値を使い回す。
+   確保も参照カウントも要らない。範囲は [PN_SMALL_LO, PN_SMALL_HI] */
+#define PN_SMALL_LO (-16)
+#define PN_SMALL_HI 1023
+static pn_val pn_small_ints[PN_SMALL_HI - PN_SMALL_LO + 1];
+
 PN_API pn_val pn_int(int64_t i) {
+  if (i >= PN_SMALL_LO && i <= PN_SMALL_HI) return pn_small_ints[i - PN_SMALL_LO];
   pn_val o = pn_alloc(PN_INT, 0);
   o->u.i = i;
   return o;
@@ -197,7 +204,10 @@ PN_API pn_val pn_closure(pn_fn fn, uint32_t n, pn_val *caps) {
 
 /* ---- 定数(不滅) ---- */
 
-PN_API pn_val pn_const_int(int64_t i) { return pn_immortal(pn_int(i)); }
+PN_API pn_val pn_const_int(int64_t i) {
+  if (i >= PN_SMALL_LO && i <= PN_SMALL_HI) return pn_small_ints[i - PN_SMALL_LO]; /* もう不滅 */
+  return pn_immortal(pn_int(i));
+}
 PN_API pn_val pn_const_char(int64_t c) { return pn_immortal(pn_char(c)); }
 
 PN_API pn_val pn_const_str(const char *s, size_t len) {
@@ -384,9 +394,26 @@ PN_API pn_val pn_uncons_pair(pn_val xs) {
 static pn_val pn_tail_f;
 static pn_val pn_tail_a;
 
+/* 直接呼び(下の pn_direct)の末尾呼び出しが、渡す値を置く所。pn_tail_f が nullptr のとき、これを使う */
+#define PN_MAX_DIRECT 8
+static pn_fn pn_tail_dfn;
+static uint32_t pn_tail_dnc;
+static pn_val pn_tail_dcaps[PN_MAX_DIRECT];
+
 /* 関数の末尾で return する。呼び出しは pn_apply のループが行う */
 PN_API inline pn_val pn_tailcall(pn_val f, pn_val a) {
   pn_tail_f = f;
+  pn_tail_a = a;
+  return PN_TAILCALL;
+}
+
+/* 引数がそろった大域の関数の末尾呼び出し。中間のクロージャを作らず、内側の関数 fn と、
+   それが pn_take で取る値 caps[0 .. nc) と、最後の引数 a を、そのまま pn_apply のループへ渡す */
+PN_API inline pn_val pn_tailcall_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
+  pn_tail_f = nullptr;
+  pn_tail_dfn = fn;
+  pn_tail_dnc = nc;
+  for (uint32_t i = 0; i < nc; i++) pn_tail_dcaps[i] = caps[i];
   pn_tail_a = a;
   return PN_TAILCALL;
 }
@@ -403,16 +430,45 @@ PN_API inline pn_val pn_take(pn_obj *clo, uint32_t i) {
   return pn_dup(clo->f[i]);
 }
 
-/* f と a の所有権を受け取る */
+/* 内側の関数 fn を、捕まえる値 caps[0 .. nc) と最後の引数 a で、クロージャを作らずに 1 回呼ぶ。
+   fn が pn_take で取る入れ物は、スタックの上の仮のクロージャ(rc は 1 なので、値は移される)。
+   fn が取らなかった値は、呼んだあとに捨てる。結果が PN_TAILCALL のままのこともある */
+PN_API pn_val pn_direct_run(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
+  union { pn_obj o; unsigned char raw[sizeof(pn_obj) + PN_MAX_DIRECT * sizeof(pn_val)]; } cl;
+  cl.o.rc = 1;
+  cl.o.kind = PN_FUN;
+  cl.o.tag = 0;
+  cl.o.sum = 0;
+  cl.o.n = nc;
+  cl.o.u.fn = fn;
+  for (uint32_t i = 0; i < nc; i++) cl.o.f[i] = caps[i];
+  pn_val r = fn(&cl.o, a);
+  for (uint32_t i = 0; i < nc; i++) pn_drop(cl.o.f[i]);
+  return r;
+}
+
+/* f と a の所有権を受け取る。f が nullptr なら、pn_tailcall_direct が置いた値で直接呼ぶ */
 PN_API pn_val pn_apply(pn_val f, pn_val a) {
   for (;;) {
-    if (f->kind != PN_FUN) pn_fail("関数でない値を呼びました");
-    pn_val r = f->u.fn(f, a);
-    pn_drop(f);
+    pn_val r;
+    if (f == nullptr) {
+      r = pn_direct_run(pn_tail_dfn, pn_tail_dnc, pn_tail_dcaps, a);
+    } else {
+      if (f->kind != PN_FUN) pn_fail("関数でない値を呼びました");
+      r = f->u.fn(f, a);
+      pn_drop(f);
+    }
     if (r != PN_TAILCALL) return r;
     f = pn_tail_f;
     a = pn_tail_a;
   }
+}
+
+/* 引数がそろった大域の関数を、中間のクロージャを作らずに呼ぶ(pn_apply を引数の数だけ重ねる代わり) */
+PN_API pn_val pn_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
+  pn_val r = pn_direct_run(fn, nc, caps, a);
+  if (r != PN_TAILCALL) return r;
+  return pn_apply(pn_tail_f, pn_tail_a);
 }
 
 /* ---- 算術 ---- */
@@ -732,6 +788,11 @@ PN_API void pn_init(void) {
   sigemptyset(&sa.sa_mask);
   sigaction(SIGSEGV, &sa, nullptr);
 #endif
+  for (int64_t i = PN_SMALL_LO; i <= PN_SMALL_HI; i++) {
+    pn_val o = pn_alloc(PN_INT, 0);
+    o->u.i = i;
+    pn_small_ints[i - PN_SMALL_LO] = pn_immortal(o);
+  }
   pn_unit = pn_immortal(pn_tuple(0, nullptr));
   pn_tag1_unit = pn_immortal(pn_inject(PN_SUM_1, PN_TAG_1, pn_unit));
   pn_tag2_unit = pn_immortal(pn_inject(PN_SUM_1, PN_TAG_2, pn_unit));
