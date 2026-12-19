@@ -18,9 +18,18 @@
    - 実行時エラーで exit しない。呼び出しの入口に戻り(longjmp)、その呼び出しで確保した値を全部解放して、エラーを返す。
    - 呼び出しの状態(末尾呼び出しの受け渡し、数え上げ)は thread_local。どのスレッドからでも同時に呼べる。
    - 大域の定義の値は、最初の呼び出しで 1 回だけ作り(pthread_once)、そのあとは不滅にして、読むだけにする。
-   - スタックは、あふれる前に止める(シグナルは使わない)。 */
+   - スタックは、足りなくなったらヒープから継ぎ足し(下の「スタックの継ぎ足し」)、上限に届いたらエラーにする(シグナルは使わない)。 */
 #ifdef PN_LIB
 #  define _GNU_SOURCE 1  /* pthread_getattr_np */
+/* ThreadSanitizer は longjmp を見張って、呼び出しの記録を巻き戻す。_FORTIFY_SOURCE(Ubuntu などの gcc の既定)だと
+   longjmp が __longjmp_chk になり、TSan に見えずに記録だけが積もって、エラーを繰り返すうちに TSan が落ちる */
+#  if defined(__SANITIZE_THREAD__)
+#    undef _FORTIFY_SOURCE
+#  elif defined(__has_feature)
+#    if __has_feature(thread_sanitizer)
+#      undef _FORTIFY_SOURCE
+#    endif
+#  endif
 #endif
 #define _XOPEN_SOURCE 700  /* sigaltstack など */
 
@@ -44,6 +53,32 @@
 #  include <setjmp.h>
 #  include <stdatomic.h>
 #  define PN_TLS thread_local
+/* スタックを継ぎ足す(下の「スタックの継ぎ足し」)。いまは glibc の ucontext で切り替える。ほかでは、床で止めるだけ */
+#  if defined(__linux__) && defined(__GLIBC__) && !defined(PN_NO_GROW)
+#    define PN_HAVE_GROW 1
+#    include <sys/mman.h>
+#    include <ucontext.h>
+#  endif
+#  if defined(__has_feature)
+#    if __has_feature(thread_sanitizer)
+#      define PN_TSAN 1
+#    endif
+#    if __has_feature(address_sanitizer)
+#      define PN_ASAN 1
+#    endif
+#  endif
+#  if defined(__SANITIZE_THREAD__)
+#    define PN_TSAN 1
+#  endif
+#  if defined(__SANITIZE_ADDRESS__)
+#    define PN_ASAN 1
+#  endif
+#  if defined(PN_HAVE_GROW) && defined(PN_TSAN)
+#    include <sanitizer/tsan_interface.h>
+#  endif
+#  if defined(PN_HAVE_GROW) && defined(PN_ASAN)
+#    include <sanitizer/common_interface_defs.h>
+#  endif
 #else
 #  define PN_TLS
 #endif
@@ -473,13 +508,32 @@ static PN_TLS uint32_t pn_tail_dnc;
 static PN_TLS pn_val pn_tail_dcaps[PN_MAX_DIRECT];
 
 #ifdef PN_LIB
-/* スタックの床。これより下(スタックは下へ伸びる)へ行く呼び出しは、あふれる前に止める。スレッドごとに、最初の呼び出しで決める */
+/* スタックの床。これより下(スタックは下へ伸びる)へ行く呼び出しは、スタックを継ぎ足すか(PN_HAVE_GROW)、あふれる前に止める。
+   スレッドごとに、最初の呼び出しで決める。継ぎ足した切れ端の上では、その切れ端の床になる */
 static PN_TLS uintptr_t pn_stack_floor;
-PN_API inline void pn_stack_check(void) {
-  if ((uintptr_t)__builtin_frame_address(0) < pn_stack_floor) pn_fail("スタックがあふれました");
-}
+PN_API inline bool pn_stack_low(void) { return (uintptr_t)__builtin_frame_address(0) < pn_stack_floor; }
+PN_API pn_val pn_grow_apply(pn_val f, pn_val a);
+PN_API pn_val pn_grow_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a);
+#  if defined(PN_HAVE_GROW) && defined(PN_TSAN)
+/* ThreadSanitizer は、スレッド(ファイバー)ごとの呼び出しの記録が 6 万 5 千段ほどまでしか持てない。
+   そこで TSan のときは、スタックの残りに加えて、入れ子の深さでも切れ端を継ぎ足す(切れ端ごとに TSan のファイバーを作る) */
+static PN_TLS uint32_t pn_tsan_depth;
+#    define PN_TSAN_MAX_DEPTH 4096
+#    define pn_depth_low() (pn_tsan_depth > PN_TSAN_MAX_DEPTH)
+#    define pn_depth_in() (pn_tsan_depth++)
+#    define pn_depth_out() (pn_tsan_depth--)
+#    define pn_depth_reset() (pn_tsan_depth = 0)
+#  endif
 #else
-#  define pn_stack_check() ((void)0)
+#  define pn_stack_low() false
+#  define pn_grow_apply(f, a) (f)
+#  define pn_grow_direct(fn, nc, caps, a) (a)
+#endif
+#ifndef pn_depth_low
+#  define pn_depth_low() false
+#  define pn_depth_in() ((void)0)
+#  define pn_depth_out() ((void)0)
+#  define pn_depth_reset() ((void)0)
 #endif
 
 /* 関数の末尾で return する。呼び出しは pn_apply のループが行う */
@@ -516,7 +570,6 @@ PN_API inline pn_val pn_take(pn_obj *clo, uint32_t i) {
    fn が pn_take で取る入れ物は、スタックの上の仮のクロージャ(rc は 1 なので、値は移される)。
    fn が取らなかった値は、呼んだあとに捨てる。結果が PN_TAILCALL のままのこともある */
 PN_API pn_val pn_direct_run(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
-  pn_stack_check();
   union { pn_obj o; unsigned char raw[sizeof(pn_obj) + PN_MAX_DIRECT * sizeof(pn_val)]; } cl;
   cl.o.rc = 1;
   cl.o.kind = PN_FUN;
@@ -532,7 +585,8 @@ PN_API pn_val pn_direct_run(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
 
 /* f と a の所有権を受け取る。f が nullptr なら、pn_tailcall_direct が置いた値で直接呼ぶ */
 PN_API pn_val pn_apply(pn_val f, pn_val a) {
-  pn_stack_check();
+  if (pn_stack_low() || pn_depth_low()) return pn_grow_apply(f, a);
+  pn_depth_in();
   for (;;) {
     pn_val r;
     if (f == nullptr) {
@@ -542,7 +596,10 @@ PN_API pn_val pn_apply(pn_val f, pn_val a) {
       r = f->u.fn(f, a);
       pn_drop(f);
     }
-    if (r != PN_TAILCALL) return r;
+    if (r != PN_TAILCALL) {
+      pn_depth_out();
+      return r;
+    }
     f = pn_tail_f;
     a = pn_tail_a;
   }
@@ -550,10 +607,220 @@ PN_API pn_val pn_apply(pn_val f, pn_val a) {
 
 /* 引数がそろった大域の関数を、中間のクロージャを作らずに呼ぶ(pn_apply を引数の数だけ重ねる代わり) */
 PN_API pn_val pn_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
+  if (pn_stack_low() || pn_depth_low()) return pn_grow_direct(fn, nc, caps, a);
+  pn_depth_in();
   pn_val r = pn_direct_run(fn, nc, caps, a);
+  pn_depth_out();
   if (r != PN_TAILCALL) return r;
   return pn_apply(pn_tail_f, pn_tail_a);
 }
+
+#ifdef PN_LIB
+/* ---- スタックの継ぎ足し ----
+   ライブラリは呼んだ側のスレッドのスタックで動く。末尾でない再帰が深くなって床に届いたら、
+   ヒープ(mmap)から新しいスタックの切れ端を取り、その上で呼び出しを続ける。戻ったら切れ端を返す。
+   生成するコードは変わらない(pn_apply と pn_direct の入口で、床を見るだけ)。深さは、切れ端の合計(PN_STACK_MAX)まで。
+   - エラー(pn_fail)は、切れ端の入口でいったん受け止め、元のスタックへ戻ってから、そこでもう一度投げる。
+     スタックをまたいで longjmp しないので、切れ端を 1 つずつ返しながら、公開関数の入口まで戻れる。
+   - ThreadSanitizer と AddressSanitizer には、切り替えを知らせる(ファイバーの API)。 */
+#  ifndef PN_STACK_MAX
+#    define PN_STACK_MAX ((size_t)256 * 1024 * 1024) /* 継ぎ足す切れ端の合計。プログラムにしたときの上限と同じ */
+#  endif
+#  ifndef PN_SEG_SIZE
+#    define PN_SEG_SIZE ((size_t)1024 * 1024) /* 切れ端 1 つの大きさ(いちばん下の 1 ページは番兵) */
+#  endif
+#  define PN_SEG_MARGIN ((uintptr_t)64 * 1024) /* 切れ端の床の余白。床を見ない C の関数(エラーの文面づくりなど)の分 */
+
+#  ifdef PN_HAVE_GROW
+static PN_TLS size_t pn_stack_grown; /* いま使っている切れ端の合計 */
+
+/* 切れ端は、それぞれ 1 つのコルーチン。最初に使うときに makecontext し、入口の関数はループで頼みを待つ。
+   使い終わっても文脈を捨てずに取っておくので、次からは swapcontext だけで行き来する
+   (TSan のファイバーも、切れ端と同じだけ生きる。作っては捨てると、TSan の記録の領域が足りなくなる) */
+/* 切れ端への頼み。呼ぶ側のスタックに置くので小さく保つ(ucontext_t は 1KB ほどある) */
+typedef struct {
+  int kind; /* 0: pn_apply(f, a)、1: pn_direct(fn, nc, caps, a) */
+  pn_val f, a, r;
+  pn_fn fn;
+  uint32_t nc;
+  pn_val *caps;
+  bool failed;
+} pn_grow_req;
+
+typedef struct pn_seg pn_seg;
+struct pn_seg {
+  pn_seg *next_spare;  /* 取っておく切れ端のつながり */
+  unsigned char *base; /* mmap した先頭(番兵のページを含む) */
+  ucontext_t ctx;      /* 切れ端の上の文脈 */
+  ucontext_t back;     /* 戻り先(頼んだ側) */
+  pn_grow_req *rq;     /* いまの頼み */
+#    ifdef PN_TSAN
+  void *fiber, *caller_fiber;
+#    endif
+#    ifdef PN_ASAN
+  void *fake;          /* 切れ端の側の、ASan の偽のスタック */
+  void *caller_fake;   /* 頼んだ側の */
+  const void *caller_bottom;
+  size_t caller_size;
+#    endif
+};
+
+#    ifndef PN_SEG_CACHE
+#      define PN_SEG_CACHE 16 /* 返した切れ端を、スレッドごとにこの数まで取っておく(深い呼び出しを繰り返しても mmap し直さない) */
+#    endif
+static PN_TLS pn_seg *pn_seg_now;   /* いま頼みを渡す切れ端(入口が最初に読む) */
+static PN_TLS pn_seg *pn_seg_spare; /* 取っておいた切れ端 */
+static PN_TLS uint32_t pn_seg_nspare;
+static pthread_key_t pn_seg_key;    /* スレッドが終わるときに、取っておいた切れ端を返す */
+static pthread_once_t pn_seg_key_once = PTHREAD_ONCE_INIT;
+
+static void pn_seg_unmap(pn_seg *s) {
+#    ifdef PN_TSAN
+  __tsan_destroy_fiber(s->fiber);
+#    endif
+  munmap(s->base, PN_SEG_SIZE);
+  free(s);
+}
+static void pn_seg_thread_exit(void *p) {
+  for (pn_seg *s = p, *n; s != nullptr; s = n) {
+    n = s->next_spare;
+    pn_seg_unmap(s);
+  }
+}
+static void pn_seg_key_init(void) { pthread_key_create(&pn_seg_key, pn_seg_thread_exit); }
+
+/* 切れ端から、頼んだ側へ戻る(次の頼みが来たら、ここから続く) */
+static void pn_seg_yield(pn_seg *s) {
+#    ifdef PN_TSAN
+  __tsan_switch_to_fiber(s->caller_fiber, 0);
+#    endif
+#    ifdef PN_ASAN
+  __sanitizer_start_switch_fiber(&s->fake, s->caller_bottom, s->caller_size);
+#    endif
+  swapcontext(&s->ctx, &s->back);
+#    ifdef PN_ASAN
+  __sanitizer_finish_switch_fiber(s->fake, &s->caller_bottom, &s->caller_size);
+#    endif
+}
+
+/* 切れ端の上で動く関数。頼みを 1 つずつ行い、エラーならそれを覚えて、頼んだ側へ戻る。終わらない */
+static void pn_seg_entry(void) {
+  pn_seg *s = pn_seg_now;
+#    ifdef PN_ASAN
+  __sanitizer_finish_switch_fiber(nullptr, &s->caller_bottom, &s->caller_size);
+#    endif
+  for (;;) {
+    jmp_buf jb;
+    jmp_buf *outer = pn_jmp;
+    pn_jmp = &jb;
+    pn_grow_req *rq = s->rq;
+    if (setjmp(jb) == 0) {
+      rq->r = rq->kind == 0 ? pn_apply(rq->f, rq->a) : pn_direct(rq->fn, rq->nc, rq->caps, rq->a);
+      rq->failed = false;
+    } else {
+      rq->failed = true;
+    }
+    pn_jmp = outer;
+    pn_seg_yield(s);
+  }
+}
+
+static pn_seg *pn_seg_new(void) {
+  pn_seg *s = malloc(sizeof *s);
+  if (s == nullptr) pn_fail("メモリが足りません");
+  void *m = mmap(nullptr, PN_SEG_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+  if (m == MAP_FAILED) {
+    free(s);
+    pn_fail("メモリが足りません");
+  }
+  s->base = m;
+  mprotect(s->base, 4096, PROT_NONE); /* 番兵: 床の余白を越えて伸びたら、黙って壊さずに落ちる */
+  if (getcontext(&s->ctx) != 0) {
+    pn_seg_unmap(s);
+    pn_fail("スタックを継ぎ足せません");
+  }
+  s->ctx.uc_stack.ss_sp = s->base;
+  s->ctx.uc_stack.ss_size = PN_SEG_SIZE;
+  s->ctx.uc_link = nullptr;
+  makecontext(&s->ctx, pn_seg_entry, 0);
+#    ifdef PN_TSAN
+  s->fiber = __tsan_create_fiber(0);
+#    endif
+#    ifdef PN_ASAN
+  s->fake = nullptr;
+#    endif
+  return s;
+}
+
+[[gnu::noinline]] static pn_val pn_grow(pn_grow_req *rq) {
+  if (pn_stack_grown + PN_SEG_SIZE > PN_STACK_MAX) pn_fail("スタックがあふれました");
+  pn_seg *s = pn_seg_spare;
+  if (s != nullptr) {
+    pn_seg_spare = s->next_spare;
+    pn_seg_nspare--;
+    pthread_setspecific(pn_seg_key, pn_seg_spare);
+  } else {
+    s = pn_seg_new();
+  }
+  s->rq = rq;
+
+  pn_seg *outer_seg = pn_seg_now;
+  uintptr_t outer_floor = pn_stack_floor;
+#    ifdef PN_TSAN
+  uint32_t outer_depth = pn_tsan_depth;
+  pn_tsan_depth = 0;
+  s->caller_fiber = __tsan_get_current_fiber();
+  __tsan_switch_to_fiber(s->fiber, 0);
+#    endif
+  pn_seg_now = s;
+  pn_stack_grown += PN_SEG_SIZE;
+  pn_stack_floor = (uintptr_t)s->base + 4096 + PN_SEG_MARGIN;
+#    ifdef PN_ASAN
+  __sanitizer_start_switch_fiber(&s->caller_fake, s->base, PN_SEG_SIZE);
+#    endif
+  swapcontext(&s->back, &s->ctx);
+#    ifdef PN_ASAN
+  __sanitizer_finish_switch_fiber(s->caller_fake, nullptr, nullptr);
+#    endif
+  pn_seg_now = outer_seg;
+  pn_stack_grown -= PN_SEG_SIZE;
+  pn_stack_floor = outer_floor;
+#    ifdef PN_TSAN
+  pn_tsan_depth = outer_depth;
+#    endif
+  bool failed = rq->failed;
+  pn_val r = rq->r;
+  if (pn_seg_nspare < PN_SEG_CACHE) {
+    s->next_spare = pn_seg_spare;
+    pn_seg_spare = s;
+    pn_seg_nspare++;
+    pthread_once(&pn_seg_key_once, pn_seg_key_init);
+    pthread_setspecific(pn_seg_key, s);
+  } else {
+    pn_seg_unmap(s); /* 切れ端の上の文脈は、頼みを待っているところで止まっている。そのまま捨ててよい */
+  }
+  if (failed) longjmp(*pn_jmp, 1); /* 文面は pn_err_msg にある。このスタックの上で、外へ投げ直す */
+  return r;
+}
+
+/* 継ぎ足しはまれなので、呼び出しの道を太らせないよう、インライン展開させない */
+[[gnu::noinline]] PN_API pn_val pn_grow_apply(pn_val f, pn_val a) {
+  pn_grow_req rq = {.kind = 0, .f = f, .a = a};
+  return pn_grow(&rq);
+}
+[[gnu::noinline]] PN_API pn_val pn_grow_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
+  pn_grow_req rq = {.kind = 1, .fn = fn, .nc = nc, .caps = caps, .a = a};
+  return pn_grow(&rq);
+}
+#  else
+/* 継ぎ足せないとき: 床で止める */
+PN_API pn_val pn_grow_apply([[maybe_unused]] pn_val f, [[maybe_unused]] pn_val a) { pn_fail("スタックがあふれました"); }
+PN_API pn_val pn_grow_direct([[maybe_unused]] pn_fn fn, [[maybe_unused]] uint32_t nc, [[maybe_unused]] pn_val *caps,
+                             [[maybe_unused]] pn_val a) {
+  pn_fail("スタックがあふれました");
+}
+#  endif
+#endif
 
 /* ---- 算術 ---- */
 
@@ -971,6 +1238,7 @@ PN_API bool pn_lib_enter(char *err, size_t cap) {
     return false;
   }
   pn_lib_stack_floor();
+  pn_depth_reset(); /* エラーで戻った呼び出しの数え残し */
   pn_lib_busy = true;
   return true;
 }

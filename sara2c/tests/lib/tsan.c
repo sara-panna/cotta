@@ -1,6 +1,7 @@
 /* sara2c --lib の並列の試験(lib/run.sh が ThreadSanitizer つきでビルドする)。
    Basic.sara の関数を 8 つのスレッドから同時に呼び、結果とエラーの文面が 1 本のときと同じで、値が残らないこと。
-   エラーは浅いもの(0 で割る、あふれ)だけ。深い再帰のスタックあふれは、TSan のほうが扱えずに落ちるので入れない */
+   スタックを継ぎ足す深い再帰(TSan のときは 4096 段ごとに継ぎ足す)と、継ぎ足した上でのスタックあふれも入れる。
+   run.sh は継ぎ足しの合計を 8MiB にしてビルドする(あふれは 3 万段ほどで返る) */
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
@@ -27,6 +28,10 @@ static void *work(void *arg) {
     CHECK(Basic_divmod(n, 0, &r, err, sizeof err), 0, "0 で割りました");
     CHECK(Basic_twice(INT64_MAX - n, &r, err, sizeof err), 0, "整数があふれました");
     CHECK(Basic_answer(&r, err, sizeof err), 42, nullptr);
+    if (i % 30 == 0) {
+      CHECK(Basic_count(10000 + n, &r, err, sizeof err), 10000 + n, nullptr);
+      CHECK(Basic_count(1000000000, &r, err, sizeof err), 0, "スタックがあふれました");
+    }
   }
   return (void *)bad;
 }
