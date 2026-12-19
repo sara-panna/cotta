@@ -2207,13 +2207,45 @@ PN_API void pn_lib_leave(void) {
   pn_lib_busy = false;
 }
 
-/* 結果の Int を取り出す(所有権を受け取る) */
-PN_API int64_t pn_lib_int(pn_val v) {
+/* 結果の Int64 を取り出す(所有権を受け取る)。64 ビットに収まらなければエラー */
+PN_API int64_t pn_lib_int64(pn_val v) {
   if (pn_kind_of(v) != PN_INT) pn_fail("結果が Int ではありません");
   int64_t i;
-  if (!pn_int64_of(v, &i)) pn_fail("結果の Int が 64 ビットに収まりません");
+  if (!pn_int64_of(v, &i)) pn_fail("結果が Int64 に収まりません");
   pn_drop(v);
   return i;
+}
+
+/* 外から受け取った Int(上限なし)。n が 0 なら small そのもの。
+   0 でなければ、絶対値を |n| 個の 2^32 進の桁 limbs(下の桁から)で持ち、n が負なら負の数 */
+PN_API pn_val pn_lib_int_in(int64_t small, int32_t n, const uint32_t *limbs) {
+  if (n == 0) return pn_int(small);
+  uint32_t k = n < 0 ? (uint32_t)(-(int64_t)n) : (uint32_t)n;
+  pn_val o = pn_big_new(k);
+  memcpy(pn_limbs(o), limbs, (size_t)k * sizeof(uint32_t));
+  return pn_big_norm(o, n < 0);
+}
+
+/* 結果の Int を渡す(所有権を受け取る)。int64_t に入れば *small に書いて *n = 0、*limbs = nullptr。
+   入らなければ、絶対値の桁を malloc した配列に写して *limbs に(呼んだ側が free する)、桁数を *n に(負の数なら負) */
+PN_API void pn_lib_int_out(pn_val v, int64_t *small, int32_t *n, uint32_t **limbs) {
+  if (pn_kind_of(v) != PN_INT) pn_fail("結果が Int ではありません");
+  int64_t i;
+  if (pn_int64_of(v, &i)) {
+    pn_drop(v);
+    *small = i;
+    *n = 0;
+    *limbs = nullptr;
+    return;
+  }
+  if (v->n > INT32_MAX) pn_fail("結果の Int が大きすぎて渡せません");
+  uint32_t *p = malloc((size_t)v->n * sizeof(uint32_t));
+  if (p == nullptr) pn_fail("メモリが足りません");
+  memcpy(p, pn_limbs(v), (size_t)v->n * sizeof(uint32_t));
+  *small = 0;
+  *n = v->tag ? -(int32_t)v->n : (int32_t)v->n;
+  *limbs = p;
+  pn_drop(v);
 }
 #endif
 

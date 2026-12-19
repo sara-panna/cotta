@@ -49,12 +49,14 @@ for f in sara2c/tests/lib/*.sara; do
     [ -n "$call" ] || continue
     # export はファイルの最後の文なので、main はその前に足す
     { grep -v '^export ' "$f"; printf '\nmain := %s;\n' "$call"; grep '^export ' "$f"; } >"$d/one.sara"
-    # sara の Int は上限がないが、境界はいまは 64 ビット。isara の答えが 64 ビットに収まらなければ、そのエラーを期待する
-    "$ISARA" "$d/one.sara" 2>&1 | awk '
-      /^main = -?[0-9]+$/ {
+    # 結果が Int64 の関数(.hs の型が … -> P.Either SaraError I.Int64)は、isara の答えが 64 ビットに収まらなければ、そのエラーを期待する
+    fn=${call%% *}
+    if grep -q "^$fn :: .*P.Either SaraError I.Int64\$" "$d/$m.hs"; then w64=1; else w64=0; fi
+    "$ISARA" "$d/one.sara" 2>&1 | awk -v w64=$w64 '
+      w64 == 1 && /^main = -?[0-9]+$/ {
         n = substr($0, 8); neg = (substr(n, 1, 1) == "-"); if (neg) n = substr(n, 2)
         lim = neg ? "9223372036854775808" : "9223372036854775807"
-        if (length(n) > 19 || (length(n) == 19 && n > lim)) { print "実行時エラー: 結果の Int が 64 ビットに収まりません"; next }
+        if (length(n) > 19 || (length(n) == 19 && n > lim)) { print "実行時エラー: 結果が Int64 に収まりません"; next }
       }
       { print }' >>"$d/want"
   done <"$calls"
@@ -69,28 +71,28 @@ for f in sara2c/tests/lib/*.sara; do
     echo "import qualified Data.Int as I"
     echo "import qualified System.IO as IO"
     echo "import $m"
-    echo "calls :: [() -> P.Either SaraError I.Int64]"
+    echo "calls :: [() -> P.String]"
     echo "calls ="
     sep="["
     while IFS= read -r call; do
       [ -n "$call" ] || continue
-      echo "  $sep \\() -> ($call)"; sep=","
+      echo "  $sep \\() -> fmt ($call)"; sep=","
     done <"$calls"
     echo "  ]"
     cat <<'EOF'
-fmt :: P.Either SaraError I.Int64 -> P.String
+fmt :: P.Show a => P.Either SaraError a -> P.String
 fmt (P.Right v) = "main = " P.++ P.show v
 fmt (P.Left (SaraError m)) = "実行時エラー: " P.++ m
 main :: P.IO ()
 main = do
   IO.hSetEncoding IO.stdout IO.utf8
-  let want = P.map (\c -> fmt (c ())) calls
+  let want = P.map (\c -> c ()) calls
   M.mapM_ P.putStrLn want
   done <- C.newEmptyMVar
   M.forM_ [1 .. 8 :: P.Int] (\_ -> C.forkIO (do
     bads <- M.forM [1 .. 20 :: P.Int] (\_ ->
       M.forM (P.zip calls want) (\(c, w) -> do
-        let g = fmt (c ())
+        let g = c ()
         _ <- X.evaluate (P.length g)
         P.return (if g P.== w then 0 else 1 :: P.Int)))
     C.putMVar done (P.sum (P.map P.sum bads))))

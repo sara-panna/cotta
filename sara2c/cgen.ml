@@ -1014,9 +1014,26 @@ and closure ?fork g fc env ~param ~body : v =
 
 (* ---- プログラム全体 ---- *)
 
-(* ライブラリとして出力するとき(sara2c --lib)に公開する関数。sara の名前、C の名前(Mod_sumTo)、引数の数。
-   引数と結果は、いまは Int(int64_t)だけ *)
-type export = { sara : string; cname : string; arity : int; sigtext : string }
+(* ライブラリとして出力するとき(sara2c --lib)に公開する関数。sara の名前、C の名前(Mod_sumTo)、引数と結果の型。
+   受け渡せる型は、いまは整数だけ:
+   - Int(上限なし): C では (int64_t 値, int32_t 桁数, 桁の配列) の 3 つ。桁数が 0 なら値そのもの。
+     0 でなければ、絶対値を |桁数| 個の 2^32 進の桁(下の桁から)で持ち、桁数が負なら負の数。Haskell では Integer
+   - Int64: C では int64_t、Haskell では Int64。結果が 64 ビットに収まらなければエラー *)
+type ikind = KInt | KInt64
+
+type export = { sara : string; cname : string; params : ikind list; result : ikind; sigtext : string }
+
+(* 公開する関数の C の宣言(引数と、結果を書く先と、エラーの置き場) *)
+let export_params (e : export) =
+  let arg i = function
+    | KInt -> Printf.sprintf "int64_t a%d, int32_t a%d_n, const uint32_t *a%d_limbs, " i i i
+    | KInt64 -> Printf.sprintf "int64_t a%d, " i
+  in
+  String.concat "" (List.mapi (fun i k -> arg (i + 1) k) e.params)
+  ^ (match e.result with
+     | KInt -> "int64_t *out, int32_t *out_n, uint32_t **out_limbs, "
+     | KInt64 -> "int64_t *out, ")
+  ^ "char *err, size_t err_cap"
 
 let generate ?(lib : (string * export list) option) ?(par = false) ~(source : string) (groups : group list) : string =
   Hashtbl.reset seen_enums;
@@ -1195,19 +1212,28 @@ let generate ?(lib : (string * export list) option) ?(par = false) ~(source : st
             | Some c -> c
             | None -> error ("公開する定義が見つかりません: " ^ e.sara)
           in
-          let params = List.init e.arity (fun i -> Printf.sprintf "int64_t a%d, " (i + 1)) in
-          add (Printf.sprintf "\n/* %s */\nint %s(%sint64_t *out, char *err, size_t err_cap) {\n"
-                 (String.map (function '*' | '/' -> '_' | ch -> ch) e.sigtext) e.cname (String.concat "" params));
+          add (Printf.sprintf "\n/* %s */\nint %s(%s) {\n"
+                 (String.map (function '*' | '/' -> '_' | ch -> ch) e.sigtext) e.cname (export_params e));
           add "  if (!pn_lib_enter(err, err_cap)) return 1;\n";
           add "  jmp_buf jb;\n  pn_jmp = &jb;\n";
           add "  if (setjmp(jb) != 0) {\n    pn_lib_error(err, err_cap);\n    return 1;\n  }\n";
+          let arg i = function
+            | KInt -> Printf.sprintf "pn_lib_int_in(a%d, a%d_n, a%d_limbs)" i i i
+            | KInt64 -> Printf.sprintf "pn_int(a%d)" i
+          in
           let call =
             List.fold_left
-              (fun f i -> Printf.sprintf "pn_apply(%s, pn_int(a%d))" f (i + 1))
-              (Printf.sprintf "pn_dup(%s)" global) (List.init e.arity Fun.id)
+              (fun f (i, k) -> Printf.sprintf "pn_apply(%s, %s)" f (arg i k))
+              (Printf.sprintf "pn_dup(%s)" global) (List.mapi (fun i k -> (i + 1, k)) e.params)
           in
-          add (Printf.sprintf "  int64_t r = pn_lib_int(%s);\n" call);
-          add "  pn_lib_leave();\n  *out = r;\n  return 0;\n}\n")
+          (match e.result with
+           | KInt ->
+               add "  int64_t r;\n  int32_t rn;\n  uint32_t *rl;\n";
+               add (Printf.sprintf "  pn_lib_int_out(%s, &r, &rn, &rl);\n" call);
+               add "  pn_lib_leave();\n  *out = r;\n  *out_n = rn;\n  *out_limbs = rl;\n  return 0;\n}\n"
+           | KInt64 ->
+               add (Printf.sprintf "  int64_t r = pn_lib_int64(%s);\n" call);
+               add "  pn_lib_leave();\n  *out = r;\n  return 0;\n}\n"))
         exports;
       add "\n/* 試験用: 呼び出しの終わりに残っていた値の数(参照カウントの漏れ)。いつも 0 のはず */\n";
       add (Printf.sprintf "uint64_t %s_leaks(void) { return atomic_load(&pn_lib_leaks); }\n" modname);
