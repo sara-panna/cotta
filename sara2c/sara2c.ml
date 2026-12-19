@@ -15,7 +15,7 @@ let usage () =
 
 let write path text = Out_channel.with_open_bin path (fun ch -> output_string ch text)
 
-(* ライブラリには main がなくてよい。ほかの定義が使っていない main は出力しない(最初の呼び出しの前に計算しないように) *)
+(* ライブラリには main がなくてよい。ほかの定義が使っていない main は、export に並べていなければ出力しない(最初の呼び出しの前に計算しないように) *)
 let drop_main (groups : Core.group list) : Core.group list =
   let uses_main =
     List.exists
@@ -23,7 +23,7 @@ let drop_main (groups : Core.group list) : Core.group list =
         List.exists (fun (d : Core.def) -> d.name <> "main" && Cgen.S.mem "main" (Cgen.fv d.value)) g.defs)
       groups
   in
-  if uses_main then groups
+  if uses_main || List.mem_assoc "main" !Front.last_exports then groups
   else
     List.filter_map
       (fun (g : Core.group) ->
@@ -55,7 +55,7 @@ let () =
       let groups = drop_main (Front.compile src) in
       let exports = Libgen.exports_of ~modname src groups in
       if exports = [] then
-        raise (Libgen.Lib_error "公開できる定義がありません(シグネチャを書いた、Int だけを受け渡す定義を公開します)");
+        raise (Libgen.Lib_error "公開できる定義がありません(export に並べるか、シグネチャを書いた Int だけを受け渡す定義を公開します)");
       let c = Cgen.generate ~lib:(modname, exports) ~source groups in
       (* .hs と同じ名前の .c だと、ghc が両方を Mod.o にしてしまう *)
       write (o ^ "_sara.c") c;

@@ -1,0 +1,3 @@
+(* 期待: コンパイルエラー: 3行目: export の answer にシグネチャがありません(外へ渡す型を書きます) *)
+answer := 42;
+export answer;

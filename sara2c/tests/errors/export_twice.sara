@@ -1,0 +1,5 @@
+(* 期待: コンパイルエラー: 5行目: export に double が 2 回あります *)
+double : Int => Int;
+double := _ -> _ + _;
+main := 3 -> double;
+export double, double;

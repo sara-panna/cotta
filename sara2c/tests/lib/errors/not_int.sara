@@ -1,0 +1,4 @@
+(* 期待: コンパイルエラー: 4行目: label : Int => Str は公開できません(外と受け渡せる型は、いまは Int だけです) *)
+label : Int => Str;
+label := _ -> (_ = 0)? -> { Up |-> "0" ; Down |-> "ほか" };
+export label;

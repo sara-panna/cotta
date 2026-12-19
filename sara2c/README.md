@@ -57,7 +57,7 @@ sara で書いた純粋な関数を、Haskell からふつうの関数として�
 ghc -threaded -optc-std=c2x Main.hs out/Calc.hs out/Calc_sara.c   # C の側は C23 のコンパイラが要る
 ```
 
-- **公開するもの**: シグネチャを書いた定義のうち、引数も結果も `Int` だけのもの(`main` は除く)。ほかのシグネチャは警告を出して公開しません。公開しない定義も、中から使えます。
+- **公開するもの**: ファイルの最後の文に `export sumTo, loop;` と並べれば、並べた定義を、並べた順に公開します(sara-lang の `export`)。並べた定義が `Int` だけを受け渡すシグネチャを持たなければ、コンパイルエラーです。`export` がなければ、シグネチャを書いた定義のうち、引数も結果も `Int` だけのものを全部公開し(`main` は除く)、ほかのシグネチャには警告を出します。公開しない定義も、中から使えます。
 - **Haskell の側**: `sumTo : Int => Int` は `sumTo :: Int64 -> Either SaraError Int64` になります(引数のない `answer : Int` は `answer :: Either SaraError Int64`)。`SaraError` のメッセージは、インタプリタの「実行時エラー: 」のあとと同じ文面です。呼び出しは `foreign import ccall safe` を `unsafePerformIO` で包んだもので、どのスレッドからでも同時に呼べます。名前が Haskell のキーワードなら `'` を足し、`?` は `_q` に、大文字で始まる名前は `sara` を前につけます。
 - **C の側**: `int Calc_sumTo(int64_t a1, int64_t *out, char *err, size_t err_cap)`。0 なら成功で `*out` に結果、1 なら実行時エラーで `err` にメッセージ(UTF-8)。C の名前にできない(ASCII でない)名前は `Calc_f3` のような番号の名前になります(`.h` のコメントに元のシグネチャがあります)。
 - **エラーは値で返します**: 0 除算、あふれ、スタックあふれのどれでも、プロセスを止めずに呼び出しの入口へ戻り(`setjmp` / `longjmp`)、その呼び出しで確保した値を全部解放してから、エラーを返します。

@@ -6,6 +6,7 @@
 #     インタプリタ(isara。main := <呼び出し>; を足して実行)と、Haskell から呼んだ結果とで比べる。
 #     Haskell の側は isara と同じ形("main = …" か "実行時エラー: …")で書く。
 #   - 同じ呼び出しを Haskell の 8 つのスレッドから同時に繰り返しても、結果が変わらず、値が残らない(漏れが 0)こと。
+#   - 先頭に export があれば、公開した関数が並べた名前だけ、並べた順であること。lib/errors/*.sara は公開できないもののエラー。
 #   - gcc の ThreadSanitizer が使えれば、C から 8 つのスレッドで同時に呼んで、競合がないこと(lib/tsan.c)。
 #     スタックを継ぎ足す深さ(呼んだ側のスタックを越える再帰)と、継ぎ足した上でのエラーも入れる。
 #   試験では、継ぎ足すスタックの合計(PN_STACK_MAX)を小さくして、あふれのエラーを速く返させる
@@ -34,12 +35,20 @@ for f in sara2c/tests/lib/*.sara; do
   else
     bad=$((bad+1)); echo "FAIL [lib C] $m"; head -5 "$d/cc.err"; continue
   fi
+  # 先頭に export があれば、.h に公開した関数が、並べた名前だけ、並べた順にあること
+  want_ex=$(sed -n 's/^export \(.*\);$/\1/p' "$f" | tr -d ' ' | tr ',' '\n')
+  if [ -n "$want_ex" ]; then
+    got_ex=$(sed -n "s/^int ${m}_\([^(]*\)(.*/\1/p" "$d/${m}_sara.h")
+    if [ "$got_ex" = "$want_ex" ]; then ok=$((ok+1)); echo "ok   [lib export] $m"
+    else bad=$((bad+1)); echo "FAIL [lib export] $m: 公開した関数 $(echo $got_ex) が、export の $(echo $want_ex) と違います"; fi
+  fi
   [ $have_ghc = 1 ] || continue
   # 期待する結果は isara で
   : >"$d/want"
   while IFS= read -r call; do
     [ -n "$call" ] || continue
-    { cat "$f"; printf '\nmain := %s;\n' "$call"; } >"$d/one.sara"
+    # export はファイルの最後の文なので、main はその前に足す
+    { grep -v '^export ' "$f"; printf '\nmain := %s;\n' "$call"; grep '^export ' "$f"; } >"$d/one.sara"
     "$ISARA" "$d/one.sara" >>"$d/want" 2>&1
   done <"$calls"
   # Haskell の側。-fno-full-laziness と -O0 で、\() -> f 1 2 をスレッドごと、回ごとに、本当に呼び直させる
@@ -93,6 +102,15 @@ EOF
   fi
   if [ "$(cat "$d/stat")" = "parallel_bad=0 leaks=0" ]; then ok=$((ok+1)); echo "ok   [lib haskell 並列] $m"
   else bad=$((bad+1)); echo "FAIL [lib haskell 並列] $m: $(cat "$d/stat")"; fi
+done
+# 公開できないもののコンパイルエラー。lib/errors/*.sara の 1 行目の (* 期待: … *) が、sara2c --lib の標準エラー出力と一致すること
+for f in sara2c/tests/lib/errors/*.sara; do
+  name=$(basename "$f" .sara)
+  want=$(head -1 "$f" | sed -n 's/^(\* 期待: \(.*\) \*)$/\1/p')
+  mkdir -p "$TMP/err"
+  got=$("$S2C" --lib "$f" -o "$TMP/err/Err" 2>&1 >/dev/null); code=$?
+  if [ -n "$want" ] && [ "$code" = 1 ] && [ "$got" = "$want" ]; then ok=$((ok+1)); echo "ok   [lib compile-error] $name"
+  else bad=$((bad+1)); echo "FAIL [lib compile-error] $name"; echo "   期待: $want"; echo "   実際: $got (終了コード $code)"; fi
 done
 # C から 8 つのスレッドで同時に呼ぶ(ThreadSanitizer)。Basic を使う
 d=$TMP/tsan; mkdir -p "$d"

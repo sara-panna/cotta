@@ -57,43 +57,63 @@ let hs_base name =
   let s = if s <> "" && (s.[0] = '\'' || (s.[0] >= '0' && s.[0] <= '9')) then "sara_" ^ s else s in
   if List.mem s hs_keywords then s ^ "'" else s
 
+(* 公開する定義。ファイルの最後に export があれば、並べた名前だけを並べた順に公開し、
+   どれも、シグネチャがあって Int だけを受け渡すものでなければならない(でなければコンパイルエラー)。
+   export がなければ、シグネチャを書いた定義のうち Int だけを受け渡すものを、定義の順に全部公開する(ほかは警告)。
+   Front.compile のあとで呼ぶ(export は Front.last_exports から読む) *)
 let exports_of ~(modname : string) (src : string) (groups : group list) : export list =
-  let _, body, _ = Front.take_uses src in
+  let { Front.body; _ } = Front.take_head src in
   let env = Types.add_source Types.empty body in
   let defined = List.concat_map (fun g -> List.map (fun (d : def) -> d.name) g.defs) groups in
-  (* 定義の順に並べる *)
-  let seen = Hashtbl.create 16 in
-  let sigs =
-    List.filter_map
-      (fun n ->
-        if Hashtbl.mem seen n then None
-        else begin
-          Hashtbl.add seen n ();
-          Option.map (fun t -> (n, t)) (List.assoc_opt n env.sigs)
-        end)
-      defined
+  let listed = !Front.last_exports in
+  let sig_text name t = name ^ " : " ^ Types.show (Types.new_names ()) t in
+  let chosen : (string * Types.ty * int) list =
+    if listed <> [] then
+      List.map
+        (fun (name, l) ->
+          match List.assoc_opt name env.sigs with
+          | None ->
+              raise (Lib_error (Printf.sprintf "%d行目: export の %s にシグネチャがありません(外へ渡す型を書きます)" l name))
+          | Some t -> (
+              match int_arity t with
+              | None ->
+                  raise
+                    (Lib_error
+                       (Printf.sprintf "%d行目: %s は公開できません(外と受け渡せる型は、いまは Int だけです)" l
+                          (sig_text name t)))
+              | Some arity -> (name, t, arity)))
+        listed
+    else begin
+      (* 定義の順に並べる *)
+      let seen = Hashtbl.create 16 in
+      List.filter_map
+        (fun n ->
+          if Hashtbl.mem seen n || n = "main" then None
+          else begin
+            Hashtbl.add seen n ();
+            match List.assoc_opt n env.sigs with
+            | None -> None
+            | Some t -> (
+                match int_arity t with
+                | None ->
+                    prerr_endline ("警告: " ^ sig_text n t ^ " は公開しません(外と受け渡せる型は、いまは Int だけです)");
+                    None
+                | Some arity -> Some (n, t, arity))
+          end)
+        defined
+    end
   in
   let used = Hashtbl.create 16 in
   Hashtbl.add used (modname ^ "_leaks") ();
-  List.concat
-       (List.mapi
-          (fun i (name, t) ->
-            let text = name ^ " : " ^ Types.show (Types.new_names ()) t in
-            if name = "main" then []
-            else
-              match int_arity t with
-              | None ->
-                  prerr_endline
-                    ("警告: " ^ text ^ " は公開しません(外と受け渡せる型は、いまは Int だけです)");
-                  []
-              | Some arity ->
-                  let rec pick base k =
-                    let c = if k = 1 then base else Printf.sprintf "%s%d" base k in
-                    if Hashtbl.mem used c then pick base (k + 1) else (Hashtbl.add used c (); c)
-                  in
-                  let cname = pick (modname ^ "_" ^ c_part i name) 1 in
-                  [ { Cgen.sara = name; cname; arity; sigtext = text } ])
-          sigs)
+  List.mapi
+    (fun i (name, t, arity) ->
+      let rec pick base k =
+        let c = if k = 1 then base else Printf.sprintf "%s%d" base k in
+        if Hashtbl.mem used c then pick base (k + 1) else (Hashtbl.add used c (); c)
+      in
+      let cname = pick (modname ^ "_" ^ c_part i name) 1 in
+      { Cgen.sara = name; cname; arity; sigtext = sig_text name t })
+    chosen
 
 (* ---- C の宣言(.h) ---- *)
 
