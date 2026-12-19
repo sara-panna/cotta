@@ -1,0 +1,4 @@
+(* 期待: コンパイルエラー: 4行目: helper は calc の中だけの定義です(calc の export に並んでいません) *)
+use calc;
+
+main := 21 -> helper;

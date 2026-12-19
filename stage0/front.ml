@@ -689,6 +689,8 @@ let program (toks : (token * int) array) : item list =
         match peek st, peek2 st with
         | NAME "use", NAME _ when not is_rec ->
             error (line st) "use は、ファイルの先頭(コードより前)にだけ書けます"
+        | NAME "export", NAME _ when not is_rec ->
+            error (line st) "export は、ファイルの先頭(コードより前)にだけ書けます"
         | NAME _, SYM ":" ->
             (* シグネチャは => で区切って、各部分が名前ひとつなら、その型として覚える(あとで型の検査に使う)。
                rec a : 型 and b : 型 と and でつなぐと、たがいに呼び合う組の宣言になる *)
@@ -932,6 +934,9 @@ let try_mark n =
 
 let question_mark n = String.length n > 1 && String.ends_with ~suffix:"?" n
 
+(* さらりのモジュールが export に並べなかった定義の名前と、そのモジュール(エラーの文面に使う) *)
+let private_names : (string, string) Hashtbl.t = Hashtbl.create 16
+
 let resolve_q scope e =
   let qcall, app, l = match e with QCall (a, l) -> (true, a, l) | a -> (false, a, 0) in
   let rebuild h args = List.fold_left (fun f a -> Apply (f, a)) h args in
@@ -954,7 +959,10 @@ let resolve_q scope e =
         error l (h ^ " と " ^ h ^ "? の両方があるので、終わりの ? がどちらの印か決まりません")
       else if found scope h then
         error l ("終わりの ? は、問いの名前の印です。" ^ h ^ " は問いではありません(" ^ h ^ "? がありません)")
-      else error l (h ^ "? はまだ定義されていません")
+      else (
+        match Hashtbl.find_opt private_names (h ^ "?") with
+        | Some m -> error l (h ^ "? は " ^ m ^ " の中だけの定義です(" ^ m ^ " の export に並んでいません)")
+        | None -> error l (h ^ "? はまだ定義されていません"))
   | _ when qcall -> error l "終わりの ? は、問いの名前の呼び出し(x -> same y?)の後ろに書きます"
   | _ -> e
 
@@ -998,7 +1006,10 @@ and lower_t scope input line = function
       if not (Names.mem x scope) then
         if Names.mem x !waiting then
           error l (x ^ " は rec の組の仲間です。組の外からは、組の全員を定義するまで使えません")
-        else error l (x ^ " はまだ定義されていません");
+        else (
+          match Hashtbl.find_opt private_names x with
+          | Some m -> error l (x ^ " は " ^ m ^ " の中だけの定義です(" ^ m ^ " の export に並んでいません)")
+          | None -> error l (x ^ " はまだ定義されていません"));
       Var x
   | Lit c -> Const c
   | Box (true, body, l) ->
@@ -1468,21 +1479,49 @@ type lib = {
   tag : string;                          (* 付け替えた名前に使う札(std_list) *)
   text : string;                         (* use の行を空白にしたソース *)
   mutable renames : (string * string) list;   (* 隠されて付け替えた名前: (元, 新) *)
+  exports : (string * int) list;         (* 先頭の export に並べた名前と行。空なら全部を見せる *)
 }
 
 (* 最後に compile したプログラムが読んだ、さらりのファイル(--core の書き出しと、差分テストのデータに使う) *)
 let last_libs : lib list ref = ref []
 
+(* 最後に compile したプログラムの、先頭の export に並べた名前(sara2c --lib が公開するもの。空なら決まりなし) *)
+let last_exports : (string * int) list ref = ref []
+
+(* export に並べた名前が、そのファイルの定義にあること *)
+let check_exports (exports : (string * int) list) (defined : string list) =
+  List.iter
+    (fun (x, l) ->
+      if not (List.mem x defined) then error l ("export の " ^ x ^ " は、このファイルで定義されていません"))
+    exports
+
 let saralib_root () = match Sys.getenv_opt "SARALIB" with Some s when s <> "" -> Some s | _ -> None
 
-(* 先頭の use の文を読み取って、その字を空白にする(行の数は変えない)。
-   (モジュールの名前, 行) の列、残りのソース、core の印があったか *)
-let take_uses (src : string) : (string * int) list * string * bool =
+(* ファイルの先頭(コードより前)の印と文。use と export の文の字は空白にする(行の数は変えない) *)
+type head = {
+  uses : (string * int) list;     (* use するモジュールの名前と行 *)
+  exports : (string * int) list;  (* export に並べた名前と行(並べた順) *)
+  body : string;                  (* 残りのソース *)
+  is_core : bool;                 (* (*# core #*) の印があったか *)
+}
+
+let take_head (src : string) : head =
   let n = String.length src in
   let b = Bytes.of_string src in
-  let i = ref 0 and line = ref 1 and uses = ref [] and core = ref false and go = ref true in
+  let i = ref 0 and line = ref 1 and uses = ref [] and exports = ref [] and core = ref false and go = ref true in
   let starts s = let k = String.length s in !i + k <= n && String.sub src !i k = s in
+  let word w = starts w && !i + String.length w < n && (src.[!i + String.length w] = ' ' || src.[!i + String.length w] = '\t') in
   let is_name_char c = c = '.' || c = '_' || c = '\'' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || Char.code c >= 0x80 in
+  (* w の文の、; までの中身。文の字は空白にする *)
+  let statement w =
+    let l = !line and j0 = !i in
+    let semi = try String.index_from src !i ';' with Not_found -> error l (w ^ " の文が ; で終わっていません") in
+    let body = String.sub src (j0 + String.length w) (semi - j0 - String.length w) in
+    for k = j0 to semi do if Bytes.get b k <> '\n' then Bytes.set b k ' ' done;
+    String.iter (fun c -> if c = '\n' then incr line) body;
+    i := semi + 1;
+    (l, body)
+  in
   while !go && !i < n do
     let c = src.[!i] in
     if c = '\n' then (incr line; incr i)
@@ -1497,19 +1536,34 @@ let take_uses (src : string) : (string * int) list * string * bool =
         else (if src.[!i] = '\n' then incr line; incr i)
       done
     end
-    else if starts "use" && !i + 3 < n && (src.[!i + 3] = ' ' || src.[!i + 3] = '\t') then begin
-      let l = !line and j0 = !i in
-      let semi = try String.index_from src !i ';' with Not_found -> error l "use の文が ; で終わっていません" in
-      let m = String.trim (String.sub src (j0 + 3) (semi - j0 - 3)) in
+    else if word "use" then begin
+      let l, body = statement "use" in
+      let m = String.trim body in
       if m = "" || not (String.for_all is_name_char m) || String.contains m '\n' then
         error l "use の後には、モジュールの名前を 1 つ書きます(例: use core.types;)";
-      uses := (m, l) :: !uses;
-      for k = j0 to semi do if Bytes.get b k <> '\n' then Bytes.set b k ' ' done;
-      i := semi + 1
+      uses := (m, l) :: !uses
+    end
+    else if word "export" then begin
+      (* export sumTo, loop; 名前は定義の名前そのまま(問いの ? も付ける)。何行に分けてもよい *)
+      let l, body = statement "export" in
+      let names = List.map String.trim (String.split_on_char ',' body) in
+      List.iter
+        (fun x ->
+          if x = "" || not (String.for_all (fun c -> is_name_char c || c = '?') x) || String.contains x '.' then
+            error l "export の後には、公開する定義の名前を , で区切って並べます(例: export sumTo, loop;)";
+          if List.mem_assoc x !exports then error l ("export に " ^ x ^ " が 2 回あります");
+          exports := (x, l) :: !exports)
+        names
     end
     else go := false
   done;
-  (List.rev !uses, Bytes.to_string b, !core)
+  { uses = List.rev !uses; exports = List.rev !exports; body = Bytes.to_string b; is_core = !core }
+
+(* 先頭の use の文を読み取って、その字を空白にする(export の文も空白にする)。
+   (モジュールの名前, 行) の列、残りのソース、core の印があったか *)
+let take_uses (src : string) : (string * int) list * string * bool =
+  let h = take_head src in
+  (h.uses, h.body, h.is_core)
 
 let read_text path = In_channel.with_open_bin path In_channel.input_all
 
@@ -1544,15 +1598,15 @@ let collect_libs ~(core : bool) (uses : (string * int) list) : lib list =
         else begin
           doing := rel :: !doing;
           let raw = read_text (Filename.concat root rel) in
-          let us, text, _ =
-            try take_uses raw with Compile_error m -> raise (Compile_error ("さらりの " ^ rel ^ " の " ^ m))
+          let { uses = us; exports; body = text; _ } =
+            try take_head raw with Compile_error m -> raise (Compile_error ("さらりの " ^ rel ^ " の " ^ m))
           in
           List.iter (fun u ->
               let r = try resolve_use root u with Compile_error m -> raise (Compile_error ("さらりの " ^ rel ^ " の " ^ m)) in
               visit r) us;
           doing := List.tl !doing;
           seen := rel :: !seen;
-          out := { rel; tag = tag_of rel; text; renames = [] } :: !out
+          out := { rel; tag = tag_of rel; text; renames = []; exports } :: !out
         end
       in
       (if not core then
@@ -1616,9 +1670,11 @@ let compile ?(check = true) ?(core_check = true) ?(pending_ok = false) (src : st
     List.concat_map (fun (g : Core.group) -> List.map (fun (d : Core.def) -> (d.name, d.value)) g.defs) std_sugar;
   Prelude.limit := max_int;
   (* さらり: 先頭の use と、暗黙の std *)
-  let uses, src, is_core = take_uses src in
+  let { uses; exports = user_exports; body = src; is_core } = take_head src in
+  Hashtbl.reset private_names;
   let libs = collect_libs ~core:is_core uses in
   last_libs := libs;
+  last_exports := user_exports;
   let in_lib (lb : lib) f = try f () with Compile_error m -> raise (Compile_error ("さらりの " ^ lb.rel ^ " の " ^ m)) in
   (* 先に全部を読む(type の宣言は読んだ時点で登録される。さらりの型が先、利用者の型が後) *)
   let lib_items = List.map (fun lb -> core_file := false; (lb, in_lib lb (fun () -> program (lex lb.text)))) libs in
@@ -1653,8 +1709,24 @@ let compile ?(check = true) ?(core_check = true) ?(pending_ok = false) (src : st
       Prelude.limit := max_int;
       scope := sc;
       List.iter (fun n -> Hashtbl.replace owner n lb) (defined_names its);
-      lib_groups := !lib_groups @ defs)
+      lib_groups := !lib_groups @ defs;
+      (* export があれば、並べなかった定義は、このモジュールの中だけのものにする(外からは見えない名前に付け替える) *)
+      if lb.exports <> [] then begin
+        in_lib lb (fun () -> check_exports lb.exports (defined_names its));
+        let hidden = List.filter (fun x -> not (List.mem_assoc x lb.exports)) (defined_names its) in
+        hide hidden;
+        (* use で書く名前にもどす(calc/calc.sara は calc、a/b.sara は a.b) *)
+        let parts = String.split_on_char '/' (Filename.remove_extension lb.rel) in
+        let parts =
+          match List.rev parts with
+          | x :: y :: rest when x = y -> List.rev (y :: rest)
+          | _ -> parts
+        in
+        let m = String.concat "." parts in
+        List.iter (fun x -> Hashtbl.replace private_names x m) hidden
+      end)
     lib_items;
+  check_exports user_exports (defined_names items);
   hide (defined_names items);
   let mine = defined_names items in
   let seen_sigs =

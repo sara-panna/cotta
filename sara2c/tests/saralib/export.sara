@@ -1,0 +1,8 @@
+(* 出力: main = (42 | 9 | 50 | Up 3) *)
+use calc;
+
+(* calc が export に並べた double と triple と small? は使え、並べなかった helper は calc の中だけのもの。
+   同じ名前の helper をこちらで定義してもぶつからない(calc の double は、calc の helper を使ったまま) *)
+helper : Int => Int;
+helper := _ -> _ * 10;
+main := (21 -> double | 3 -> triple | 5 -> helper | 3 -> small?);

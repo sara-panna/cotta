@@ -1,0 +1,5 @@
+(* 期待: コンパイルエラー: 4行目: export は、ファイルの先頭(コードより前)にだけ書けます *)
+double : Int => Int;
+double := _ -> _ + _;
+export double;
+main := 3 -> double;

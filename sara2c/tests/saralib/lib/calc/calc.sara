@@ -1,0 +1,10 @@
+(* export のある、さらりのモジュール。double? と triple だけを見せ、helper はこの中だけで使う *)
+export double, triple, small?;
+helper : Int => Int;
+helper := _ -> _ + _;
+double : Int => Int;
+double := _ -> helper;
+triple : Int => Int;
+triple := _ -> (_ -> helper) + _;
+small? : Int => u'Int +| d'Int;
+small? := _ -> (_ < 10)?;
