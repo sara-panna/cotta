@@ -21,11 +21,10 @@ let str s =
   Buffer.contents b
 
 let int n =
-  if Int64.compare n 0L >= 0 then Int64.to_string n
-  else if Int64.equal n Int64.min_int then "(0 - 9223372036854775807 - 1)"
-  else "(0 - " ^ Int64.to_string (Int64.neg n) ^ ")"
+  if Bigint.sign n >= 0 then Bigint.to_string n
+  else "(0 - " ^ Bigint.to_string (Bigint.neg n) ^ ")"
 
-let num n = int (Int64.of_int n)
+let num n = int (Bigint.of_int n)
 let list xs = "<" ^ String.concat ", " xs ^ ">"
 let tup xs = "(" ^ String.concat " | " xs ^ ")"
 let ctor t c arg = "(" ^ arg ^ " -> " ^ t ^ "." ^ c ^ ")"
@@ -82,7 +81,7 @@ let rec value = function
 and values xs =
   List.fold_right (fun x acc -> match value x, acc with Some v, Some l -> Some (v :: l) | _ -> None) xs (Some [])
 
-(* core.ml の失敗の文面を、Fault の値にする。対応しないもの(あふれなど)は None *)
+(* core.ml の失敗の文面を、Fault の値にする。対応しないものは None *)
 let fault msg =
   let after prefix =
     let n = String.length prefix in
@@ -91,7 +90,6 @@ let fault msg =
   in
   match msg with
   | "0 で割りました" -> Some (bare "Fault" "DivByZero")
-  | "整数があふれました" -> Some (bare "Fault" "Overflow")
   | "スタックがあふれました" -> Some (bare "Fault" "StackOverflow")
   | "関数は比べられません" -> Some (bare "Fault" "CompareFunction")
   | "(:) の残りがリストではありません" -> Some (bare "Fault" "ConsNotList")

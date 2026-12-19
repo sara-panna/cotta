@@ -49,7 +49,14 @@ for f in sara2c/tests/lib/*.sara; do
     [ -n "$call" ] || continue
     # export はファイルの最後の文なので、main はその前に足す
     { grep -v '^export ' "$f"; printf '\nmain := %s;\n' "$call"; grep '^export ' "$f"; } >"$d/one.sara"
-    "$ISARA" "$d/one.sara" >>"$d/want" 2>&1
+    # sara の Int は上限がないが、境界はいまは 64 ビット。isara の答えが 64 ビットに収まらなければ、そのエラーを期待する
+    "$ISARA" "$d/one.sara" 2>&1 | awk '
+      /^main = -?[0-9]+$/ {
+        n = substr($0, 8); neg = (substr(n, 1, 1) == "-"); if (neg) n = substr(n, 2)
+        lim = neg ? "9223372036854775808" : "9223372036854775807"
+        if (length(n) > 19 || (length(n) == 19 && n > lim)) { print "実行時エラー: 結果の Int が 64 ビットに収まりません"; next }
+      }
+      { print }' >>"$d/want"
   done <"$calls"
   # Haskell の側。-fno-full-laziness と -O0 で、\() -> f 1 2 をスレッドごと、回ごとに、本当に呼び直させる
   {

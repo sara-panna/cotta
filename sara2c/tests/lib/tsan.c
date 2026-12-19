@@ -26,7 +26,7 @@ static void *work(void *arg) {
     CHECK(Basic_count(n, &r, err, sizeof err), n, nullptr);
     CHECK(Basic_sumTo(n, &r, err, sizeof err), n * (n + 1) / 2, nullptr);
     CHECK(Basic_divmod(n, 0, &r, err, sizeof err), 0, "0 で割りました");
-    CHECK(Basic_twice(INT64_MAX - n, &r, err, sizeof err), 0, "整数があふれました");
+    CHECK(Basic_twice(INT64_MAX - n, &r, err, sizeof err), 0, "結果の Int が 64 ビットに収まりません");
     CHECK(Basic_answer(&r, err, sizeof err), 42, nullptr);
     if (i % 30 == 0) {
       CHECK(Basic_count(10000 + n, &r, err, sizeof err), 10000 + n, nullptr);

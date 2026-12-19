@@ -346,9 +346,15 @@ let const g c =
   let key, base, init =
     match c with
     | Int n ->
-        ( "i" ^ Int64.to_string n,
-          (if Int64.compare n 0L < 0 then "int_neg" ^ Int64.to_string (Int64.neg n) else "int_" ^ Int64.to_string n),
-          fun name -> Printf.sprintf "%s = pn_const_int(%s);" name (c_int n) )
+        (* int64_t に入らない数は、10 進の文字列から起動時に大きな数を作る。名前は長くなりすぎないよう int_big *)
+        let digits = Bigint.to_string (if Bigint.sign n < 0 then Bigint.neg n else n) in
+        ( "i" ^ Bigint.to_string n,
+          (if String.length digits > 19 then "int_big"
+           else if Bigint.sign n < 0 then "int_neg" ^ digits else "int_" ^ digits),
+          fun name ->
+            match Bigint.to_int64_opt n with
+            | Some v -> Printf.sprintf "%s = pn_const_int(%s);" name (c_int v)
+            | None -> Printf.sprintf "%s = pn_const_big(%s);" name (c_string (Bigint.to_string n)) )
     | Char c ->
         let ascii_ok = (c >= Char.code 'a' && c <= Char.code 'z') || (c >= Char.code 'A' && c <= Char.code 'Z')
                        || (c >= Char.code '0' && c <= Char.code '9') in

@@ -21,7 +21,7 @@ type fpart = FText of string | FCode of string * int
 
 type token =
   | NAME of string
-  | NUM of int64
+  | NUM of Bigint.t
   | STR of string
   | CHR of int                     (* 'a' *)
   | FSTR of fpart list             (* f"…{式}…" *)
@@ -207,10 +207,10 @@ let lex ?(line0 = 1) (src : string) : (token * int) array =
       in
       if not (digits_ok base body) then
         error !line ("読めない数です: " ^ w ^ "(書ける形は 42、1_000_000、0xFF、0b1010、0o755。幅の接尾辞 42u8 はまだ読めません)");
-      (* OCaml の Int64.of_string は 0x の形で int64 の上限を超えると負に回り込むので、符号で確かめる *)
-      (match Int64.of_string_opt (if base = 10 then w else "0" ^ String.make 1 w.[1] ^ body) with
-       | Some v when Int64.compare v 0L >= 0 -> push (NUM v)
-       | _ -> error !line ("整数が大きすぎます: " ^ w));
+      (* Int には上限がない(2026-12-19)。どれだけ長い数字の列でも読める *)
+      (match Bigint.of_digits ~base (String.concat "" (String.split_on_char '_' body)) with
+       | Some v -> push (NUM v)
+       | None -> error !line ("読めない数です: " ^ w));
       i := !j
     end
     else if c = '\'' then begin
@@ -461,10 +461,10 @@ and atom st =
     if already then chain ();
     advance st;
     match peek st with
-    | NUM n when n >= 1L && n <= 1_000_000L ->
+    | NUM (Bigint.S n) when n >= 1 && n <= 1_000_000 ->
         advance st;
         if peek st = SYM "." then chain ();
-        Dot (e, Int64.to_int n)
+        Dot (e, n)
     | NUM _ -> error l "番号は 1 から始まります(.1 が 1 番目)"
     | _ -> error l ". の後には番号を書きます"
   end

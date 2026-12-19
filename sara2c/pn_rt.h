@@ -455,12 +455,293 @@ PN_HOT void pn_drop(pn_val v) {
 
 /* ---- 構築 ---- */
 
+/* ---- 大きな数 ----
+   Int には上限がない(2026-12-19)。即値に入らない Int は PN_INT の箱で、絶対値を 2^32 進の桁で持つ。
+   箱の n は桁の数、tag は負なら 1、桁は f の場所に下の桁から uint32_t で並べる(いちばん上の桁は 0 でない)。
+   箱になるのは即値に入らない数だけ(入るなら必ず即値)なので、同じ数はいつも同じ形になる。
+   GMP は使わない。stage0 の Bigint と同じ計算(あちらは 2^30 進) */
+PN_HOT uint32_t *pn_limbs(pn_val o) { return (uint32_t *)(void *)o->f; }
+
+PN_API pn_val pn_big_new(uint32_t n) {
+  pn_val o = pn_alloc(PN_INT, (size_t)n * sizeof(uint32_t));
+  o->n = n;
+  memset(pn_limbs(o), 0, (size_t)n * sizeof(uint32_t));
+  return o;
+}
+
+/* 計算の途中で、即値も箱も同じ形で読むための見方。d は buf を指すことがあるので、写さずに使う */
+typedef struct {
+  bool neg;
+  uint32_t n;
+  const uint32_t *d;
+  uint32_t buf[2];
+} pn_bv;
+
+PN_API void pn_bv_of(pn_bv *v, pn_val x) {
+  if (pn_is_imm(x)) {
+    int64_t i = (int64_t)((intptr_t)(uintptr_t)x >> 2);
+    uint64_t m = i < 0 ? -(uint64_t)i : (uint64_t)i;
+    v->neg = i < 0;
+    v->buf[0] = (uint32_t)m;
+    v->buf[1] = (uint32_t)(m >> 32);
+    v->n = v->buf[1] != 0 ? 2 : (v->buf[0] != 0 ? 1 : 0);
+    v->d = v->buf;
+  } else {
+    v->neg = x->tag != 0;
+    v->n = x->n;
+    v->d = pn_limbs(x);
+  }
+}
+
+/* 作った箱を、いちばん短い書き方にする: 上の 0 の桁を落とし、即値に入るなら即値にして箱を捨てる */
+PN_API pn_val pn_big_norm(pn_val o, bool neg) {
+  uint32_t *d = pn_limbs(o);
+  uint32_t n = o->n;
+  while (n > 0 && d[n - 1] == 0) n--;
+  o->n = n;
+  o->tag = (n != 0 && neg) ? 1 : 0;
+  if (n <= 2) {
+    uint64_t m = n == 0 ? 0 : (n == 1 ? d[0] : ((uint64_t)d[1] << 32 | d[0]));
+    if (!neg && m <= (uint64_t)PN_IMM_MAX) { pn_drop(o); return pn_imm((int64_t)m, PN_IMM_INT); }
+    if (neg && m <= (uint64_t)PN_IMM_MAX + 1) { pn_drop(o); return pn_imm(-(int64_t)(m - 1) - 1, PN_IMM_INT); }
+  }
+  return o;
+}
+
 /* Int は、ポインタに入るなら即値(確保しない)。入らないときだけ箱に入れる */
 PN_HOT pn_val pn_int(int64_t i) {
   if (i >= PN_IMM_MIN && i <= PN_IMM_MAX) return pn_imm(i, PN_IMM_INT);
-  pn_val o = pn_alloc(PN_INT, 0);
-  o->u.i = i;
+  uint64_t m = i < 0 ? -(uint64_t)i : (uint64_t)i;
+  pn_val o = pn_big_new(2);
+  pn_limbs(o)[0] = (uint32_t)m;
+  pn_limbs(o)[1] = (uint32_t)(m >> 32);
+  return pn_big_norm(o, i < 0);
+}
+
+/* Int を int64_t に。入らなければ false */
+PN_API bool pn_int64_of(pn_val v, int64_t *out) {
+  if (pn_is_imm(v)) { *out = (int64_t)((intptr_t)(uintptr_t)v >> 2); return true; }
+  if (v->n > 2) return false;
+  uint64_t m = v->n == 1 ? pn_limbs(v)[0] : ((uint64_t)pn_limbs(v)[1] << 32 | pn_limbs(v)[0]);
+  if (v->tag == 0) { if (m > (uint64_t)INT64_MAX) return false; *out = (int64_t)m; }
+  else { if (m > (uint64_t)INT64_MAX + 1) return false; *out = -(int64_t)(m - 1) - 1; }
+  return true;
+}
+
+PN_API int pn_mag_cmp(const pn_bv *a, const pn_bv *b) {
+  if (a->n != b->n) return a->n < b->n ? -1 : 1;
+  for (uint32_t i = a->n; i-- > 0;)
+    if (a->d[i] != b->d[i]) return a->d[i] < b->d[i] ? -1 : 1;
+  return 0;
+}
+
+/* 符号つきで比べる */
+PN_API int pn_big_cmp(const pn_bv *a, const pn_bv *b) {
+  bool az = a->n == 0, bz = b->n == 0;
+  int sa = az ? 0 : (a->neg ? -1 : 1), sb = bz ? 0 : (b->neg ? -1 : 1);
+  if (sa != sb) return sa < sb ? -1 : 1;
+  int c = pn_mag_cmp(a, b);
+  return sa < 0 ? -c : c;
+}
+
+/* |a| + |b| */
+PN_API pn_val pn_mag_add(const pn_bv *a, const pn_bv *b) {
+  if (a->n < b->n) { const pn_bv *t = a; a = b; b = t; }
+  pn_val o = pn_big_new(a->n + 1);
+  uint32_t *r = pn_limbs(o);
+  uint64_t c = 0;
+  for (uint32_t i = 0; i < a->n; i++) {
+    c += (uint64_t)a->d[i] + (i < b->n ? b->d[i] : 0);
+    r[i] = (uint32_t)c;
+    c >>= 32;
+  }
+  r[a->n] = (uint32_t)c;
   return o;
+}
+
+/* |a| - |b|(|a| >= |b|) */
+PN_API pn_val pn_mag_sub(const pn_bv *a, const pn_bv *b) {
+  pn_val o = pn_big_new(a->n);
+  uint32_t *r = pn_limbs(o);
+  uint64_t borrow = 0;
+  for (uint32_t i = 0; i < a->n; i++) {
+    uint64_t t = (uint64_t)a->d[i] - (i < b->n ? b->d[i] : 0) - borrow;
+    r[i] = (uint32_t)t;
+    borrow = (t >> 32) & 1;
+  }
+  return o;
+}
+
+/* a ± b(sub なら b の符号を逆にして足す) */
+PN_API pn_val pn_big_addsub(const pn_bv *a, const pn_bv *b, bool sub) {
+  bool bneg = b->neg != sub;
+  if (a->neg == bneg) return pn_big_norm(pn_mag_add(a, b), a->neg);
+  if (pn_mag_cmp(a, b) >= 0) return pn_big_norm(pn_mag_sub(a, b), a->neg);
+  return pn_big_norm(pn_mag_sub(b, a), bneg);
+}
+
+PN_API pn_val pn_big_mul(const pn_bv *a, const pn_bv *b) {
+  if (a->n == 0 || b->n == 0) return pn_int(0);
+  pn_val o = pn_big_new(a->n + b->n);
+  uint32_t *r = pn_limbs(o);
+  for (uint32_t i = 0; i < a->n; i++) {
+    uint64_t c = 0;
+    for (uint32_t j = 0; j < b->n; j++) {
+      c += (uint64_t)a->d[i] * b->d[j] + r[i + j];
+      r[i + j] = (uint32_t)c;
+      c >>= 32;
+    }
+    r[i + b->n] = (uint32_t)c;
+  }
+  return pn_big_norm(o, a->neg != b->neg);
+}
+
+/* 絶対値どうしの割り算(Knuth の算法 D。Hacker's Delight の divmnu と同じ形)。
+   b は 0 でない。商と余りの箱(どちらも正、まだ短くしていない)を返す */
+PN_API void pn_mag_divmod(const pn_bv *a, const pn_bv *b, pn_val *qo, pn_val *ro) {
+  uint32_t m = a->n, n = b->n;
+  if (pn_mag_cmp(a, b) < 0) {
+    *qo = pn_big_new(0);
+    *ro = pn_big_new(m);
+    memcpy(pn_limbs(*ro), a->d, (size_t)m * sizeof(uint32_t));
+    return;
+  }
+  pn_val q = pn_big_new(m - n + 1), r = pn_big_new(n);
+  uint32_t *qd = pn_limbs(q), *rd = pn_limbs(r);
+  if (n == 1) {
+    uint64_t k = 0;
+    for (uint32_t j = m; j-- > 0;) {
+      uint64_t t = k << 32 | a->d[j];
+      qd[j] = (uint32_t)(t / b->d[0]);
+      k = t % b->d[0];
+    }
+    rd[0] = (uint32_t)k;
+    *qo = q; *ro = r;
+    return;
+  }
+  /* 割る数のいちばん上の桁の最上位ビットが立つまで、両方を左へずらす */
+  int s = __builtin_clz(b->d[n - 1]);
+  pn_val vo = pn_big_new(n), uo = pn_big_new(m + 1);
+  uint32_t *vn = pn_limbs(vo), *un = pn_limbs(uo);
+  for (uint32_t i = n - 1; i > 0; i--) vn[i] = (b->d[i] << s) | (s ? b->d[i - 1] >> (32 - s) : 0);
+  vn[0] = b->d[0] << s;
+  un[m] = s ? a->d[m - 1] >> (32 - s) : 0;
+  for (uint32_t i = m - 1; i > 0; i--) un[i] = (a->d[i] << s) | (s ? a->d[i - 1] >> (32 - s) : 0);
+  un[0] = a->d[0] << s;
+  const uint64_t B = (uint64_t)1 << 32;
+  for (uint32_t j = m - n + 1; j-- > 0;) {
+    uint64_t num = (uint64_t)un[j + n] << 32 | un[j + n - 1];
+    uint64_t qhat = num / vn[n - 1], rhat = num % vn[n - 1];
+    while (qhat >= B || qhat * vn[n - 2] > (rhat << 32 | un[j + n - 2])) {
+      qhat--;
+      rhat += vn[n - 1];
+      if (rhat >= B) break;
+    }
+    int64_t k = 0, t;
+    for (uint32_t i = 0; i < n; i++) {
+      uint64_t p = qhat * vn[i];
+      t = (int64_t)un[i + j] - k - (int64_t)(p & 0xFFFFFFFFu);
+      un[i + j] = (uint32_t)t;
+      k = (int64_t)(p >> 32) - (t >> 32);
+    }
+    t = (int64_t)un[j + n] - k;
+    un[j + n] = (uint32_t)t;
+    if (t < 0) { /* 引きすぎた。1 つ減らして足し戻す */
+      qhat--;
+      uint64_t c = 0;
+      for (uint32_t i = 0; i < n; i++) {
+        c += (uint64_t)un[i + j] + vn[i];
+        un[i + j] = (uint32_t)c;
+        c >>= 32;
+      }
+      un[j + n] += (uint32_t)c;
+    }
+    qd[j] = (uint32_t)qhat;
+  }
+  for (uint32_t i = 0; i < n; i++) rd[i] = (un[i] >> s) | (s ? un[i + 1] << (32 - s) : 0);
+  pn_drop(vo);
+  pn_drop(uo);
+  *qo = q; *ro = r;
+}
+
+/* ユークリッドの割り算(余りはいつも 0 以上)。want_q なら商、でなければ余り。b は 0 でない */
+PN_API pn_val pn_big_divmod(const pn_bv *a, const pn_bv *b, bool want_q) {
+  pn_val q, r;
+  pn_mag_divmod(a, b, &q, &r);
+  bool rzero = true;
+  for (uint32_t i = 0; i < r->n; i++) if (pn_limbs(r)[i] != 0) { rzero = false; break; }
+  if (!a->neg || rzero) {
+    /* 切り捨ての答えがそのままユークリッドの答え */
+    if (want_q) { pn_drop(r); return pn_big_norm(q, a->neg != b->neg); }
+    pn_drop(q);
+    return pn_big_norm(r, false);
+  }
+  /* a が負で余りがある: 余りは |b| - r、商は(b > 0 なら)-(q + 1)、(b < 0 なら)q + 1 */
+  if (want_q) {
+    pn_drop(r);
+    pn_bv qv, one;
+    pn_bv_of(&qv, q);
+    pn_bv_of(&one, pn_imm(1, PN_IMM_INT));
+    pn_val q1 = pn_mag_add(&qv, &one);
+    pn_drop(q);
+    return pn_big_norm(q1, !b->neg);
+  }
+  pn_drop(q);
+  pn_bv rv;
+  pn_bv_of(&rv, r);
+  rv.neg = false;
+  pn_val m = pn_mag_sub(b, &rv);
+  pn_drop(r);
+  return pn_big_norm(m, false);
+}
+
+/* 10 進の文字列にする。buf は呼ぶ側で free する */
+PN_API char *pn_big_str(pn_val v) {
+  uint32_t n = v->n;
+  size_t cap = (size_t)n * 10 + 3;
+  char *out = malloc(cap);
+  if (out == nullptr) pn_fail("メモリが足りません");
+  uint32_t *t = malloc((size_t)n * sizeof(uint32_t));
+  if (t == nullptr) { free(out); pn_fail("メモリが足りません"); }
+  memcpy(t, pn_limbs(v), (size_t)n * sizeof(uint32_t));
+  char *p = out + cap - 1;
+  *p = '\0';
+  while (n > 0) {
+    uint64_t k = 0;
+    for (uint32_t j = n; j-- > 0;) {
+      uint64_t x = k << 32 | t[j];
+      t[j] = (uint32_t)(x / 1000000000u);
+      k = x % 1000000000u;
+    }
+    while (n > 0 && t[n - 1] == 0) n--;
+    for (int i = 0; i < 9 && (n > 0 || k != 0); i++) { *--p = (char)('0' + k % 10); k /= 10; }
+  }
+  if (v->tag) *--p = '-';
+  free(t);
+  memmove(out, p, strlen(p) + 1);
+  return out;
+}
+
+/* 10 進の数字の列(先頭に - があってもよい)から、不滅の Int を作る。int64_t に入らない定数のため */
+PN_API pn_val pn_const_big(const char *s) {
+  bool neg = *s == '-';
+  if (neg) s++;
+  size_t len = strlen(s);
+  pn_val o = pn_big_new((uint32_t)(len / 9 + 2));
+  uint32_t *d = pn_limbs(o);
+  uint32_t used = 0;
+  for (size_t i = 0; i < len;) {
+    uint32_t chunk = 0, mul = 1;
+    for (int k = 0; k < 9 && i < len; k++, i++) { chunk = chunk * 10 + (uint32_t)(s[i] - '0'); mul *= 10; }
+    uint64_t c = chunk;
+    for (uint32_t j = 0; j < used; j++) {
+      c += (uint64_t)d[j] * mul;
+      d[j] = (uint32_t)c;
+      c >>= 32;
+    }
+    if (c != 0) d[used++] = (uint32_t)c;
+  }
+  return pn_immortal(pn_big_norm(o, neg));
 }
 
 /* Char はいつも即値(スカラ値は 21 ビット) */
@@ -1390,27 +1671,49 @@ PN_API void pn_par_start(size_t stack) {
   exit(1);
 }
 
-#define PN_ARITH(NAME, OPNAME, BODY)                                  \
+/* 算術。どちらも即値なら int64_t で計算し、あふれたら(またはどちらかが大きな数なら)大きな数で計算する。
+   Int には上限がないので、あふれで止まることはない(2026-12-19)。0 で割ったときだけ止まる */
+enum pn_arith_op { PN_OP_ADD, PN_OP_SUB, PN_OP_MUL, PN_OP_DIV, PN_OP_MOD };
+
+[[gnu::noinline]] PN_API pn_val pn_arith_big(enum pn_arith_op op, pn_val a, pn_val b) {
+  pn_bv x, y;
+  pn_bv_of(&x, a);
+  pn_bv_of(&y, b);
+  pn_val r;
+  switch (op) {
+    case PN_OP_ADD: r = pn_big_addsub(&x, &y, false); break;
+    case PN_OP_SUB: r = pn_big_addsub(&x, &y, true); break;
+    case PN_OP_MUL: r = pn_big_mul(&x, &y); break;
+    default:
+      if (y.n == 0) pn_fail("0 で割りました");
+      r = pn_big_divmod(&x, &y, op == PN_OP_DIV);
+      break;
+  }
+  pn_drop(a);
+  pn_drop(b);
+  return r;
+}
+
+#define PN_ARITH(NAME, OPNAME, OP, BODY)                              \
   PN_API pn_val NAME(pn_val a, pn_val b) {                            \
     if (pn_kind_of(a) != PN_INT || pn_kind_of(b) != PN_INT)           \
       pn_arg_error(OPNAME);                                           \
+    if (!pn_both_int_imm(a, b)) return pn_arith_big(OP, a, b);        \
     int64_t x = pn_ival(a), y = pn_ival(b), r = 0;                    \
     BODY                                                              \
-    pn_drop(a);                                                       \
-    pn_drop(b);                                                       \
     return pn_int(r);                                                 \
   }
-
-PN_ARITH(pn_add_any, "add", if (ckd_add(&r, x, y)) pn_fail("整数があふれました");)
-PN_ARITH(pn_sub_any, "sub", if (ckd_sub(&r, x, y)) pn_fail("整数があふれました");)
 
 /* a と b がどちらも Int の即値か */
 PN_HOT bool pn_both_int_imm(pn_val a, pn_val b) {
   return ((((uintptr_t)a ^ PN_IMM_INT) | ((uintptr_t)b ^ PN_IMM_INT)) & PN_IMM_MASK) == 0;
 }
 
+PN_ARITH(pn_add_any, "add", PN_OP_ADD, if (ckd_add(&r, x, y)) return pn_arith_big(PN_OP_ADD, a, b);)
+PN_ARITH(pn_sub_any, "sub", PN_OP_SUB, if (ckd_sub(&r, x, y)) return pn_arith_big(PN_OP_SUB, a, b);)
+
 /* 即値どうしの足し算と引き算は、印の付いたまま計算する((x<<2|1) + (y<<2|1) - 1 = (x+y)<<2|1)。
-   印の付いた形であふれなければ、答えも即値に入る。あふれたら(即値の外。箱に入れるか、Int があふれる)、ふつうの道へ */
+   印の付いた形であふれなければ、答えも即値に入る。あふれたら(即値の外。大きな数の箱に入れる)、ふつうの道へ */
 PN_HOT pn_val pn_add(pn_val a, pn_val b) {
   intptr_t r;
   if (pn_both_int_imm(a, b) && !__builtin_add_overflow((intptr_t)a, (intptr_t)b - 1, &r)) return (pn_val)r;
@@ -1421,15 +1724,15 @@ PN_HOT pn_val pn_sub(pn_val a, pn_val b) {
   if (pn_both_int_imm(a, b) && !__builtin_sub_overflow((intptr_t)a, (intptr_t)b - 1, &r)) return (pn_val)r;
   return pn_sub_any(a, b);
 }
-PN_ARITH(pn_mul, "mul", if (ckd_mul(&r, x, y)) pn_fail("整数があふれました");)
-/* ユークリッドの割り算: x = y·q + r、0 <= r < |y|。余りはいつも 0 以上(数学の mod と同じ。stage0 と同じ) */
-PN_ARITH(pn_div, "div",
+PN_ARITH(pn_mul, "mul", PN_OP_MUL, if (ckd_mul(&r, x, y)) return pn_arith_big(PN_OP_MUL, a, b);)
+/* ユークリッドの割り算: x = y·q + r、0 <= r < |y|。余りはいつも 0 以上(数学の mod と同じ。stage0 と同じ)。
+   即値は int64_t の端に届かないので、INT64_MIN / -1 は起きない */
+PN_ARITH(pn_div, "div", PN_OP_DIV,
          if (y == 0) pn_fail("0 で割りました");
-         if (x == INT64_MIN && y == -1) pn_fail("整数があふれました");
          r = (y == -1) ? -x : x / y;
          int64_t m = (y == -1) ? 0 : x % y;
          if (m < 0) r = (y > 0) ? r - 1 : r + 1;)
-PN_ARITH(pn_mod, "mod",
+PN_ARITH(pn_mod, "mod", PN_OP_MOD,
          if (y == 0) pn_fail("0 で割りました");
          r = (y == -1) ? 0 : x % y;
          if (r < 0) r = (y > 0) ? r + y : r - y;)
@@ -1455,7 +1758,8 @@ PN_API bool pn_equal(pn_val a, pn_val b) {
     if (a->kind == PN_FUN || b->kind == PN_FUN) pn_fail("関数は比べられません");
     if (a->kind != b->kind) return false;
     switch (a->kind) {
-      case PN_INT: return a->u.i == b->u.i;
+      case PN_INT:
+        return a->tag == b->tag && a->n == b->n && memcmp(pn_limbs(a), pn_limbs(b), (size_t)a->n * sizeof(uint32_t)) == 0;
       case PN_CHAR: return a->u.i == b->u.i;
       case PN_STR: return pn_str_cmp(a, b) == 0;
       case PN_TUPLE:
@@ -1498,7 +1802,12 @@ PN_API bool pn_eq_b_any(pn_val a, pn_val b) {
 PN_API bool pn_lt_b_any(pn_val a, pn_val b) {
   bool r;
   enum pn_kind ka = pn_kind_of(a), kb = pn_kind_of(b);
-  if (ka == PN_INT && kb == PN_INT) r = pn_ival(a) < pn_ival(b);
+  if (ka == PN_INT && kb == PN_INT) {
+    pn_bv x, y;
+    pn_bv_of(&x, a);
+    pn_bv_of(&y, b);
+    r = pn_big_cmp(&x, &y) < 0;
+  }
   else if (ka == PN_STR && kb == PN_STR) r = pn_str_cmp(a, b) < 0;
   else pn_arg_error("lt");
   pn_drop(a);
@@ -1576,6 +1885,7 @@ PN_API pn_val pn_toStr(pn_val c) {
 /* 番号の Char。サロゲートと範囲の外は nullptr。所有権を受け取る */
 PN_API pn_val pn_from_code_point(pn_val n) {
   if (pn_kind_of(n) != PN_INT) pn_arg_error("fromCodePoint");
+  if (!pn_is_imm(n)) { pn_drop(n); return nullptr; } /* 大きな数は範囲の外 */
   int64_t v = pn_ival(n);
   pn_drop(n);
   if (v < 0 || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF)) return nullptr;
@@ -1617,7 +1927,9 @@ PN_API pn_val pn_uncons_scalar(pn_val s) {
 PN_API pn_val pn_slice_span(pn_val s, pn_val span) {
   if (pn_kind_of(s) != PN_STR || pn_kind_of(span) != PN_TUPLE || span->n != 2
       || pn_kind_of(span->f[0]) != PN_INT || pn_kind_of(span->f[1]) != PN_INT) pn_arg_error("sliceSpan");
-  int64_t a = pn_ival(span->f[0]), b = pn_ival(span->f[1]), n = s->n;
+  /* 大きな数の端は範囲の外。-1 にして、下の確かめで落とす */
+  int64_t a = pn_is_imm(span->f[0]) ? pn_ival(span->f[0]) : -1;
+  int64_t b = pn_is_imm(span->f[1]) ? pn_ival(span->f[1]) : -1, n = s->n;
   const unsigned char *p = (const unsigned char *)pn_str_data(s);
   pn_val r = nullptr;
   if (0 <= a && a <= b && b <= n && (a == n || (p[a] & 0xC0) != 0x80) && (b == n || (p[b] & 0xC0) != 0x80)) {
@@ -1675,7 +1987,10 @@ PN_API void pn_show_str(FILE *o, pn_val v) {
 
 PN_API void pn_show(FILE *o, pn_val v) {
   switch (pn_kind_of(v)) {
-    case PN_INT: fprintf(o, "%" PRId64, pn_ival(v)); break;
+    case PN_INT:
+      if (pn_is_imm(v)) fprintf(o, "%" PRId64, pn_ival(v));
+      else { char *s = pn_big_str(v); fputs(s, o); free(s); }
+      break;
     case PN_CHAR: pn_show_char(o, pn_ival(v)); break;
     case PN_STR: pn_show_str(o, v); break;
     case PN_FUN: fputs("<関数>", o); break;
@@ -1895,7 +2210,8 @@ PN_API void pn_lib_leave(void) {
 /* 結果の Int を取り出す(所有権を受け取る) */
 PN_API int64_t pn_lib_int(pn_val v) {
   if (pn_kind_of(v) != PN_INT) pn_fail("結果が Int ではありません");
-  int64_t i = pn_ival(v);
+  int64_t i;
+  if (!pn_int64_of(v, &i)) pn_fail("結果の Int が 64 ビットに収まりません");
   pn_drop(v);
   return i;
 }

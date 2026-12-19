@@ -44,8 +44,11 @@ let rec occurs r t =
 
 exception Mismatch of ty * ty
 
-(* 数の型は、リテラルの幅が期待型で決まるので、たがいに合うものとして通す *)
-let numeric = [ "Int"; "Float"; "Num"; "Byte"; "I8"; "I16"; "I32"; "I64"; "U8"; "U16"; "U32"; "U64" ]
+(* 数の型は、リテラルの幅が期待型で決まるので、たがいに合うものとして通す。
+   幅の名前は Int8〜Int64 と UInt8〜UInt64(Byte は UInt8 の別名。2026-12-19)。
+   stage0 は幅を決めた整数の計算をまだ持たず、どれも Int(上限なし)として動く *)
+let numeric =
+  [ "Int"; "Float"; "Num"; "Byte"; "Int8"; "Int16"; "Int32"; "Int64"; "UInt8"; "UInt16"; "UInt32"; "UInt64" ]
 
 let rec unify a b =
   let a = prune a and b = prune b in
