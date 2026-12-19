@@ -91,10 +91,12 @@ struct pn_obj {
   enum pn_kind kind;
   uint8_t tag;   /* PN_INJECT: タグ(その和の中の位置) */
   uint8_t sum;   /* PN_INJECT: 和の番号。構成子の正体は(和の番号, タグ)。分岐でも確かめる */
+  uint8_t cls;   /* 確保の大きさの組(下の「置き場」)。PN_POOL_NONE なら malloc / free だけ */
   uint32_t n;    /* PN_TUPLE / PN_INJECT / PN_FUN: f の個数。PN_STR: バイト数。PN_LIST: 長さ。PN_BUF: 容量 */
   union {
     int64_t i;   /* PN_INT。PN_CHAR: Unicode のスカラ値。PN_LIST: 配列の中の始まり。PN_BUF: 持っている要素の始まり(lo) */
     pn_fn fn;    /* PN_FUN */
+    pn_obj *next; /* 置き場で、次の空き */
   } u;
   pn_val f[];    /* PN_STR では UTF-8 のバイト列(NUL 終端)として使う */
 };
@@ -193,14 +195,47 @@ PN_API void pn_raw_free(pn_val o) {
   if (h->next != nullptr) h->next->prev = h->prev;
   free(h);
 }
-#else
-#  define pn_raw_alloc malloc
-#  define pn_raw_free free
+#endif
+
+/* ---- 置き場 ----
+   小さい値(ヘッダーのあとが 8 バイト × PN_POOL_SLOTS まで)は、大きさの組ごとに、解放したものを取っておいて使い回す。
+   組の番号は、ヘッダーのあとのバイト数を 8 で切り上げたもの(和の構成子は 1、2 つの組は 2)。
+   malloc / free を呼ぶ回数が減る。取っておくのは組ごとに PN_POOL_KEEP 個までで、それより多いと free する。
+   置き場はスレッドごと(PN_TLS)。
+   ライブラリ(PN_LIB)では使わない: エラーのとき、その呼び出しで確保した値を見出しの列でたどって全部解放するため。
+   PN_STATS の allocs / frees は、使い回しても 1 回ずつ数える(値を作った回数と捨てた回数)。 */
+enum : uint8_t { PN_POOL_SLOTS = 4, PN_POOL_NONE = UINT8_MAX };
+enum : uint32_t { PN_POOL_KEEP = 1u << 16 };
+#ifndef PN_LIB
+static PN_TLS pn_obj *pn_pool[PN_POOL_SLOTS + 1];
+static PN_TLS uint32_t pn_pool_len[PN_POOL_SLOTS + 1];
 #endif
 
 PN_API pn_val pn_alloc(enum pn_kind kind, size_t extra) {
-  pn_val o = pn_raw_alloc(sizeof(pn_obj) + extra);
+  pn_val o;
+#ifdef PN_LIB
+  o = pn_raw_alloc(sizeof(pn_obj) + extra);
   if (o == nullptr) pn_fail("メモリが足りません");
+  o->cls = PN_POOL_NONE;
+#else
+  size_t words = (extra + sizeof(pn_val) - 1) / sizeof(pn_val);
+  if (words <= PN_POOL_SLOTS) {
+    uint8_t cls = (uint8_t)words;
+    o = pn_pool[cls];
+    if (o != nullptr) {
+      pn_pool[cls] = o->u.next;
+      pn_pool_len[cls]--;
+    } else {
+      o = malloc(sizeof(pn_obj) + words * sizeof(pn_val));
+      if (o == nullptr) pn_fail("メモリが足りません");
+    }
+    o->cls = cls;
+  } else {
+    o = malloc(sizeof(pn_obj) + extra);
+    if (o == nullptr) pn_fail("メモリが足りません");
+    o->cls = PN_POOL_NONE;
+  }
+#endif
   o->rc = 1;
   o->kind = kind;
   o->tag = 0;
@@ -256,7 +291,16 @@ PN_API void pn_free(pn_val v) {
         }
       }
     }
+#ifdef PN_LIB
     pn_raw_free(o);
+#else
+    uint8_t cls = o->cls;
+    if (cls != PN_POOL_NONE && pn_pool_len[cls] < PN_POOL_KEEP) {
+      o->u.next = pn_pool[cls];
+      pn_pool[cls] = o;
+      pn_pool_len[cls]++;
+    } else free(o);
+#endif
     pn_frees++;
   }
   if (stack != small) free(stack);
@@ -555,6 +599,7 @@ PN_API pn_val pn_direct_run(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
   cl.o.kind = PN_FUN;
   cl.o.tag = 0;
   cl.o.sum = 0;
+  cl.o.cls = PN_POOL_NONE;
   cl.o.n = nc;
   cl.o.u.fn = fn;
   for (uint32_t i = 0; i < nc; i++) cl.o.f[i] = caps[i];
@@ -926,6 +971,17 @@ PN_API void pn_init(void) {
 
 /* PN_STATS=1 で確保・解放・live を表示する(そのとき live が 0 でなければ終了コード 2) */
 PN_API int pn_finish(void) {
+#ifndef PN_LIB
+  /* 置き場に取っておいたものを返す(valgrind などで、残っているように見えないように) */
+  for (uint32_t c = 0; c <= PN_POOL_SLOTS; c++) {
+    while (pn_pool[c] != nullptr) {
+      pn_obj *o = pn_pool[c];
+      pn_pool[c] = o->u.next;
+      free(o);
+    }
+    pn_pool_len[c] = 0;
+  }
+#endif
   int64_t live = (int64_t)pn_allocs - (int64_t)pn_frees;
   if (getenv("PN_STATS") != nullptr)
     fprintf(stderr, "allocs=%" PRIu64 " frees=%" PRIu64 " live=%" PRId64 "\n",
