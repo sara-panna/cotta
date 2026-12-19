@@ -657,8 +657,26 @@ PN_API pn_val pn_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
     return pn_int(r);                                                 \
   }
 
-PN_ARITH(pn_add, "add", if (ckd_add(&r, x, y)) pn_fail("整数があふれました");)
-PN_ARITH(pn_sub, "sub", if (ckd_sub(&r, x, y)) pn_fail("整数があふれました");)
+PN_ARITH(pn_add_any, "add", if (ckd_add(&r, x, y)) pn_fail("整数があふれました");)
+PN_ARITH(pn_sub_any, "sub", if (ckd_sub(&r, x, y)) pn_fail("整数があふれました");)
+
+/* a と b がどちらも Int の即値か */
+PN_HOT bool pn_both_int_imm(pn_val a, pn_val b) {
+  return ((((uintptr_t)a ^ PN_IMM_INT) | ((uintptr_t)b ^ PN_IMM_INT)) & PN_IMM_MASK) == 0;
+}
+
+/* 即値どうしの足し算と引き算は、印の付いたまま計算する((x<<2|1) + (y<<2|1) - 1 = (x+y)<<2|1)。
+   印の付いた形であふれなければ、答えも即値に入る。あふれたら(即値の外。箱に入れるか、Int があふれる)、ふつうの道へ */
+PN_HOT pn_val pn_add(pn_val a, pn_val b) {
+  intptr_t r;
+  if (pn_both_int_imm(a, b) && !__builtin_add_overflow((intptr_t)a, (intptr_t)b - 1, &r)) return (pn_val)r;
+  return pn_add_any(a, b);
+}
+PN_HOT pn_val pn_sub(pn_val a, pn_val b) {
+  intptr_t r;
+  if (pn_both_int_imm(a, b) && !__builtin_sub_overflow((intptr_t)a, (intptr_t)b - 1, &r)) return (pn_val)r;
+  return pn_sub_any(a, b);
+}
 PN_ARITH(pn_mul, "mul", if (ckd_mul(&r, x, y)) pn_fail("整数があふれました");)
 /* ユークリッドの割り算: x = y·q + r、0 <= r < |y|。余りはいつも 0 以上(数学の mod と同じ。stage0 と同じ) */
 PN_ARITH(pn_div, "div",
@@ -725,14 +743,14 @@ PN_API bool pn_equal(pn_val a, pn_val b) {
 }
 
 /* a と b の所有権を受け取り、比較の結果を bool で返す */
-PN_API bool pn_eq_b(pn_val a, pn_val b) {
+PN_API bool pn_eq_b_any(pn_val a, pn_val b) {
   bool r = pn_equal(a, b);
   pn_drop(a);
   pn_drop(b);
   return r;
 }
 
-PN_API bool pn_lt_b(pn_val a, pn_val b) {
+PN_API bool pn_lt_b_any(pn_val a, pn_val b) {
   bool r;
   enum pn_kind ka = pn_kind_of(a), kb = pn_kind_of(b);
   if (ka == PN_INT && kb == PN_INT) r = pn_ival(a) < pn_ival(b);
@@ -741,6 +759,16 @@ PN_API bool pn_lt_b(pn_val a, pn_val b) {
   pn_drop(a);
   pn_drop(b);
   return r;
+}
+
+/* Int の即値どうしは、印の付いたまま比べられる(同じ印なので、大小も同じ)。即値は捨てなくてよい */
+PN_HOT bool pn_lt_b(pn_val a, pn_val b) {
+  if (pn_both_int_imm(a, b)) return (intptr_t)a < (intptr_t)b;
+  return pn_lt_b_any(a, b);
+}
+PN_HOT bool pn_eq_b(pn_val a, pn_val b) {
+  if (pn_both_int_imm(a, b)) return a == b;
+  return pn_eq_b_any(a, b);
 }
 
 
