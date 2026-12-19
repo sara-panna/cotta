@@ -12,20 +12,23 @@ static pn_val loop;
 static pn_val sumList;
 static pn_val main_value; /* main */
 
+/* ---- 直接呼ぶ関数の宣言 ---- */
+static pn_val loop_direct(pn_obj *, pn_val);
+
 /* ---- 関数 ---- */
 
-static pn_val loop_fn2(pn_obj *clo, pn_val n) {
+static pn_val loop_direct(pn_obj *clo, pn_val n) {
   pn_val acc = pn_take(clo, 0);
   if (pn_eq_b(pn_dup(n), int_0)) {
     pn_drop(n);
     return acc;
   }
   pn_val x = pn_sub(n, int_1);
-  return pn_tailcall(pn_apply(pn_dup(loop), pn_add(acc, int_2)), x);
+  return pn_tailcall_direct(loop_direct, 1, (pn_val[]){ pn_add(acc, int_2) }, x);
 }
 
 static pn_val loop_fn(pn_obj *, pn_val acc) {
-  return pn_closure(loop_fn2, 1, (pn_val[]){ acc });
+  return pn_closure(loop_direct, 1, (pn_val[]){ acc });
 }
 
 static pn_val sumList_fn(pn_obj *, pn_val in) {
@@ -49,7 +52,7 @@ static void sara_consts(void) {
 static void sara_init(void) {
   loop = pn_closure(loop_fn, 0, nullptr);
   sumList = pn_closure(sumList_fn, 0, nullptr);
-  pn_val tmp = pn_apply(pn_apply(pn_dup(loop), int_0), int_10);
+  pn_val tmp = pn_direct(loop_direct, 1, (pn_val[]){ int_0 }, int_10);
   main_value = pn_tuple(2, (pn_val[]){ tmp, pn_apply(pn_dup(sumList), pn_list(3, (pn_val[]){ int_1, int_2, int_3 })) });
 }
 
