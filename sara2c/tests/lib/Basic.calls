@@ -15,3 +15,5 @@ sumTo 100
 sumTo 100000
 greetLen 12345
 greetLen 0
+count 200000
+sumTo 300000

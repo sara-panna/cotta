@@ -7,7 +7,9 @@
 #     Haskell の側は isara と同じ形("main = …" か "実行時エラー: …")で書く。
 #   - 同じ呼び出しを Haskell の 8 つのスレッドから同時に繰り返しても、結果が変わらず、値が残らない(漏れが 0)こと。
 #   - gcc の ThreadSanitizer が使えれば、C から 8 つのスレッドで同時に呼んで、競合がないこと(lib/tsan.c)。
-#     ただし深い再帰のスタックあふれは入れない(TSan のほうが、深いところからの longjmp を扱えずに落ちる)。
+#     スタックを継ぎ足す深さ(呼んだ側のスタックを越える再帰)と、継ぎ足した上でのエラーも入れる。
+#   試験では、継ぎ足すスタックの合計(PN_STACK_MAX)を小さくして、あふれのエラーを速く返させる
+#   (Haskell は 64MiB。isara が数えきれる深さより十分大きい。TSan は 8MiB)。
 #   ghc がなければ Haskell の試験は飛ばす。GHC は GHC、CC は C コンパイラ(既定は gcc)。
 cd "$(dirname "$0")/../../.." || exit 2
 ISARA=_build/default/stage0/isara.exe
@@ -70,7 +72,7 @@ main = do
   M.mapM_ P.putStrLn want
   done <- C.newEmptyMVar
   M.forM_ [1 .. 8 :: P.Int] (\_ -> C.forkIO (do
-    bads <- M.forM [1 .. 50 :: P.Int] (\_ ->
+    bads <- M.forM [1 .. 20 :: P.Int] (\_ ->
       M.forM (P.zip calls want) (\(c, w) -> do
         let g = fmt (c ())
         _ <- X.evaluate (P.length g)
@@ -81,7 +83,7 @@ main = do
   IO.hPutStrLn IO.stderr ("parallel_bad=" P.++ P.show (P.sum bs) P.++ " leaks=" P.++ P.show leaks)
 EOF
   } >"$d/Main.hs"
-  if ! (cd "$d" && "$GHC" -O0 -fno-full-laziness -threaded -v0 -optc-std=c2x -optc-O2 Main.hs "${m}_sara.c" -o main) >"$d/ghc.err" 2>&1; then
+  if ! (cd "$d" && "$GHC" -O0 -fno-full-laziness -threaded -v0 -optc-std=c2x -optc-O2 '-optc-DPN_STACK_MAX=((size_t)64<<20)' Main.hs "${m}_sara.c" -o main) >"$d/ghc.err" 2>&1; then
     bad=$((bad+1)); echo "FAIL [lib haskell] $m: ghc が失敗"; head -10 "$d/ghc.err"; continue
   fi
   "$d/main" +RTS -N4 >"$d/got" 2>"$d/stat"; code=$?
@@ -95,7 +97,7 @@ done
 # C から 8 つのスレッドで同時に呼ぶ(ThreadSanitizer)。Basic を使う
 d=$TMP/tsan; mkdir -p "$d"
 if "$S2C" --lib sara2c/tests/lib/Basic.sara -o "$d/Basic" 2>/dev/null \
-   && "$CC" -std=c2x -O1 -g -fsanitize=thread -I"$d" "$d/Basic_sara.c" sara2c/tests/lib/tsan.c -o "$d/t" 2>"$d/cc.err"; then
+   && "$CC" -std=c2x -O1 -g -fsanitize=thread '-DPN_STACK_MAX=((size_t)8<<20)' -I"$d" "$d/Basic_sara.c" sara2c/tests/lib/tsan.c -o "$d/t" 2>"$d/cc.err"; then
   if TSAN_OPTIONS="halt_on_error=1 exitcode=66" "$d/t" >"$d/out" 2>&1 && [ "$(tail -1 "$d/out")" = "bad=0 leaks=0" ]; then
     ok=$((ok+1)); echo "ok   [lib tsan] Basic"
   else bad=$((bad+1)); echo "FAIL [lib tsan] Basic"; tail -20 "$d/out"; fi
