@@ -47,7 +47,8 @@ for f in sara2c/tests/lib/*.sara; do
   : >"$d/want"
   while IFS= read -r call; do
     [ -n "$call" ] || continue
-    { cat "$f"; printf '\nmain := %s;\n' "$call"; } >"$d/one.sara"
+    # export はファイルの最後の文なので、main はその前に足す
+    { grep -v '^export ' "$f"; printf '\nmain := %s;\n' "$call"; grep '^export ' "$f"; } >"$d/one.sara"
     "$ISARA" "$d/one.sara" >>"$d/want" 2>&1
   done <"$calls"
   # Haskell の側。-fno-full-laziness と -O0 で、\() -> f 1 2 をスレッドごと、回ごとに、本当に呼び直させる

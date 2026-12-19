@@ -1,8 +1,8 @@
-(* export があれば、並べた定義だけを、並べた順に公開する(helper は Int だけを受け渡すが、公開しない) *)
-export area, perimeter;
+(* 最後に export があれば、並べた定義だけを、並べた順に公開する(helper は Int だけを受け渡すが、公開しない) *)
 helper : Int => Int;
 helper := _ -> _ * 2;
 perimeter : Int => Int => Int;
 perimeter w := _ -> h |-> (w + h) -> helper;
 area : Int => Int => Int;
 area w := _ -> h |-> w * h;
+export area, perimeter;

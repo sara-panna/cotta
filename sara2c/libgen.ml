@@ -57,7 +57,7 @@ let hs_base name =
   let s = if s <> "" && (s.[0] = '\'' || (s.[0] >= '0' && s.[0] <= '9')) then "sara_" ^ s else s in
   if List.mem s hs_keywords then s ^ "'" else s
 
-(* 公開する定義。ファイルの先頭に export があれば、並べた名前だけを並べた順に公開し、
+(* 公開する定義。ファイルの最後に export があれば、並べた名前だけを並べた順に公開し、
    どれも、シグネチャがあって Int だけを受け渡すものでなければならない(でなければコンパイルエラー)。
    export がなければ、シグネチャを書いた定義のうち Int だけを受け渡すものを、定義の順に全部公開する(ほかは警告)。
    Front.compile のあとで呼ぶ(export は Front.last_exports から読む) *)

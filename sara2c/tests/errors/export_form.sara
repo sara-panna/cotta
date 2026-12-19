@@ -1,5 +1,5 @@
-(* 期待: コンパイルエラー: 2行目: export の後には、公開する定義の名前を , で区切って並べます(例: export sumTo, loop;) *)
-export double triple;
+(* 期待: コンパイルエラー: 5行目: export の後には、公開する定義の名前を , で区切って並べます(例: export sumTo, loop;) *)
 double : Int => Int;
 double := _ -> _ + _;
 main := 3 -> double;
+export double triple;

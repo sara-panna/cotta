@@ -1,0 +1,5 @@
+(* 期待: コンパイルエラー: 2行目: export は、ファイルの最後(定義より後)にだけ書けます *)
+export double;
+double : Int => Int;
+double := _ -> _ + _;
+main := 3 -> double;

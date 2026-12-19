@@ -1,5 +1,5 @@
-(* 期待: コンパイルエラー: 2行目: export の triple は、このファイルで定義されていません *)
-export double, triple;
+(* 期待: コンパイルエラー: 5行目: export の triple は、このファイルで定義されていません *)
 double : Int => Int;
 double := _ -> _ + _;
 main := 3 -> double;
+export double, triple;
