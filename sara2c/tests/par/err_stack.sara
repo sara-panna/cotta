@@ -1,0 +1,6 @@
+(* 右のレーンは深すぎてスタックがあふれ、左のレーンは 0 で割る。左のエラーを報告する *)
+count : Int => Int;
+rec count := _ -> (_ = 0)? -> { Up |-> 0 ; Down |-> ((_ - 1) -> count) + 1 };
+boom : Int => Int;
+rec boom := _ -> n |-> { (n = 0)? -> 1 / 0 ; else -> (n - 1) -> boom };
+main := (2000000 -> boom | 1000000000 -> count);

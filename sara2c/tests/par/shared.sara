@@ -1,0 +1,11 @@
+(* 出力: main = (<1, 2, 3, 4, 5, 6, 7, 8> | 8 | 36 | <8, 7, 6, 5, 4, 3, 2, 1>) *)
+(* 同じリストを、いくつものレーンが読む(共有した値の参照カウント) *)
+len : Int => Int* => Int;
+rec len acc := _ -> (:)? -> { Up(h | t) |-> t -> len (acc + 1) ; Down |-> acc };
+sum : Int => Int* => Int;
+rec sum acc := _ -> (:)? -> { Up(h | t) |-> t -> sum (h + acc) ; Down |-> acc };
+rev : Int* => Int* => Int*;
+rec rev acc := _ -> (:)? -> { Up(h | t) |-> t -> rev ((h | acc) -> (:)) ; Down |-> acc };
+xs : Int*;
+xs := <1, 2, 3, 4, 5, 6, 7, 8>;
+main := xs -> ys |-> (ys -> rev <> -> rev <> | ys -> len 0 | ys -> sum 0 | ys -> rev <>);

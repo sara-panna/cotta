@@ -5,6 +5,7 @@
 #     sara2c で C23 に変換して gcc / clang でビルドした結果を比べる(標準出力・エラー出力・終了コード)。
 #   - 正常終了するものは PN_STATS=1 で live=0(メモリを残さない)も確かめる。
 #   - lib/ は sara2c --lib の試験(lib/run.sh。ghc があれば Haskell から呼ぶ)。
+#   - par/ は sara2c --par の試験(par/run.sh。並列束のレーンをほかのスレッドで動かす)。
 #   - errors/*.sara はコンパイルエラーのテスト(下を参照)。コンパイラに依らないので 1 回だけ実行する。
 cd "$(dirname "$0")/../.." || exit 2
 ISARA=_build/default/stage0/isara.exe
@@ -211,5 +212,12 @@ lib_ok=$(tail -1 "$TMP/lib.out" | sed -n 's/^\([0-9]*\) passed, \([0-9]*\) faile
 lib_bad=$(tail -1 "$TMP/lib.out" | sed -n 's/^\([0-9]*\) passed, \([0-9]*\) failed$/\2/p')
 if [ -n "$lib_ok" ]; then ok=$((ok+lib_ok)); bad=$((bad+lib_bad))
 else bad=$((bad+1)); echo "FAIL [lib] lib/run.sh が最後まで動きませんでした"; tail -1 "$TMP/lib.out"; fi
+# sara2c --par の試験(並列束のレーンをほかのスレッドで動かす。中身は par/run.sh)
+sh sara2c/tests/par/run.sh >"$TMP/par.out" 2>&1
+sed '$d' "$TMP/par.out" | grep -v '^ok ' 
+par_ok=$(tail -1 "$TMP/par.out" | sed -n 's/^\([0-9]*\) passed, \([0-9]*\) failed$/\1/p')
+par_bad=$(tail -1 "$TMP/par.out" | sed -n 's/^\([0-9]*\) passed, \([0-9]*\) failed$/\2/p')
+if [ -n "$par_ok" ]; then ok=$((ok+par_ok)); bad=$((bad+par_bad)); echo "par: $par_ok 通過、$par_bad 失敗"
+else bad=$((bad+1)); echo "FAIL [par] par/run.sh が最後まで動きませんでした"; tail -1 "$TMP/par.out"; fi
 echo "$ok passed, $bad failed"
 [ $bad = 0 ]

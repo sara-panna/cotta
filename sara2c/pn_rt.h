@@ -21,6 +21,8 @@
    - 呼び出しの状態(末尾呼び出しの受け渡し、数え上げ)は thread_local。どのスレッドからでも同時に呼べる。
    - 大域の定義の値は、最初の呼び出しで 1 回だけ作り(pthread_once)、そのあとは不滅にして、読むだけにする。
    - スタックは、あふれる前に止める(シグナルは使わない)。 */
+/* PN_PAR: 並列束のレーンを、ほかのスレッドでも動かせるようにしたとき(sara2c --par)。下の「並列」。
+   プログラム(main があるもの)だけで使う。PN_LIB とは一緒に使わない。 */
 #ifdef PN_LIB
 #  define _GNU_SOURCE 1  /* pthread_getattr_np */
 #endif
@@ -41,7 +43,17 @@
 #  define ckd_mul(r, a, b) __builtin_mul_overflow((a), (b), (r))
 #endif
 
-#ifdef PN_LIB
+#if defined(PN_LIB) && defined(PN_PAR)
+#  error "PN_LIB と PN_PAR は一緒に使えません"
+#endif
+#if defined(PN_PAR) && (defined(__GNUC__) || defined(__clang__))
+#  include <pthread.h>
+#  include <setjmp.h>
+#  include <stdatomic.h>
+/* プログラム(共有ライブラリにはならない)なので、いちばん速い形で読む。gcc は PIE で、何も言わないと
+   スレッドごとの値を読むたびに GOT を 1 回余分に引く(fib で 1 割遅くなった) */
+#  define PN_TLS thread_local __attribute__((tls_model("local-exec")))
+#elif defined(PN_LIB) || defined(PN_PAR)
 #  include <pthread.h>
 #  include <setjmp.h>
 #  include <stdatomic.h>
@@ -84,7 +96,8 @@ enum : uint8_t { PN_TAG_INVALID = 0, PN_TAG_1 = 1, PN_TAG_2 = 2 };
 
 /* () は 0 個の組(PN_TUPLE で n = 0)。「ない」専用の種類は持たない */
 /* リストは、共有できる配列 PN_BUF の一部を指す見方 PN_LIST(下の「リスト」) */
-enum pn_kind : uint8_t { PN_INT, PN_STR, PN_TUPLE, PN_INJECT, PN_FUN, PN_LIST, PN_BUF, PN_CHAR };
+/* PN_TASK は並列束のレーン(PN_PAR のときだけ作る。値としては見えない) */
+enum pn_kind : uint8_t { PN_INT, PN_STR, PN_TUPLE, PN_INJECT, PN_FUN, PN_LIST, PN_BUF, PN_CHAR, PN_TASK };
 
 struct pn_obj {
   uint32_t rc;
@@ -158,11 +171,26 @@ PN_API void pn_copy_msg(char *dst, size_t cap, const char *s) {
 }
 #endif
 
+#ifdef PN_PAR
+/* レーンを動かしているとき、その入口(pn_par_run)。エラーはそこへ戻って、レーンの答えとして持つ */
+static PN_TLS sigjmp_buf *pn_task_jb;
+static PN_TLS char pn_task_msg[512];
+#endif
+
 [[noreturn]] static void pn_fail(const char *msg) {
 #ifdef PN_LIB
   pn_copy_msg(pn_err_msg, sizeof pn_err_msg, msg);
   longjmp(*pn_jmp, 1);
 #else
+#  ifdef PN_PAR
+  if (pn_task_jb != nullptr) {
+    size_t n = strlen(msg);
+    if (n >= sizeof pn_task_msg) n = sizeof pn_task_msg - 1;
+    memcpy(pn_task_msg, msg, n);
+    pn_task_msg[n] = '\0';
+    siglongjmp(*pn_task_jb, 1);
+  }
+#  endif
   fflush(stdout);
   fprintf(stderr, "実行時エラー: %s\n", msg);
   exit(1);
@@ -253,10 +281,54 @@ PN_API pn_val pn_immortal(pn_val v) {
   return v;
 }
 
+#ifdef PN_PAR
+/* ほかのスレッドからも見える値(共有の印)。rc の最上位のビットで表し、その値の参照カウントだけ不可分の操作で数える。
+   印のない値は、作ったスレッドだけが触るので、今までどおりふつうに数える。PN_IMMORTAL(全部のビットが 1)も印を含むが、数えない */
+enum : uint32_t { PN_MT = UINT32_C(0x80000000) };
+/* 印のある値と不滅の値の数え方。呼び出しにして、ふつうの値の道(よく通る)を印のないときと同じ大きさに保つ
+   (大きくなると、gcc が呼び出しを展開しなくなり、末尾でない再帰の 1 段あたりのスタックが増える) */
+[[gnu::noinline]] static void pn_inc_mt(pn_val v) { __atomic_fetch_add(&v->rc, 1, __ATOMIC_RELAXED); }
+[[gnu::noinline]] static bool pn_dec_mt(pn_val v) {
+  return v->rc != PN_IMMORTAL && __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL) == PN_MT;
+}
+/* 不滅の値(大域の関数など)はよく通るので、先に見て、その場で返す(遠くへ跳ばない) */
+PN_HOT pn_val pn_dup(pn_val v) {
+  if (pn_is_imm(v)) return v;
+  uint32_t r = v->rc;
+  if (r == PN_IMMORTAL) return v;
+  if (r < PN_MT) v->rc = r + 1;
+  else pn_inc_mt(v);
+  return v;
+}
+/* 箱の値の数を 1 つ減らし、0 になったら true(不滅の値なら何もしない) */
+PN_HOT bool pn_dec(pn_val v) {
+  uint32_t r = v->rc;
+  if (r < PN_MT) {
+    v->rc = r - 1;
+    return r == 1;
+  }
+  return pn_dec_mt(v);
+}
+#else
 PN_HOT pn_val pn_dup(pn_val v) {
   if (!pn_is_imm(v) && v->rc != PN_IMMORTAL) v->rc++;
   return v;
 }
+PN_HOT bool pn_dec(pn_val v) { return --v->rc == 0; }
+#endif
+
+#ifdef PN_PAR
+/* レーン(PN_TASK)の中身。値の f[] の場所に置く */
+enum : int { PN_T_LATENT, PN_T_QUEUED, PN_T_RUNNING, PN_T_DONE, PN_T_FAILED };
+typedef struct pn_task_rec {
+  int state;          /* PN_T_*。QUEUED から先へは、待ち行列の錠を持って変える。DONE と FAILED は不可分に書く */
+  pn_val clo;         /* レーンの関数(所有)。動かし始めたら nullptr */
+  pn_val result;      /* 答え(所有) */
+  char *err;          /* 失敗したときの文面(malloc) */
+  pn_obj *qnext;      /* 待ち行列 */
+} pn_task_rec;
+PN_API inline pn_task_rec *pn_task_of(pn_val t) { return (pn_task_rec *)(void *)t->f; }
+#endif
 
 /* 子を持つ値は、明示的なスタックで解放する(長いリストでも再帰しない) */
 PN_API void pn_free(pn_val v) {
@@ -269,13 +341,36 @@ PN_API void pn_free(pn_val v) {
     /* 子は f[from .. to)。配列は、持っている要素 f[lo .. 容量) だけ */
     uint32_t from = 0, to = 0;
     if (o->kind == PN_TUPLE || o->kind == PN_INJECT || o->kind == PN_FUN) to = o->n;
+#ifdef PN_PAR
+    else if (o->kind == PN_TASK) {
+      /* 答えや関数が残っていれば(エラーのあとなど)、それも捨てる。f[] は使わないので、ここで直接 */
+      pn_task_rec *t = pn_task_of(o);
+      pn_val kids[2] = { t->clo, t->result };
+      for (int k = 0; k < 2; k++) {
+        pn_val c = kids[k];
+        if (c == nullptr || pn_is_imm(c) || c->rc == PN_IMMORTAL || !pn_dec(c)) continue;
+        if (top == cap) {
+          cap *= 2;
+          pn_val *ns = stack == small ? malloc(cap * sizeof *stack) : realloc(stack, cap * sizeof *stack);
+          if (ns == nullptr) pn_fail("メモリが足りません");
+          if (stack == small) memcpy(ns, small, top * sizeof *stack);
+          stack = ns;
+        }
+        stack[top++] = c;
+      }
+      free(t->err);
+    }
+#endif
     else if (o->kind == PN_LIST) to = o->f[0] != nullptr ? 1 : 0;
     else if (o->kind == PN_BUF) from = (uint32_t)o->u.i, to = o->n;
     {
       for (uint32_t i = from; i < to; i++) {
         pn_val c = o->f[i];
-        if (pn_is_imm(c) || c->rc == PN_IMMORTAL) continue;
-        if (--c->rc == 0) {
+        if (pn_is_imm(c)) continue;
+#ifndef PN_PAR
+        if (c->rc == PN_IMMORTAL) continue;
+#endif
+        if (pn_dec(c)) {
           if (top == cap) {
             cap *= 2;
             if (stack == small) {
@@ -306,10 +401,22 @@ PN_API void pn_free(pn_val v) {
   if (stack != small) free(stack);
 }
 
+#ifdef PN_PAR
+PN_HOT void pn_drop(pn_val v) {
+  if (pn_is_imm(v)) return;
+  uint32_t r = v->rc;
+  if (r == PN_IMMORTAL) return;
+  if (r < PN_MT) {
+    if (r == 1) pn_free(v);
+    else v->rc = r - 1;
+  } else if (pn_dec_mt(v)) pn_free(v);
+}
+#else
 PN_HOT void pn_drop(pn_val v) {
   if (pn_is_imm(v) || v->rc == PN_IMMORTAL) return;
   if (--v->rc == 0) pn_free(v);
 }
+#endif
 
 /* ---- 構築 ---- */
 
@@ -559,6 +666,14 @@ PN_API inline void pn_stack_check(void) {
 #  define pn_stack_check() ((void)0)
 #endif
 
+/* 直接呼び。--par では、参照カウントの印の道が増えたぶん gcc が展開をやめ、末尾でない再帰の 1 段のスタックが
+   大きくなった(100 万段で 60MB)。--par のときだけ、必ず展開する */
+#ifdef PN_PAR
+#  define PN_DIRECT PN_HOT
+#else
+#  define PN_DIRECT PN_API
+#endif
+
 /* 関数の末尾で return する。呼び出しは pn_apply のループが行う */
 PN_API inline pn_val pn_tailcall(pn_val f, pn_val a) {
   pn_tail_f = f;
@@ -592,7 +707,7 @@ PN_HOT pn_val pn_take(pn_obj *clo, uint32_t i) {
 /* 内側の関数 fn を、捕まえる値 caps[0 .. nc) と最後の引数 a で、クロージャを作らずに 1 回呼ぶ。
    fn が pn_take で取る入れ物は、スタックの上の仮のクロージャ(rc は 1 なので、値は移される)。
    fn が取らなかった値は、呼んだあとに捨てる。結果が PN_TAILCALL のままのこともある */
-PN_API pn_val pn_direct_run(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
+PN_DIRECT pn_val pn_direct_run(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
   pn_stack_check();
   union { pn_obj o; unsigned char raw[sizeof(pn_obj) + PN_MAX_DIRECT * sizeof(pn_val)]; } cl;
   cl.o.rc = 1;
@@ -609,12 +724,21 @@ PN_API pn_val pn_direct_run(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
 }
 
 /* f と a の所有権を受け取る。f が nullptr なら、pn_tailcall_direct が置いた値で直接呼ぶ */
+#ifdef PN_PAR
+/* pn_apply の中では展開しない(展開すると、pn_apply の枠が大きくなり、クロージャで呼び合う末尾でない再帰が深くなる) */
+[[gnu::noinline]] static pn_val pn_direct_run_out(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
+  return pn_direct_run(fn, nc, caps, a);
+}
+#else
+#  define pn_direct_run_out pn_direct_run
+#endif
+
 PN_API pn_val pn_apply(pn_val f, pn_val a) {
   pn_stack_check();
   for (;;) {
     pn_val r;
     if (f == nullptr) {
-      r = pn_direct_run(pn_tail_dfn, pn_tail_dnc, pn_tail_dcaps, a);
+      r = pn_direct_run_out(pn_tail_dfn, pn_tail_dnc, pn_tail_dcaps, a);
     } else {
       if (pn_kind_of(f) != PN_FUN) pn_fail("関数でない値を呼びました");
       r = f->u.fn(f, a);
@@ -627,16 +751,369 @@ PN_API pn_val pn_apply(pn_val f, pn_val a) {
 }
 
 /* 引数がそろった大域の関数を、中間のクロージャを作らずに呼ぶ(pn_apply を引数の数だけ重ねる代わり) */
-PN_API pn_val pn_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
+PN_DIRECT pn_val pn_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
   pn_val r = pn_direct_run(fn, nc, caps, a);
   if (r != PN_TAILCALL) return r;
   return pn_apply(pn_tail_f, pn_tail_a);
 }
 
+/* ---- 並列(PN_PAR) ----
+   並列束 ( a | b | c ) のレーンは、仕様では互いに独立に計算する。sara2c --par は、重いレーン(呼び出しを含むもの)が
+   2 つ以上ある束を、最初の重いレーンはその場で、あとのレーンは「レーン」(PN_TASK)にして、ほかのスレッドでも動かせるようにする:
+     pn_val lane = pn_fork(pn_closure(…));   レーンを作る(まだ動かさない。作ったスレッドの「まだ渡していない列」に並ぶ)
+     … 最初の重いレーンを計算する …
+     pn_val v = pn_join(lane);                答えを受け取る(だれも持っていかなければ、ここで動かす)
+   - 渡す: 手の空いたスレッドがあるとき、レーンを作るところ(pn_fork)で、いちばん古い(外側の、大きい)まだ渡していないレーンを
+     待ち行列に出す。出す数は 1 スレッドあたり、働き手の数まで貯まり、200 マイクロ秒ごとに 1 つ増える。小さいレーンを出しすぎて遅くならないように。
+     出すときは、そのレーンが持つ値に、たどれる限り共有の印(PN_MT)を付ける。印の付いた値だけ、参照カウントを不可分の操作で数える。
+   - 順番: エラーは、ふつうに左から右へ計算したときと同じものを報告する。その場で計算するレーンは、それより左がもう全部終わっているので、
+     そのまま止まってよい。ほかのスレッドで動いたレーンのエラーは、レーンの答えとして持っておき、pn_join で左から順に受け取ったときに出す。
+     止まらないレーンが左にあれば、右のレーンのエラーは出ない(ふつうに計算したときと同じ)。
+   - 大域の定義の値は、計算したらすぐ不滅にする(どのスレッドからも読むだけになる。pn_global)。
+   - スレッドの数は環境変数 PN_THREADS(main のスレッドを含む)。既定は CPU の数。1 なら、ほかのスレッドを作らない。 */
+#ifdef PN_PAR
+#include <signal.h>
+#include <time.h>
+#include <unistd.h>
+
+static int64_t pn_par_gap_ns = 200 * 1000; /* 1 スレッドが続けて渡す間隔。試験では環境変数 PN_PAR_GAP(ナノ秒)で変える */
+
+static pthread_mutex_t pn_q_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pn_q_cond = PTHREAD_COND_INITIALIZER;
+static pn_obj *pn_q_head, *pn_q_tail;          /* 待ち行列(錠で守る)。行列は、そのレーンへの参照を 1 つ持つ */
+static int pn_par_workers;                     /* main のほかのスレッドの数 */
+static atomic_int pn_hungry;                   /* 仕事を待っているスレッドの数(手の空いた働き手と、pn_join で待っているもの) */
+static atomic_uint_fast64_t pn_allocs_g, pn_frees_g; /* 働き手の確保・解放の数(仕事が終わるたびに足す) */
+static size_t pn_par_stack = (size_t)256 * 1024 * 1024;
+
+/* まだ渡していないレーン。作ったスレッドのスタックの上にあり、関数と捕まえた値を持つだけ(確保しない)。
+   渡すときに初めて、クロージャとレーンの値(PN_TASK)を作る */
+typedef struct pn_lane pn_lane;
+struct pn_lane {
+  pn_fn fn;
+  uint32_t nc;
+  pn_val caps[PN_MAX_DIRECT];
+  pn_val clo;      /* 捕まえた値が PN_MAX_DIRECT より多いときだけ、先に作ったクロージャ */
+  pn_val task;     /* 渡したあとのレーンの値(自分の参照)。渡していなければ nullptr */
+  pn_lane *prev, *next;
+};
+
+static PN_TLS pn_lane *pn_latent_head, *pn_latent_tail; /* まだ渡していないレーン。古い順 */
+static PN_TLS int64_t pn_bucket_at;                     /* 渡せる数を最後に足した時刻(ナノ秒) */
+static PN_TLS int64_t pn_tokens = -1;                   /* いま渡せる数(-1 はまだ決めていない) */
+static PN_TLS uint32_t pn_poll_count;
+static PN_TLS uintptr_t pn_stack_base;                  /* このスレッドのスタックの始まり(おおよそ) */
+
+PN_API int64_t pn_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+/* v からたどれる値に、共有の印を付ける(もう印のあるもの、不滅のものの先はたどらない)。
+   印のない値は、このスレッドしか触らないので、ふつうに書いてよい */
+PN_API void pn_share(pn_val v) {
+  pn_val small[32];
+  pn_val *stack = small;
+  size_t cap = 32, top = 0;
+  stack[top++] = v;
+  while (top > 0) {
+    pn_val o = stack[--top];
+    if (o == nullptr || pn_is_imm(o) || o->rc >= PN_MT) continue;
+    o->rc |= PN_MT;
+    uint32_t from = 0, to = 0;
+    if (o->kind == PN_TUPLE || o->kind == PN_INJECT || o->kind == PN_FUN) to = o->n;
+    else if (o->kind == PN_LIST) to = o->f[0] != nullptr ? 1 : 0;
+    else if (o->kind == PN_BUF) from = (uint32_t)o->u.i, to = o->n;
+    for (uint32_t i = from; i < to; i++) {
+      pn_val c = o->f[i];
+      if (pn_is_imm(c) || c->rc >= PN_MT) continue;
+      if (top == cap) {
+        cap *= 2;
+        pn_val *ns = stack == small ? malloc(cap * sizeof *stack) : realloc(stack, cap * sizeof *stack);
+        if (ns == nullptr) pn_fail("メモリが足りません");
+        if (stack == small) memcpy(ns, small, top * sizeof *stack);
+        stack = ns;
+      }
+      stack[top++] = c;
+    }
+  }
+  if (stack != small) free(stack);
+}
+
+/* 大域の定義の値を、中身ごと不滅にする(解放しない。live には数えない) */
+PN_API pn_val pn_global(pn_val v) {
+  pn_val small[32];
+  pn_val *stack = small;
+  size_t cap = 32, top = 0;
+  stack[top++] = v;
+  while (top > 0) {
+    pn_val o = stack[--top];
+    if (o == nullptr || pn_is_imm(o) || o->rc == PN_IMMORTAL) continue;
+    o->rc = PN_IMMORTAL;
+    pn_allocs--;
+    uint32_t from = 0, to = 0;
+    if (o->kind == PN_TUPLE || o->kind == PN_INJECT || o->kind == PN_FUN) to = o->n;
+    else if (o->kind == PN_LIST) to = o->f[0] != nullptr ? 1 : 0;
+    else if (o->kind == PN_BUF) from = (uint32_t)o->u.i, to = o->n;
+    for (uint32_t i = from; i < to; i++) {
+      if (pn_is_imm(o->f[i]) || o->f[i]->rc == PN_IMMORTAL) continue;
+      if (top == cap) {
+        cap *= 2;
+        pn_val *ns = stack == small ? malloc(cap * sizeof *stack) : realloc(stack, cap * sizeof *stack);
+        if (ns == nullptr) pn_fail("メモリが足りません");
+        if (stack == small) memcpy(ns, small, top * sizeof *stack);
+        stack = ns;
+      }
+      stack[top++] = o->f[i];
+    }
+  }
+  if (stack != small) free(stack);
+  return v;
+}
+
+PN_API void pn_latent_unlink(pn_lane *l) {
+  if (l->prev != nullptr) l->prev->next = l->next; else pn_latent_head = l->next;
+  if (l->next != nullptr) l->next->prev = l->prev; else pn_latent_tail = l->prev;
+  l->prev = l->next = nullptr;
+}
+
+/* いちばん古いまだ渡していないレーンを、待ち行列に出す */
+PN_API void pn_give_oldest(void) {
+  pn_lane *l = pn_latent_head;
+  pn_latent_unlink(l);
+  pn_val clo = l->clo != nullptr ? l->clo : pn_closure(l->fn, l->nc, l->caps);
+  l->clo = nullptr;
+  pn_share(clo);
+  pn_val t = pn_alloc(PN_TASK, sizeof(pn_task_rec));
+  pn_task_rec *r = pn_task_of(t);
+  r->clo = clo;
+  r->result = nullptr;
+  r->err = nullptr;
+  r->qnext = nullptr;
+  t->rc = PN_MT + 2; /* 自分と行列のぶん。まだほかのスレッドは見ていないので、ふつうに書いてよい */
+  l->task = t;
+  pthread_mutex_lock(&pn_q_lock);
+  __atomic_store_n(&r->state, PN_T_QUEUED, __ATOMIC_RELAXED);
+  if (pn_q_tail != nullptr) pn_task_of(pn_q_tail)->qnext = t; else pn_q_head = t;
+  pn_q_tail = t;
+  pthread_cond_signal(&pn_q_cond);
+  pthread_mutex_unlock(&pn_q_lock);
+}
+
+/* レーンを作るところで呼ぶ。手の空いたスレッドがいれば、1 つ渡す。
+   渡せる数は、1 スレッドあたり働き手の数まで貯まり、pn_par_gap_ns ごとに 1 つ増える(小さいレーンを出しすぎない。
+   はじめは働き手の数だけあるので、( a | b | c | d ) の 3 つは、すぐ渡せる) */
+PN_API void pn_par_poll(void) {
+  if (atomic_load_explicit(&pn_hungry, memory_order_relaxed) <= 0) return;
+  if (pn_poll_count > 0) {
+    pn_poll_count--;
+    return;
+  }
+  if (pn_par_gap_ns <= 0) {
+    pn_give_oldest();
+    return;
+  }
+  int64_t now = pn_now_ns();
+  if (pn_tokens < 0) {
+    pn_tokens = pn_par_workers;
+    pn_bucket_at = now;
+  } else if (now - pn_bucket_at >= pn_par_gap_ns) {
+    int64_t add = (now - pn_bucket_at) / pn_par_gap_ns;
+    pn_tokens = pn_tokens + add > pn_par_workers ? pn_par_workers : pn_tokens + add;
+    pn_bucket_at += add * pn_par_gap_ns;
+  }
+  if (pn_tokens == 0) {
+    pn_poll_count = 7; /* 時刻を見るのは 8 回に 1 回 */
+    return;
+  }
+  pn_tokens--;
+  pn_give_oldest();
+}
+
+/* レーンを作る。fn は () を受けてレーンの値を返す関数、caps[0 .. nc) はそれが捕まえる値(所有)。
+   l はこの呼び出し元のスタックの上に置く。返す値は l を指す印で、pn_join に渡す */
+PN_API pn_val pn_fork(pn_lane *l, pn_fn fn, uint32_t nc, pn_val *caps) {
+  l->fn = fn;
+  l->nc = nc;
+  l->clo = nullptr;
+  l->task = nullptr;
+  if (nc > PN_MAX_DIRECT) l->clo = pn_closure(fn, nc, caps);
+  else for (uint32_t i = 0; i < nc; i++) l->caps[i] = caps[i];
+  l->prev = pn_latent_tail;
+  l->next = nullptr;
+  if (pn_latent_tail != nullptr) pn_latent_tail->next = l; else pn_latent_head = l;
+  pn_latent_tail = l;
+  if (pn_par_workers > 0) pn_par_poll();
+  return (pn_val)(void *)l;
+}
+
+/* 待ち行列からレーンを 1 つ取り出して、走っている印にする(錠を持って呼ぶ) */
+PN_API pn_val pn_q_pop_locked(void) {
+  pn_val t = pn_q_head;
+  if (t == nullptr) return nullptr;
+  pn_task_rec *r = pn_task_of(t);
+  pn_q_head = r->qnext;
+  if (pn_q_head == nullptr) pn_q_tail = nullptr;
+  r->qnext = nullptr;
+  __atomic_store_n(&r->state, PN_T_RUNNING, __ATOMIC_RELAXED);
+  return t;
+}
+
+/* 働き手の確保・解放の数を、全体の数に足す */
+PN_API void pn_par_flush(void) {
+  atomic_fetch_add(&pn_allocs_g, pn_allocs);
+  atomic_fetch_add(&pn_frees_g, pn_frees);
+  pn_allocs = pn_frees = 0;
+}
+
+/* ほかのスレッドから持ってきたレーン t を動かす。エラーは、ここへ戻ってレーンの答えにする。行列の参照(t)を手放す */
+PN_API void pn_par_run(pn_val t) {
+  pn_task_rec *r = pn_task_of(t);
+  sigjmp_buf jb;
+  sigjmp_buf *saved_jb = pn_task_jb;
+  pn_lane *saved_head = pn_latent_head, *saved_tail = pn_latent_tail;
+  pn_latent_head = pn_latent_tail = nullptr;
+  pn_task_jb = &jb;
+  int state;
+  if (sigsetjmp(jb, 1) == 0) { /* 1: シグナルのマスクも戻す(スタックがあふれたハンドラから戻ったとき) */
+    pn_val clo = r->clo;
+    r->clo = nullptr;
+    r->result = pn_apply(clo, pn_unit);
+    state = PN_T_DONE;
+  } else {
+    /* 途中で作った値は解放しない(エラーは、いずれプログラムを止める) */
+    r->err = strdup(pn_task_msg);
+    state = PN_T_FAILED;
+  }
+  pn_task_jb = saved_jb;
+  pn_latent_head = saved_head;
+  pn_latent_tail = saved_tail;
+  /* 待っている側(pn_join)が参照を持っているので、ここでは解放されない */
+  pn_drop(t);
+  if (pn_par_workers > 0 && saved_jb == nullptr) pn_par_flush();
+  __atomic_store_n(&r->state, state, __ATOMIC_RELEASE);
+}
+
+/* スタックの使った量(バイト、おおよそ)。手伝うかどうかの目安 */
+PN_API size_t pn_stack_used(void) {
+  uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+  return pn_stack_base > here ? pn_stack_base - here : 0;
+}
+
+/* レーンの答えを受け取る(pn_fork が返したもの)。だれも持っていかなければ、ここで動かす */
+PN_API pn_val pn_join(pn_val lv) {
+  pn_lane *l = (pn_lane *)(void *)lv;
+  if (l->task == nullptr) {
+    pn_latent_unlink(l);
+    if (l->clo != nullptr) return pn_apply(l->clo, pn_unit);
+    return pn_direct(l->fn, l->nc, l->caps, pn_unit);
+  }
+  pn_val t = l->task;
+  pn_task_rec *r = pn_task_of(t);
+  /* 渡したもの。まだ行列にあれば取り戻して、ここで動かす */
+  pthread_mutex_lock(&pn_q_lock);
+  if (__atomic_load_n(&r->state, __ATOMIC_RELAXED) == PN_T_QUEUED) {
+    pn_obj **pp = &pn_q_head, *prev = nullptr;
+    while (*pp != t) prev = *pp, pp = &pn_task_of(*pp)->qnext;
+    *pp = r->qnext;
+    if (pn_q_tail == t) pn_q_tail = prev;
+    r->qnext = nullptr;
+    __atomic_store_n(&r->state, PN_T_RUNNING, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&pn_q_lock);
+    pn_val clo = r->clo;
+    r->clo = nullptr;
+    pn_drop(t); /* 行列のぶん */
+    pn_drop(t); /* 自分のぶん */
+    return pn_apply(clo, pn_unit);
+  }
+  pthread_mutex_unlock(&pn_q_lock);
+  /* ほかのスレッドが動かしている。終わるまで、まだ渡していない自分のレーンを渡し、行列のレーンを手伝う */
+  atomic_fetch_add(&pn_hungry, 1);
+  while (pn_latent_head != nullptr) pn_give_oldest();
+  bool help = pn_stack_used() < pn_par_stack / 4;
+  unsigned spins = 0;
+  while (__atomic_load_n(&r->state, __ATOMIC_ACQUIRE) < PN_T_DONE) {
+    pn_val other = nullptr;
+    if (help) {
+      pthread_mutex_lock(&pn_q_lock);
+      other = pn_q_pop_locked();
+      pthread_mutex_unlock(&pn_q_lock);
+    }
+    if (other != nullptr) {
+      atomic_fetch_sub(&pn_hungry, 1);
+      pn_par_run(other);
+      atomic_fetch_add(&pn_hungry, 1);
+      spins = 0;
+    } else if (++spins < 64) {
+#if defined(__x86_64__) || defined(__i386__)
+      __builtin_ia32_pause();
+#endif
+    } else {
+      sched_yield();
+    }
+  }
+  atomic_fetch_sub(&pn_hungry, 1);
+  if (__atomic_load_n(&r->state, __ATOMIC_ACQUIRE) == PN_T_FAILED) {
+    char msg[512];
+    snprintf(msg, sizeof msg, "%s", r->err);
+    pn_drop(t);
+    pn_fail(msg);
+  }
+  pn_val v = r->result;
+  r->result = nullptr;
+  pn_drop(t);
+  return v;
+}
+
+static void *pn_worker(void *arg) {
+  (void)arg;
+  pn_stack_base = (uintptr_t)__builtin_frame_address(0);
+  /* スタックがあふれたときのハンドラは、このスレッドの別のスタックで動く */
+  static PN_TLS char altstack[64 * 1024];
+  stack_t ss = {.ss_sp = altstack, .ss_size = sizeof altstack, .ss_flags = 0};
+  sigaltstack(&ss, nullptr);
+  for (;;) {
+    pthread_mutex_lock(&pn_q_lock);
+    pn_val t;
+    while ((t = pn_q_pop_locked()) == nullptr) {
+      atomic_fetch_add(&pn_hungry, 1);
+      pthread_cond_wait(&pn_q_cond, &pn_q_lock);
+      atomic_fetch_sub(&pn_hungry, 1);
+    }
+    pthread_mutex_unlock(&pn_q_lock);
+    pn_par_run(t);
+  }
+  return nullptr;
+}
+
+/* 働き手のスレッドを作る(pn_init から)。スタックは main と同じ大きさにする(末尾でない再帰の深さを同じにするため) */
+PN_API void pn_par_start(size_t stack) {
+  pn_stack_base = (uintptr_t)__builtin_frame_address(0);
+  if (stack != 0) pn_par_stack = stack;
+  long n = sysconf(_SC_NPROCESSORS_ONLN);
+  const char *e = getenv("PN_THREADS");
+  if (e != nullptr && *e != '\0') n = strtol(e, nullptr, 10);
+  if (n < 1) n = 1;
+  if (n > 256) n = 256;
+  const char *gap = getenv("PN_PAR_GAP");
+  if (gap != nullptr && *gap != '\0') pn_par_gap_ns = strtoll(gap, nullptr, 10);
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, pn_par_stack);
+  for (long i = 1; i < n; i++) {
+    pthread_t th;
+    if (pthread_create(&th, &attr, pn_worker, nullptr) != 0) break;
+    pthread_detach(th);
+    pn_par_workers++;
+  }
+  pthread_attr_destroy(&attr);
+}
+#endif
+
 /* ---- 算術 ---- */
 
 [[noreturn]] static void pn_arg_error(const char *op) {
-#ifdef PN_LIB
+#if defined(PN_LIB) || defined(PN_PAR)
   char msg[128];
   snprintf(msg, sizeof msg, "演算の引数が合いません: %s", op);
   pn_fail(msg);
@@ -736,6 +1213,7 @@ PN_API bool pn_equal(pn_val a, pn_val b) {
         b = pn_list_at(b, b->n - 1);
         continue;
       case PN_FUN:
+      case PN_TASK:
       case PN_BUF: break;
     }
     pn_fail("比べられない値です");
@@ -958,6 +1436,7 @@ PN_API void pn_show(FILE *o, pn_val v) {
       pn_show(o, v->f[0]);
       break;
     }
+    case PN_TASK:
     case PN_BUF: break;
   }
 }
@@ -966,6 +1445,14 @@ PN_API void pn_show(FILE *o, pn_val v) {
 
 #if defined(PN_HAVE_SIGALTSTACK) && !defined(PN_LIB)
 PN_API void pn_on_segv([[maybe_unused]] int sig) {
+#  ifdef PN_PAR
+  /* ほかのスレッドで動いているレーンなら、そのレーンのエラーにする(左のレーンが先に止まるなら、そちらを報告するため) */
+  if (pn_task_jb != nullptr) {
+    static const char m[] = "スタックがあふれました";
+    memcpy(pn_task_msg, m, sizeof m);
+    siglongjmp(*pn_task_jb, 1);
+  }
+#  endif
   static const char msg[] = "実行時エラー: スタックがあふれました\n";
   [[maybe_unused]] ssize_t w = write(2, msg, sizeof msg - 1);
   _exit(1);
@@ -991,6 +1478,13 @@ PN_API void pn_init(void) {
   sigemptyset(&sa.sa_mask);
   sigaction(SIGSEGV, &sa, nullptr);
 #endif
+#ifdef PN_PAR
+#  ifdef PN_HAVE_SIGALTSTACK
+  pn_par_start(rl.rlim_cur == RLIM_INFINITY ? 0 : (size_t)rl.rlim_cur);
+#  else
+  pn_par_start(0);
+#  endif
+#endif
   pn_unit = pn_immortal(pn_tuple(0, nullptr));
   pn_tag1_unit = pn_immortal(pn_inject(PN_SUM_1, PN_TAG_1, pn_unit));
   pn_tag2_unit = pn_immortal(pn_inject(PN_SUM_1, PN_TAG_2, pn_unit));
@@ -1000,7 +1494,8 @@ PN_API void pn_init(void) {
 /* PN_STATS=1 で確保・解放・live を表示する(そのとき live が 0 でなければ終了コード 2) */
 PN_API int pn_finish(void) {
 #ifndef PN_LIB
-  /* 置き場に取っておいたものを返す(valgrind などで、残っているように見えないように) */
+  /* 置き場に取っておいたものを返す(valgrind などで、残っているように見えないように)。
+     --par の働き手の置き場は、プログラムが終わるときにそのまま残る */
   for (uint32_t c = 0; c <= PN_POOL_SLOTS; c++) {
     while (pn_pool[c] != nullptr) {
       pn_obj *o = pn_pool[c];
@@ -1009,6 +1504,10 @@ PN_API int pn_finish(void) {
     }
     pn_pool_len[c] = 0;
   }
+#endif
+#ifdef PN_PAR
+  pn_allocs += atomic_load(&pn_allocs_g);
+  pn_frees += atomic_load(&pn_frees_g);
 #endif
   int64_t live = (int64_t)pn_allocs - (int64_t)pn_frees;
   if (getenv("PN_STATS") != nullptr)
