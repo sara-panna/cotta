@@ -82,6 +82,7 @@ struct pn_obj {
   enum pn_kind kind;
   uint8_t tag;   /* PN_INJECT: タグ(その和の中の位置) */
   uint8_t sum;   /* PN_INJECT: 和の番号。構成子の正体は(和の番号, タグ)。分岐でも確かめる */
+  uint8_t cls;   /* 確保の大きさの組(下の「確保」)。0 は malloc で取ったもの。もともと詰め物だった 1 バイト */
   uint32_t n;    /* PN_TUPLE / PN_INJECT / PN_FUN: f の個数。PN_STR: バイト数。PN_LIST: 長さ。PN_BUF: 容量 */
   union {
     int64_t i;   /* PN_INT。PN_CHAR: Unicode のスカラ値。PN_LIST: 配列の中の始まり。PN_BUF: 持っている要素の始まり(lo) */
@@ -154,18 +155,76 @@ PN_API void pn_raw_free(pn_val o) {
   if (h->next != nullptr) h->next->prev = h->prev;
   free(h);
 }
+#define pn_obj_alloc(size, cls) pn_raw_alloc(size)
+#define pn_obj_free(o) pn_raw_free(o)
 #else
-#  define pn_raw_alloc malloc
-#  define pn_raw_free free
+/* ---- 確保 ----
+   値はほとんどが小さく(整数、束、タグ付きの値、リストの見方は 24〜56 バイト)、作ってはすぐ捨てる。
+   そこで、子が PN_POOL_FIELDS 個までの大きさは、大きさの組ごとに空きの連結リストを持ち、malloc / free を通さない。
+   空きがなければ、64KiB の塊を malloc で取って切り分ける。塊は OS へ返さない(プログラムが終わるまで使い回す)。
+   組の番号は値の cls に持つ(解放のときに大きさを数え直さない)。大きいもの(長い文字列や配列)は malloc のまま(cls = 0)。
+   ライブラリ(PN_LIB)では使わない: エラーのとき、その呼び出しの値を全部たどって解放するため、値の前に見出しが要る */
+enum : uint32_t { PN_POOL_FIELDS = 6, PN_POOL_CHUNK = 64 * 1024 };
+typedef struct pn_free_cell pn_free_cell;
+struct pn_free_cell { pn_free_cell *next; };
+static PN_TLS pn_free_cell *pn_pool[PN_POOL_FIELDS + 2]; /* [1 .. PN_POOL_FIELDS + 1] を使う。組 c は子 c - 1 個ぶん */
+
+/* 組 c の空きがないとき。塊を 1 つ取って切り分け、1 つを返す */
+[[gnu::noinline]] static void *pn_pool_refill(uint8_t c) {
+  size_t size = sizeof(pn_obj) + (size_t)(c - 1) * sizeof(pn_val);
+  size_t count = PN_POOL_CHUNK / size;
+  char *chunk = malloc(count * size);
+  if (chunk == nullptr) return nullptr;
+  for (size_t i = 1; i + 1 < count; i++) ((pn_free_cell *)(void *)(chunk + i * size))->next = (pn_free_cell *)(void *)(chunk + (i + 1) * size);
+  ((pn_free_cell *)(void *)(chunk + (count - 1) * size))->next = nullptr;
+  pn_pool[c] = (pn_free_cell *)(void *)(chunk + size);
+  return chunk;
+}
+
+/* 大きさ size(見出し込み)の値を取る。*cls に組の番号(malloc なら 0) */
+PN_API inline void *pn_obj_alloc(size_t size, uint8_t *cls) {
+  size_t extra = (size - sizeof(pn_obj) + sizeof(pn_val) - 1) / sizeof(pn_val) * sizeof(pn_val); /* 短い文字列も切り上げて組に入れる */
+  if (extra <= PN_POOL_FIELDS * sizeof(pn_val)) {
+    uint8_t c = (uint8_t)(extra / sizeof(pn_val) + 1);
+    *cls = c;
+    pn_free_cell *cell = pn_pool[c];
+    if (cell != nullptr) {
+      pn_pool[c] = cell->next;
+      return cell;
+    }
+    return pn_pool_refill(c);
+  }
+  *cls = 0;
+  return malloc(size);
+}
+
+PN_API inline void pn_obj_free(pn_val o) {
+  uint8_t c = o->cls;
+  if (c == 0) {
+    free(o);
+    return;
+  }
+  pn_free_cell *cell = (pn_free_cell *)(void *)o;
+  cell->next = pn_pool[c];
+  pn_pool[c] = cell;
+}
 #endif
 
 PN_API pn_val pn_alloc(enum pn_kind kind, size_t extra) {
-  pn_val o = pn_raw_alloc(sizeof(pn_obj) + extra);
+  /* PN_STR の大きさ(バイト数 + 1)も、ほかと同じ組に入りうる。cls が組を覚えるので、解放は大きさを問わない */
+#ifdef PN_LIB
+  uint8_t cls = 0;
+  pn_val o = pn_obj_alloc(sizeof(pn_obj) + extra, cls);
+#else
+  uint8_t cls;
+  pn_val o = pn_obj_alloc(sizeof(pn_obj) + extra, &cls);
+#endif
   if (o == nullptr) pn_fail("メモリが足りません");
   o->rc = 1;
   o->kind = kind;
   o->tag = 0;
   o->sum = 0;
+  o->cls = cls;
   o->n = 0;
   o->u.i = 0;
   pn_allocs++;
@@ -185,6 +244,11 @@ PN_API inline pn_val pn_dup(pn_val v) {
 
 /* 子を持つ値は、明示的なスタックで解放する(長いリストでも再帰しない) */
 PN_API void pn_free(pn_val v) {
+  if (v->kind == PN_INT || v->kind == PN_CHAR || v->kind == PN_STR) { /* 子を持たない値は、すぐ返す */
+    pn_obj_free(v);
+    pn_frees++;
+    return;
+  }
   pn_val small[32];
   pn_val *stack = small;
   size_t cap = 32, top = 0;
@@ -216,7 +280,7 @@ PN_API void pn_free(pn_val v) {
         }
       }
     }
-    pn_raw_free(o);
+    pn_obj_free(o);
     pn_frees++;
   }
   if (stack != small) free(stack);
@@ -522,6 +586,7 @@ PN_API pn_val pn_direct_run(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
   cl.o.kind = PN_FUN;
   cl.o.tag = 0;
   cl.o.sum = 0;
+  cl.o.cls = 0;
   cl.o.n = nc;
   cl.o.u.fn = fn;
   for (uint32_t i = 0; i < nc; i++) cl.o.f[i] = caps[i];
