@@ -10,7 +10,7 @@
    - 失敗の理由は文字列ではなく、型 Fault。
    - 見つからないことは失敗ではないので、Fault ではなく d'() にする(seek、findArm、nth?)。
 
-   整数のあふれは、計算する前に範囲を調べて見つける(この評価器を動かしている sara のほうではあふれない)。
+   Int には上限がないので、整数の計算はあふれない(動かしている sara の Int も上限がない)。
    スタックの深さは、core.ml と同じ数え方で数える: 末尾でない位置の式を評価するあいだ、深さが 1 増える
    (Let の値、App の関数と引数、束・リスト・演算・Guard の引数、Inject の中身、Switch・Proj・Open の相手)。
    末尾の位置(Let の続き、枝、関数の本体)は深さを増やさない。上限は run? に渡す。 *)
@@ -64,7 +64,7 @@ type Scope := Scope ( globals: Env | locals: Env | depth: Int | limit: Int );
 type Fault := Unbound Str +| DivByZero +| CompareFunction +| ConsNotList +| BadArgs Str
             +| UnconsNotList +| Overlap +| NoArm +| NotTagged +| CannotProject
             +| OpenMismatch (Int | Int) +| NotTuple +| NotFunction +| RecNotFunction Str
-            +| Overflow +| StackOverflow;
+            +| StackOverflow;
 
 (* テストの結果。成り立てば、腕が受け取るもの *)
 type Hit := Holds Value +| Fails;
@@ -154,68 +154,17 @@ testName := _ -> { Eq |-> "eq" ; Lt |-> "lt" ; Uncons |-> "uncons" ; UnconsScala
 
 (* ---- 演算 ---- *)
 
-(* 整数は 64 ビット。あふれるかを、計算する前に調べる(調べる式そのものは、あふれない) *)
-maxInt := 9223372036854775807;
-minInt := 0 - 9223372036854775807 - 1;
-
-overflow := () -> Fault.Overflow -> inD;
-
+(* Int には上限がない(2026-12-19)。足し算・引き算・掛け算はあふれない。止まるのは 0 で割ったときだけ *)
 vint : Int => u'Value +| d'Fault;
 vint := _ -> Value.VInt -> inU;
 
-tryPlus : Int => Int => u'Value +| d'Fault;
-tryPlus m := _ -> n |-> {
-  (n > 0)? -> { (m > maxInt - n)? -> overflow ; else -> m + n -> vint } ;
-  (n < 0)? -> { (m < minInt - n)? -> overflow ; else -> m + n -> vint } ;
-  else -> m -> vint
-};
-
-tryMinus : Int => Int => u'Value +| d'Fault;
-tryMinus m := _ -> n |-> {
-  (n < 0)? -> { (m > maxInt + n)? -> overflow ; else -> m - n -> vint } ;
-  (n > 0)? -> { (m < minInt + n)? -> overflow ; else -> m - n -> vint } ;
-  else -> m -> vint
-};
-
-(* p は正、q は負。積は負で、あふれるのは p × |q| が maxInt + 1 より大きいとき *)
-tryMixed : Int => Int => u'Value +| d'Fault;
-tryMixed p := _ -> q |-> {
-  (q = minInt)? -> { (p = 1)? -> q -> vint ; else -> overflow } ;
-  else -> (0 - q) -> c |-> (maxInt / c | maxInt mod c) -> (b | r) |->
-    { (r = c - 1)? -> b + 1 ; else -> b } -> bound |->
-    { (p > bound)? -> overflow ; else -> p * q -> vint }
-};
-
-tryTimes : Int => Int => u'Value +| d'Fault;
-tryTimes m := _ -> n |-> {
-  (m = 0)? -> 0 -> vint ;
-  else -> {
-    (n = 0)? -> 0 -> vint ;
-    else -> {
-      (m > 0)? -> {
-        (n > 0)? -> { (m > maxInt / n)? -> overflow ; else -> m * n -> vint } ;
-        else -> n -> tryMixed m
-      } ;
-      else -> {
-        (n > 0)? -> m -> tryMixed n ;
-        else -> {
-          (m = minInt)? -> overflow ;
-          else -> { (n = minInt)? -> overflow ;
-                    else -> { (maxInt / (0 - n) < 0 - m)? -> overflow ; else -> m * n -> vint } }
-        }
-      }
-    }
-  }
-};
-
 tryCalc : Prim => Int => Int => u'Value +| d'Fault;
 tryCalc op m := _ -> n |-> op -> {
-  Add |-> n -> tryPlus m ;
-  Sub |-> n -> tryMinus m ;
-  Mul |-> n -> tryTimes m ;
-  Div |-> { (n = 0)? -> () -> Fault.DivByZero -> fault ;
-            else -> { ((m | n) = (minInt | 0 - 1))? -> overflow ; else -> m / n -> vint } } ;
-  Mod |-> { (n = 0)? -> () -> Fault.DivByZero -> fault ; else -> m mod n -> Value.VInt -> inU } ;
+  Add |-> m + n -> vint ;
+  Sub |-> m - n -> vint ;
+  Mul |-> m * n -> vint ;
+  Div |-> { (n = 0)? -> () -> Fault.DivByZero -> fault ; else -> m / n -> vint } ;
+  Mod |-> { (n = 0)? -> () -> Fault.DivByZero -> fault ; else -> m mod n -> vint } ;
   else |-> op -> primName -> Fault.BadArgs -> fault
 };
 

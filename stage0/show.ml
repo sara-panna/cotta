@@ -204,7 +204,7 @@ let rec flat e =
   match uncons_view e with Some v -> flat v | None ->
   match e with
   | Var x -> nm x
-  | Const (Int n) -> Int64.to_string n
+  | Const (Int n) -> Bigint.to_string n
   | Const (Str s) -> quote s
   | Const (Char c) -> Core.quote_char c
   | Tuple [] -> "()"

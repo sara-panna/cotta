@@ -314,7 +314,7 @@ let known_test (g : garm) : core option option =
   | Uncons, [ List (h :: t) ] when List.for_all pure (h :: t) -> Some (Some (Tuple [ h; List t ]))
   | Uncons, [ List [] ] -> Some None
   | Eq, [ Const a; Const b ] -> Some (if a = b then Some (Tuple []) else None)
-  | Lt, [ Const (Int a); Const (Int b) ] -> Some (if Int64.compare a b < 0 then Some (Tuple []) else None)
+  | Lt, [ Const (Int a); Const (Int b) ] -> Some (if Bigint.compare a b < 0 then Some (Tuple []) else None)
   | Lt, [ Const (Str a); Const (Str b) ] -> Some (if String.compare a b < 0 then Some (Tuple []) else None)
   | _ -> None
 

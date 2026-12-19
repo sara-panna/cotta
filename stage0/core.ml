@@ -22,7 +22,7 @@
    - 再帰は式の中に置かない。プログラム(定義の組の列)の性質で、定義どうしが名前で呼び合う(下の group) *)
 
 type const =
-  | Int of int64
+  | Int of Bigint.t   (* 上限のない整数(2026-12-19) *)
   | Str of string
   | Char of int        (* 文字 'a'。Unicode のスカラ値(サロゲートを除く)。値は番号で持つ *)
 
@@ -138,7 +138,7 @@ let rec to_sexp = function
   | Proj (i, t) -> node "proj" [ num i; to_sexp t ]
   | Open (xs, t, k) -> node "open" [ Node (List.map (fun x -> Atom x) xs); to_sexp t; to_sexp k ]
   | Lam (x, b) -> node "lam" [ Atom x; to_sexp b ]
-  | Const (Int n) -> node "const" [ Atom (Int64.to_string n) ]
+  | Const (Int n) -> node "const" [ Atom (Bigint.to_string n) ]
   | Const (Str s) -> node "const" [ Atom (quote s) ]
   | Const (Char c) -> node "const" [ Atom (quote_char c) ]
   | Prim (p, args) ->
@@ -189,7 +189,7 @@ let group_to_string { recursive; defs } =
 module Env = Map.Make (String)
 
 type value =
-  | VInt of int64
+  | VInt of Bigint.t
   | VStr of string
   | VChar of int                           (* 文字。Unicode のスカラ値 *)
   | VTuple of value array                  (* () は 0 個の組 *)
@@ -209,33 +209,16 @@ let fail msg = raise (Runtime_error msg)
 let unit = Tuple []
 let vunit = VTuple [||]
 
-let overflow () = fail "整数があふれました"
-
+(* Int には上限がない(2026-12-19)ので、足し算・引き算・掛け算はあふれない *)
 let arith p a b =
   match p with
-  | Add ->
-      let r = Int64.add a b in
-      if (a >= 0L) = (b >= 0L) && (r >= 0L) <> (a >= 0L) then overflow ();
-      r
-  | Sub ->
-      let r = Int64.sub a b in
-      if (a >= 0L) <> (b >= 0L) && (r >= 0L) <> (a >= 0L) then overflow ();
-      r
-  | Mul ->
-      let r = Int64.mul a b in
-      if (a = -1L && b = Int64.min_int)
-         || (a <> 0L && Int64.div r a <> b) then overflow ();
-      r
+  | Add -> Bigint.add a b
+  | Sub -> Bigint.sub a b
+  | Mul -> Bigint.mul a b
   | Div | Mod ->
       (* ユークリッドの割り算: a = b·q + r、0 <= r < |b|。余りはいつも 0 以上(数学の mod と同じ) *)
-      if b = 0L then fail "0 で割りました";
-      if p = Div && a = Int64.min_int && b = -1L then overflow ();
-      let q = if b = -1L then Int64.neg a else Int64.div a b in
-      let r = if b = -1L then 0L else Int64.rem a b in
-      if r >= 0L then (if p = Div then q else r)
-      else if p = Div then (if b > 0L then Int64.pred q else Int64.succ q)
-      else if b > 0L then Int64.add r b
-      else Int64.sub r b
+      if Bigint.sign b = 0 then fail "0 で割りました";
+      if p = Div then Bigint.ediv a b else Bigint.erem a b
   | Cons | Concat | CodePoint | LenBytes | ToStr -> fail "算術ではありません"
 
 (* 構造の等しさ。関数を含まないデータなら、どの型でも比べられる。
@@ -244,7 +227,7 @@ let arith p a b =
 let rec equal a b =
   match a, b with
   | VFun _, _ | _, VFun _ -> fail "関数は比べられません"
-  | VInt x, VInt y -> Int64.equal x y
+  | VInt x, VInt y -> Bigint.equal x y
   | VStr x, VStr y -> String.equal x y
   | VChar x, VChar y -> x = y
   | VTuple xs, VTuple ys ->
@@ -273,23 +256,24 @@ let prim p args =
   | Concat, [ VList xs ] ->
       VStr (String.concat "" (List.map (function VStr s -> s | _ -> fail "concat はリストの中の Str だけをつなぎます") xs))
   | Concat, _ -> fail "concat は Str のリストを受けます"
-  | CodePoint, [ VChar c ] -> VInt (Int64.of_int c)
+  | CodePoint, [ VChar c ] -> VInt (Bigint.of_int c)
   | ToStr, [ VChar c ] -> let b = Buffer.create 4 in Buffer.add_utf_8_uchar b (Uchar.of_int c); VStr (Buffer.contents b)
-  | LenBytes, [ VStr s ] -> VInt (Int64.of_int (String.length s))
+  | LenBytes, [ VStr s ] -> VInt (Bigint.of_int (String.length s))
   | _ -> fail ("演算の引数が合いません: " ^ prim_name p)
 
 (* テストを調べる。成り立てば、腕が受け取るもの *)
 let test t args =
   match t, args with
   | Eq, [ a; b ] -> if equal a b then Some vunit else None
-  | Lt, [ VInt a; VInt b ] -> if Int64.compare a b < 0 then Some vunit else None
+  | Lt, [ VInt a; VInt b ] -> if Bigint.compare a b < 0 then Some vunit else None
   | Lt, [ VStr a; VStr b ] -> if String.compare a b < 0 then Some vunit else None
   | Uncons, [ VList (h :: t) ] -> Some (VTuple [| h; VList t |])
   | Uncons, [ VList [] ] -> None
   | Uncons, _ -> fail "(:)? はリストにだけ聞けます"
   | FromCodePoint, [ VInt n ] ->
-      if Int64.compare n 0L >= 0 && Int64.compare n 0x10FFFFL <= 0 && Uchar.is_valid (Int64.to_int n)
-      then Some (VChar (Int64.to_int n)) else None
+      (match Bigint.to_int_opt n with
+       | Some n when n >= 0 && n <= 0x10FFFF && Uchar.is_valid n -> Some (VChar n)
+       | _ -> None)
   | UnconsScalar, [ VStr "" ] -> None
   | UnconsScalar, [ VStr s ] ->
       let d = String.get_utf_8_uchar s 0 in
@@ -297,11 +281,11 @@ let test t args =
       Some (VTuple [| VChar (Uchar.to_int (Uchar.utf_decode_uchar d)); VStr (String.sub s k (String.length s - k)) |])
   | SliceSpan, [ VStr s; VTuple [| VInt a; VInt b |] ] ->
       (* [a, b) のバイトの区間。両端が字の切れ目にないとき、範囲の外のときは、切り出せない *)
-      let n = Int64.of_int (String.length s) in
-      let edge i = i = 0 || i = String.length s || Char.code s.[i] land 0xC0 <> 0x80 in
-      if 0L <= a && a <= b && b <= n && edge (Int64.to_int a) && edge (Int64.to_int b) then
-        Some (VStr (String.sub s (Int64.to_int a) (Int64.to_int (Int64.sub b a))))
-      else None
+      let n = String.length s in
+      let edge i = i = 0 || i = n || Char.code s.[i] land 0xC0 <> 0x80 in
+      (match Bigint.to_int_opt a, Bigint.to_int_opt b with
+       | Some a, Some b when 0 <= a && a <= b && b <= n && edge a && edge b -> Some (VStr (String.sub s a (b - a)))
+       | _ -> None)
   | _ -> fail ("演算の引数が合いません: " ^ test_name t)
 
 let overlap = "2つの条件が同時に成り立ちました"
@@ -460,7 +444,7 @@ let run (groups : group list) =
 (* リストは <...>。Up / Down の値は、形が似ていてもリストとは表示しない *)
 let rec show v =
   match v with
-  | VInt n -> Int64.to_string n
+  | VInt n -> Bigint.to_string n
   | VStr s -> quote s
   | VChar c -> quote_char c
   | VTuple xs ->
