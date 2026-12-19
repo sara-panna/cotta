@@ -23,6 +23,9 @@ static pn_val 両方;
 static pn_val 足す;
 static pn_val main_value; /* main */
 
+/* ---- 直接呼ぶ関数の宣言 ---- */
+static pn_val 足す_direct(pn_obj *, pn_val);
+
 /* ---- 宣言した和の構成子の番号 ---- */
 enum PN_AUTOGEN_色_RED_色_GREEN_色_BLUE : uint32_t { PN_色_RED = 1, PN_色_GREEN = 2, PN_色_BLUE = 3 };
 
@@ -81,13 +84,13 @@ static pn_val 両方_fn(pn_obj *, pn_val n) {
   return pn_tuple(2, (pn_val[]){ tmp, r });
 }
 
-static pn_val 足す_fn2(pn_obj *clo, pn_val b) {
+static pn_val 足す_direct(pn_obj *clo, pn_val b) {
   pn_val a = pn_take(clo, 0);
   return pn_add(a, b);
 }
 
 static pn_val 足す_fn(pn_obj *, pn_val a) {
-  return pn_closure(足す_fn2, 1, (pn_val[]){ a });
+  return pn_closure(足す_direct, 1, (pn_val[]){ a });
 }
 
 static void sara_consts(void) {
@@ -116,7 +119,7 @@ static void sara_init(void) {
   pn_val tmp2 = pn_apply(pn_dup(赤か), pn_inject(2, 3, pn_unit));
   pn_val tmp3 = pn_apply(pn_dup(両方), pn_sub(int_0, int_3));
   pn_val tmp4 = pn_apply(pn_dup(両方), int_12);
-  main_value = pn_tuple(5, (pn_val[]){ tmp, tmp2, tmp3, tmp4, pn_apply(pn_apply(pn_dup(足す), int_3), int_2) });
+  main_value = pn_tuple(5, (pn_val[]){ tmp, tmp2, tmp3, tmp4, pn_direct(足す_direct, 1, (pn_val[]){ int_3 }, int_2) });
 }
 
 static void sara_cleanup(void) {

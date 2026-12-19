@@ -31,6 +31,7 @@ let error msg = raise (Cgen_error msg)
 (* ---- 自由変数 ---- *)
 
 let rec fv = function
+  | Var ("%par_fork" | "%par_join") -> S.empty (* sara2c --par のレーン(par.ml)。名前ではなく、ランタイムの呼び出し *)
   | Var x -> S.singleton x
   | Const _ -> S.empty
   | Let (x, v, k) -> S.union (fv v) (S.remove x (fv k))
@@ -473,6 +474,15 @@ let rec expr g fc env (e : core) : v =
       let env' = bind g fc env x (fv k) v in
       let r = expr g fc env' k in
       close_scope g fc env env' r
+  | App (Var "%par_fork", Lam (x, b)) ->
+      (* sara2c --par: レーンを作る(par.ml)。作るだけで、失敗しない。レーンの入れ物 pn_lane は、この関数のスタックに置く *)
+      let lane = local_name g fc "lane" in
+      emit fc "pn_lane %s;" lane;
+      closure ~fork:lane g fc env ~param:x ~body:b
+  | App (Var "%par_join", t) ->
+      (* レーンの答えを受け取る。レーンのエラーはここで出る *)
+      let vt = expr g fc env t in
+      combine ~call:true (Printf.sprintf "pn_join(%s)" vt.code) [ vt ]
   | App (f, a) -> (
       match direct_call g env e with
       | Some (d, args) ->
@@ -621,6 +631,7 @@ and ret g fc env v =
 (* 関数の末尾の位置。どの道も return で終わる *)
 and tail_expr g fc env (e : core) : unit =
   match e with
+  | App (Var ("%par_fork" | "%par_join"), _) -> ret g fc env (expr g fc env e)
   | App (f, a) -> (
       match direct_call g env e with
       | Some (d, args) ->
@@ -952,7 +963,7 @@ and direct_parts g fc env (d : direct) args : v list * v =
 (* lam を C の関数に切り出して、使う名前を捕まえたクロージャを作る。
    定義(大域の名前)は捕まえず、呼ばれたときに C の大域変数から読む。rec の組の仲間も、そうしてたがいに呼べる。
    中の関数は外の関数より先に書くので、前方宣言は要らない *)
-and closure g fc env ~param ~body : v =
+and closure ?fork g fc env ~param ~body : v =
   let free = S.remove param (fv body) in
   S.iter
     (fun x -> if not (M.mem x env.vars) && not (List.mem_assoc x g.globals) then error ("未定義の名前: " ^ x))
@@ -983,13 +994,15 @@ and closure g fc env ~param ~body : v =
   Buffer.add_string g.fns (header ^ " {\n");
   Buffer.add_buffer g.fns fc2.buf;
   Buffer.add_string g.fns "}\n\n";
+  (* --par のレーンは、クロージャを作らずに、関数と捕まえる値をレーンの入れ物に置く *)
+  let make = match fork with None -> "pn_closure(" | Some lane -> "pn_fork(&" ^ lane ^ ", " in
   match caps with
-  | [] -> atom (Printf.sprintf "pn_closure(%s, 0, nullptr)" fname)
+  | [] -> atom (Printf.sprintf "%s%s, 0, nullptr)" make fname)
   | _ ->
       (* あとで使わない名前は、クロージャへ移す *)
       let vs = List.map (use_var g fc env) caps in
       combine ~call:false
-        (Printf.sprintf "pn_closure(%s, %d, (pn_val[]){ %s })" fname (List.length caps)
+        (Printf.sprintf "%s%s, %d, (pn_val[]){ %s })" make fname (List.length caps)
            (String.concat ", " (List.map (fun v -> v.code) vs)))
         vs
 
@@ -999,7 +1012,7 @@ and closure g fc env ~param ~body : v =
    引数と結果は、いまは Int(int64_t)だけ *)
 type export = { sara : string; cname : string; arity : int; sigtext : string }
 
-let generate ?(lib : (string * export list) option) ~(source : string) (groups : group list) : string =
+let generate ?(lib : (string * export list) option) ?(par = false) ~(source : string) (groups : group list) : string =
   Hashtbl.reset seen_enums;
   let g =
     {
@@ -1091,7 +1104,9 @@ let generate ?(lib : (string * export list) option) ~(source : string) (groups :
         (fun d ->
           init.def <- cname d;
           let v = expr g init empty d.value in
-          emit init "%s = %s;" (cname d) v.code;
+          (* --par: 大域の値は、作ったらすぐ不滅にする(どのスレッドからも読むだけになる)。main は main のスレッドだけが使う *)
+          if par && d.name <> "main" then emit init "%s = pn_global(%s);" (cname d) v.code
+          else emit init "%s = %s;" (cname d) v.code;
           if not recursive then g.globals <- (d.name, cname d) :: g.globals)
         defs)
     groups;
@@ -1104,6 +1119,10 @@ let generate ?(lib : (string * export list) option) ~(source : string) (groups :
   let b = Buffer.create 8192 in
   let add = Buffer.add_string b in
   (match lib with
+   | None when par ->
+       add (Printf.sprintf "/* sara2c --par が %s から生成した ISO C23 のコード(並列束のレーンを、ほかのスレッドでも動かす) */\n" source);
+       add "/* ビルド: cc -std=c2x -O2 -pthread prog.c -o prog(スレッドの数は環境変数 PN_THREADS) */\n\n";
+       add "#define PN_PAR 1\n"
    | None ->
        add (Printf.sprintf "/* sara2c が %s から生成した ISO C23 のコード */\n" source);
        add "/* ビルド: cc -std=c2x -O2 prog.c -o prog */\n\n"
