@@ -2,12 +2,14 @@
 
    使い方: sara2c [-o 出力.c] ファイル.sara
            出力先を省くと標準出力に書く。出力はランタイム込みの単体の C ファイル。
+           sara2c --par [-o 出力.c] ファイル.sara
+           並列束のレーンを、ほかのスレッドでも動かすプログラムにする(par.ml。cc に -pthread を付ける)。
            sara2c --lib -o 出力先/Mod ファイル.sara
            ライブラリとして出力する。出力先/Mod_sara.c と Mod_sara.h と Mod.hs(Haskell の束縛)を書く。
            シグネチャを書いた定義を公開する(いまは Int だけを受け渡す。libgen.ml)。 *)
 
 let usage () =
-  prerr_endline "使い方: sara2c [-o 出力.c] ファイル.sara";
+  prerr_endline "使い方: sara2c [--par] [-o 出力.c] ファイル.sara";
   prerr_endline "        sara2c --lib -o 出力先/Mod ファイル.sara   (Mod_sara.c と Mod_sara.h と Mod.hs を書く)";
   exit 2
 
@@ -31,8 +33,11 @@ let drop_main (groups : Core.group list) : Core.group list =
       groups
 
 let () =
+  let args = List.tl (Array.to_list Sys.argv) in
+  let par = List.mem "--par" args in
+  let args = List.filter (fun a -> a <> "--par") args in
   let lib, out, path =
-    match List.tl (Array.to_list Sys.argv) with
+    match args with
     | [ "--lib"; "-o"; o; p ] | [ "--lib"; p; "-o"; o ] | [ "-o"; o; "--lib"; p ] -> (true, Some o, p)
     | [ "-o"; o; p ] when p <> "--lib" && o <> "--lib" -> (false, Some o, p)
     | [ p; "-o"; o ] when p <> "--lib" && o <> "--lib" -> (false, Some o, p)
@@ -42,6 +47,7 @@ let () =
   let src = In_channel.with_open_bin path In_channel.input_all in
   let source = Filename.basename path in
   try
+    if lib && par then raise (Libgen.Lib_error "--par と --lib は一緒に使えません");
     if lib then begin
       let o = Option.get out in
       let modname = Filename.basename o in
@@ -57,7 +63,9 @@ let () =
       write (o ^ ".hs") (Libgen.haskell ~source ~modname exports)
     end
     else
-      let c = Cgen.generate ~source (Front.compile src) in
+      let groups = Front.compile src in
+      let groups = if par then Par.program groups else groups in
+      let c = Cgen.generate ~par ~source groups in
       match out with None -> print_string c | Some o -> write o c
   with Front.Compile_error m | Cgen.Cgen_error m | Libgen.Lib_error m ->
     prerr_endline ("コンパイルエラー: " ^ m);

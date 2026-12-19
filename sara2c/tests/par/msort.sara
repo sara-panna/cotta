@@ -1,0 +1,24 @@
+(* 出力: main = (<0, 1, 1, 2, 3, 4, 5, 5, 6, 9> | 36) *)
+(* マージソート。分けた 2 つを並列束で並べ替える(--par ではレーンがほかのスレッドで動く) *)
+split : (Int* | Int*) => Int* => (Int* | Int*);
+rec split acc := _ -> (:)? -> {
+  Up(h | t) |-> acc -> (a | b) |-> t -> split (b | (h | a) -> (:)) ;
+  Down |-> acc
+};
+merge : (Int* | Int*) => Int*;
+rec merge := _ -> (xs | ys) |-> xs -> (:)? -> {
+  Up(x | xt) |-> ys -> (:)? -> {
+     Up(y | yt) |-> { (x < y)? -> (x | (xt | ys) -> merge) -> (:) ; else -> (y | (xs | yt) -> merge) -> (:) } ;
+     Down |-> xs } ;
+  Down |-> ys
+};
+msort : Int* => Int*;
+rec msort := _ -> xs |-> xs -> (:)? -> {
+  Up(h | t) |-> t -> (:)? -> {
+    Up |-> xs -> split (<> | <>) -> (a | b) |-> ((a -> msort) | (b -> msort)) -> merge ;
+    Down |-> xs } ;
+  Down |-> xs
+};
+sum : Int => Int* => Int;
+rec sum acc := _ -> (:)? -> { Up(h | t) |-> t -> sum (h + acc) ; Down |-> acc };
+main := <3, 1, 4, 1, 5, 9, 2, 6, 5, 0> -> msort -> s |-> (s | s -> sum 0);

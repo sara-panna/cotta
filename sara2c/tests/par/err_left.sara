@@ -1,0 +1,6 @@
+(* レーンが 2 つとも止まるとき、左のレーンのエラーを報告する(ふつうに左から計算したときと同じ) *)
+slow : Int => Int;
+rec slow := _ -> n |-> { (n = 0)? -> 1 / 0 ; else -> (n - 1) -> slow };
+fast : Int => Int;
+fast := _ -> n |-> n mod 0;
+main := (300000 -> slow | 1 -> fast);
