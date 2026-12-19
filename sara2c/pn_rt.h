@@ -1,10 +1,12 @@
 /* pn_rt.h -- sara2c のランタイム (ISO C23)
  *
- * 値はすべてヒープ上の pn_obj で、参照カウントで解放する。
+ * 値はヒープ上の pn_obj で、参照カウントで解放する。ただし Int と Char は箱に入れない(下の「即値」)。
  *   - 変数を使うときは pn_dup、使い終わったら pn_drop。
  *   - 関数に渡した引数と、関数が返す値は「所有」している(受け取った側が drop する)。
  *   - 末尾呼び出しはトランポリンで行うので、末尾再帰はスタックを積まない。
  *   - 定数と unit / 1 番目の構成子 () / 2 番目の構成子 () は不滅(rc = PN_IMMORTAL)で、dup / drop は何もしない。
+ *   - Int と Char は、ポインタの下位 2 ビットに印を付けた即値(確保しない。dup / drop は何もしない)。
+ *     ポインタに入らない大きさの Int だけ、PN_INT の箱に入れる。値の種類は pn_kind_of で見る(v->kind は箱のときだけ)。
  * 値の約束は stage0 のインタプリタ(core.ml)と同じ:
  *   和のタグは構成子の位置(1 始まり)。0 はどのタグでもない。
  *   比較の結果などは、1 番目(成り立つ。Up)か 2 番目(成り立たない。Down)。
@@ -60,6 +62,13 @@ enum : uint32_t { PN_IMMORTAL = UINT32_MAX };
 
 /* 使わない関数があっても警告しない */
 #define PN_API [[maybe_unused]] static
+/* 値を 1 つ扱うたびに通る小さな関数(dup / drop、種類を見る、即値)。呼び出しにせず、必ずその場に展開する。
+   展開しないと、即値の分かれ道が増えたぶんだけ gcc が展開をやめ、遅くなる */
+#if defined(__GNUC__) || defined(__clang__)
+#  define PN_HOT [[maybe_unused]] static inline __attribute__((always_inline))
+#else
+#  define PN_HOT [[maybe_unused]] static inline
+#endif
 
 typedef struct pn_obj pn_obj;
 typedef pn_obj *pn_val;
@@ -82,15 +91,47 @@ struct pn_obj {
   enum pn_kind kind;
   uint8_t tag;   /* PN_INJECT: タグ(その和の中の位置) */
   uint8_t sum;   /* PN_INJECT: 和の番号。構成子の正体は(和の番号, タグ)。分岐でも確かめる */
+  uint8_t cls;   /* 確保の大きさの組(下の「置き場」)。PN_POOL_NONE なら malloc / free だけ */
   uint32_t n;    /* PN_TUPLE / PN_INJECT / PN_FUN: f の個数。PN_STR: バイト数。PN_LIST: 長さ。PN_BUF: 容量 */
   union {
     int64_t i;   /* PN_INT。PN_CHAR: Unicode のスカラ値。PN_LIST: 配列の中の始まり。PN_BUF: 持っている要素の始まり(lo) */
     pn_fn fn;    /* PN_FUN */
+    pn_obj *next; /* 置き場で、次の空き */
   } u;
   pn_val f[];    /* PN_STR では UTF-8 のバイト列(NUL 終端)として使う */
 };
 
 static_assert(sizeof(void *) >= 4, "pointer size");
+
+/* ---- 即値 ----
+   確保した値のアドレスは 4 の倍数なので、下位 2 ビットが空いている。そこに印を付けて、値をポインタに直接入れる。
+     ...01: Int。上位のビットが値(ポインタの幅 - 2 ビットの符号つき。64 ビットなら 62 ビット)
+     ...11: Char。上位のビットが Unicode のスカラ値
+   これに入らない Int(64 ビットなら ±2^61 の外)は、これまでどおり PN_INT の箱に入れる。
+   同じ数がいつも同じ形になる(入るなら必ず即値)ので、比べるときに形を気にしなくてよい。 */
+enum : uintptr_t { PN_IMM_MASK = 3, PN_IMM_INT = 1, PN_IMM_CHAR = 3 };
+#define PN_IMM_MAX (INTPTR_MAX >> 2)
+#define PN_IMM_MIN (-PN_IMM_MAX - 1)
+
+PN_HOT bool pn_is_imm(pn_val v) { return ((uintptr_t)v & 1u) != 0; }
+
+PN_HOT pn_val pn_imm(int64_t i, uintptr_t mark) {
+  return (pn_val)(((uintptr_t)(intptr_t)i << 2) | mark);
+}
+
+/* 値の種類(借用)。即値でも箱でも同じ答え */
+PN_HOT enum pn_kind pn_kind_of(pn_val v) {
+  uintptr_t b = (uintptr_t)v & PN_IMM_MASK;
+  if (b == PN_IMM_INT) return PN_INT;
+  if (b == PN_IMM_CHAR) return PN_CHAR;
+  return v->kind;
+}
+
+/* Int と Char の中身(借用)。符号つきの右シフトは、gcc と clang では算術シフト */
+PN_HOT int64_t pn_ival(pn_val v) {
+  if (pn_is_imm(v)) return (int64_t)((intptr_t)(uintptr_t)v >> 2);
+  return v->u.i;
+}
 
 static PN_TLS uint64_t pn_allocs;
 static PN_TLS uint64_t pn_frees;
@@ -154,14 +195,47 @@ PN_API void pn_raw_free(pn_val o) {
   if (h->next != nullptr) h->next->prev = h->prev;
   free(h);
 }
-#else
-#  define pn_raw_alloc malloc
-#  define pn_raw_free free
+#endif
+
+/* ---- 置き場 ----
+   小さい値(ヘッダーのあとが 8 バイト × PN_POOL_SLOTS まで)は、大きさの組ごとに、解放したものを取っておいて使い回す。
+   組の番号は、ヘッダーのあとのバイト数を 8 で切り上げたもの(和の構成子は 1、2 つの組は 2)。
+   malloc / free を呼ぶ回数が減る。取っておくのは組ごとに PN_POOL_KEEP 個までで、それより多いと free する。
+   置き場はスレッドごと(PN_TLS)。
+   ライブラリ(PN_LIB)では使わない: エラーのとき、その呼び出しで確保した値を見出しの列でたどって全部解放するため。
+   PN_STATS の allocs / frees は、使い回しても 1 回ずつ数える(値を作った回数と捨てた回数)。 */
+enum : uint8_t { PN_POOL_SLOTS = 4, PN_POOL_NONE = UINT8_MAX };
+enum : uint32_t { PN_POOL_KEEP = 1u << 16 };
+#ifndef PN_LIB
+static PN_TLS pn_obj *pn_pool[PN_POOL_SLOTS + 1];
+static PN_TLS uint32_t pn_pool_len[PN_POOL_SLOTS + 1];
 #endif
 
 PN_API pn_val pn_alloc(enum pn_kind kind, size_t extra) {
-  pn_val o = pn_raw_alloc(sizeof(pn_obj) + extra);
+  pn_val o;
+#ifdef PN_LIB
+  o = pn_raw_alloc(sizeof(pn_obj) + extra);
   if (o == nullptr) pn_fail("メモリが足りません");
+  o->cls = PN_POOL_NONE;
+#else
+  size_t words = (extra + sizeof(pn_val) - 1) / sizeof(pn_val);
+  if (words <= PN_POOL_SLOTS) {
+    uint8_t cls = (uint8_t)words;
+    o = pn_pool[cls];
+    if (o != nullptr) {
+      pn_pool[cls] = o->u.next;
+      pn_pool_len[cls]--;
+    } else {
+      o = malloc(sizeof(pn_obj) + words * sizeof(pn_val));
+      if (o == nullptr) pn_fail("メモリが足りません");
+    }
+    o->cls = cls;
+  } else {
+    o = malloc(sizeof(pn_obj) + extra);
+    if (o == nullptr) pn_fail("メモリが足りません");
+    o->cls = PN_POOL_NONE;
+  }
+#endif
   o->rc = 1;
   o->kind = kind;
   o->tag = 0;
@@ -173,13 +247,14 @@ PN_API pn_val pn_alloc(enum pn_kind kind, size_t extra) {
 }
 
 PN_API pn_val pn_immortal(pn_val v) {
+  if (pn_is_imm(v)) return v;
   v->rc = PN_IMMORTAL;
   pn_allocs--; /* 解放されないので live には数えない */
   return v;
 }
 
-PN_API inline pn_val pn_dup(pn_val v) {
-  if (v->rc != PN_IMMORTAL) v->rc++;
+PN_HOT pn_val pn_dup(pn_val v) {
+  if (!pn_is_imm(v) && v->rc != PN_IMMORTAL) v->rc++;
   return v;
 }
 
@@ -199,7 +274,7 @@ PN_API void pn_free(pn_val v) {
     {
       for (uint32_t i = from; i < to; i++) {
         pn_val c = o->f[i];
-        if (c->rc == PN_IMMORTAL) continue;
+        if (pn_is_imm(c) || c->rc == PN_IMMORTAL) continue;
         if (--c->rc == 0) {
           if (top == cap) {
             cap *= 2;
@@ -216,37 +291,38 @@ PN_API void pn_free(pn_val v) {
         }
       }
     }
+#ifdef PN_LIB
     pn_raw_free(o);
+#else
+    uint8_t cls = o->cls;
+    if (cls != PN_POOL_NONE && pn_pool_len[cls] < PN_POOL_KEEP) {
+      o->u.next = pn_pool[cls];
+      pn_pool[cls] = o;
+      pn_pool_len[cls]++;
+    } else free(o);
+#endif
     pn_frees++;
   }
   if (stack != small) free(stack);
 }
 
-PN_API inline void pn_drop(pn_val v) {
-  if (v->rc == PN_IMMORTAL) return;
+PN_HOT void pn_drop(pn_val v) {
+  if (pn_is_imm(v) || v->rc == PN_IMMORTAL) return;
   if (--v->rc == 0) pn_free(v);
 }
 
 /* ---- 構築 ---- */
 
-/* 小さな整数(木の高さ、0、1、2 など、よく出る値)は、起動時に作った不滅の値を使い回す。
-   確保も参照カウントも要らない。範囲は [PN_SMALL_LO, PN_SMALL_HI] */
-#define PN_SMALL_LO (-16)
-#define PN_SMALL_HI 1023
-static pn_val pn_small_ints[PN_SMALL_HI - PN_SMALL_LO + 1];
-
-PN_API pn_val pn_int(int64_t i) {
-  if (i >= PN_SMALL_LO && i <= PN_SMALL_HI) return pn_small_ints[i - PN_SMALL_LO];
+/* Int は、ポインタに入るなら即値(確保しない)。入らないときだけ箱に入れる */
+PN_HOT pn_val pn_int(int64_t i) {
+  if (i >= PN_IMM_MIN && i <= PN_IMM_MAX) return pn_imm(i, PN_IMM_INT);
   pn_val o = pn_alloc(PN_INT, 0);
   o->u.i = i;
   return o;
 }
 
-PN_API pn_val pn_char(int64_t c) {
-  pn_val o = pn_alloc(PN_CHAR, 0);
-  o->u.i = c;
-  return o;
-}
+/* Char はいつも即値(スカラ値は 21 ビット) */
+PN_HOT pn_val pn_char(int64_t c) { return pn_imm(c, PN_IMM_CHAR); }
 
 /* xs の所有権はタプルへ移る */
 PN_API pn_val pn_tuple(uint32_t n, pn_val *xs) {
@@ -276,11 +352,8 @@ PN_API pn_val pn_closure(pn_fn fn, uint32_t n, pn_val *caps) {
 
 /* ---- 定数(不滅) ---- */
 
-PN_API pn_val pn_const_int(int64_t i) {
-  if (i >= PN_SMALL_LO && i <= PN_SMALL_HI) return pn_small_ints[i - PN_SMALL_LO]; /* もう不滅 */
-  return pn_immortal(pn_int(i));
-}
-PN_API pn_val pn_const_char(int64_t c) { return pn_immortal(pn_char(c)); }
+PN_API pn_val pn_const_int(int64_t i) { return pn_immortal(pn_int(i)); } /* 即値ならそのまま */
+PN_API pn_val pn_const_char(int64_t c) { return pn_char(c); }
 
 PN_API pn_val pn_const_str(const char *s, size_t len) {
   if (len > UINT32_MAX) pn_fail("文字列が長すぎます");
@@ -295,27 +368,29 @@ PN_API inline const char *pn_str_data(pn_val v) { return (const char *)v->f; }
 
 /* ---- 分岐と射影 ---- */
 
-PN_API inline uint8_t pn_tag(pn_val v) {
-  if (v->kind != PN_INJECT) pn_fail("タグのない値は分岐できません");
+PN_HOT uint8_t pn_tag(pn_val v) {
+  if (pn_is_imm(v) || v->kind != PN_INJECT) pn_fail("タグのない値は分岐できません");
   return v->tag;
 }
 
 /* 分岐の前に、値がその和の構成子かを確かめる。色.Red と 形.Circle はどちらもタグ 1 なので、
    和の番号を見ないと別の型の値で別の枝が動いてしまう */
-PN_API inline void pn_check_sum(pn_val v, uint8_t sum) {
-  if (v->kind != PN_INJECT) pn_fail("タグのない値は分岐できません");
+PN_HOT void pn_check_sum(pn_val v, uint8_t sum) {
+  if (pn_is_imm(v) || v->kind != PN_INJECT) pn_fail("タグのない値は分岐できません");
   if (v->sum != sum) pn_fail("合う枝がありません");
 }
 
 /* 値 v(借用)が、和 sum の構成子 tag か。別の和の構成子が並ぶ分岐と、else のある分岐で使う */
-PN_API inline bool pn_is(pn_val v, uint8_t sum, uint8_t tag) { return v->sum == sum && v->tag == tag; }
+PN_HOT bool pn_is(pn_val v, uint8_t sum, uint8_t tag) {
+  return !pn_is_imm(v) && v->kind == PN_INJECT && v->sum == sum && v->tag == tag;
+}
 
 /* 借用。タグを持つ値 v が drop される前に dup すること */
 PN_API inline pn_val pn_payload(pn_val v) { return v->f[0]; }
 
 /* 番号 i は 1 始まり(① が 1) */
 PN_API pn_val pn_proj(pn_val t, uint32_t i) {
-  if (t->kind != PN_TUPLE || i < 1 || i > t->n) pn_fail("射影できません");
+  if (pn_kind_of(t) != PN_TUPLE || i < 1 || i > t->n) pn_fail("射影できません");
   pn_val r = pn_dup(t->f[i - 1]);
   pn_drop(t);
   return r;
@@ -323,7 +398,7 @@ PN_API pn_val pn_proj(pn_val t, uint32_t i) {
 
 /* 束を開く: t -> (x | y) |-> 。成分の数が名前の数と違えば止まる */
 PN_API void pn_open_check(pn_val t, uint32_t n) {
-  if (t->kind != PN_TUPLE) pn_fail("束でない値は開けません");
+  if (pn_kind_of(t) != PN_TUPLE) pn_fail("束でない値は開けません");
   if (t->n != n) {
     char msg[128];
     snprintf(msg, sizeof msg, "束の成分の数が合いません: %u つの名前で、%u つの束を開こうとしました",
@@ -378,7 +453,7 @@ PN_API pn_val pn_list(uint32_t n, pn_val *xs) {
 
 /* (h | t) -> (:)。h と t の所有権を受け取る */
 PN_API pn_val pn_cons(pn_val h, pn_val t) {
-  if (t->kind != PN_LIST) pn_fail("(:) の残りがリストではありません");
+  if (pn_kind_of(t) != PN_LIST) pn_fail("(:) の残りがリストではありません");
   uint32_t len = t->n;
   if (len == 0) {
     pn_val b = pn_buf(4);
@@ -422,7 +497,7 @@ PN_API pn_val pn_cons(pn_val h, pn_val t) {
 
 /* 空でないか(借用)。リストでなければ止まる */
 PN_API bool pn_list_nonempty(pn_val v) {
-  if (v->kind != PN_LIST) pn_fail("(:)? はリストにだけ聞けます");
+  if (pn_kind_of(v) != PN_LIST) pn_fail("(:)? はリストにだけ聞けます");
   return v->n > 0;
 }
 
@@ -461,7 +536,9 @@ PN_API pn_val pn_uncons_pair(pn_val xs) {
 
 /* ---- 呼び出し ---- */
 
-#define PN_TAILCALL ((pn_val)1)
+/* 末尾呼び出しの印。即値(下位ビットが 1)とぶつからないよう、静的な値のアドレスにする */
+static pn_obj pn_tailcall_mark;
+#define PN_TAILCALL (&pn_tailcall_mark)
 
 static PN_TLS pn_val pn_tail_f;
 static PN_TLS pn_val pn_tail_a;
@@ -503,7 +580,7 @@ PN_API inline pn_val pn_tailcall_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_
 /* 関数の本体が、捕まえた i 番目の値を自分のものにする。関数を持っているのが呼び出しだけ(rc が 1)なら、
    呼んだあとすぐ捨てられるので、写さずに移す(あとに () を置いておく)。共有されていれば dup する。
    こうしないと、rev acc のように捕まえて渡し続ける値が、いつも共有に見えて、リストを毎回写すことになる */
-PN_API inline pn_val pn_take(pn_obj *clo, uint32_t i) {
+PN_HOT pn_val pn_take(pn_obj *clo, uint32_t i) {
   if (clo->rc == 1) {
     pn_val v = clo->f[i];
     clo->f[i] = pn_unit;
@@ -522,6 +599,7 @@ PN_API pn_val pn_direct_run(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
   cl.o.kind = PN_FUN;
   cl.o.tag = 0;
   cl.o.sum = 0;
+  cl.o.cls = PN_POOL_NONE;
   cl.o.n = nc;
   cl.o.u.fn = fn;
   for (uint32_t i = 0; i < nc; i++) cl.o.f[i] = caps[i];
@@ -538,7 +616,7 @@ PN_API pn_val pn_apply(pn_val f, pn_val a) {
     if (f == nullptr) {
       r = pn_direct_run(pn_tail_dfn, pn_tail_dnc, pn_tail_dcaps, a);
     } else {
-      if (f->kind != PN_FUN) pn_fail("関数でない値を呼びました");
+      if (pn_kind_of(f) != PN_FUN) pn_fail("関数でない値を呼びました");
       r = f->u.fn(f, a);
       pn_drop(f);
     }
@@ -570,16 +648,35 @@ PN_API pn_val pn_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
 
 #define PN_ARITH(NAME, OPNAME, BODY)                                  \
   PN_API pn_val NAME(pn_val a, pn_val b) {                            \
-    if (a->kind != PN_INT || b->kind != PN_INT) pn_arg_error(OPNAME); \
-    int64_t x = a->u.i, y = b->u.i, r = 0;                            \
+    if (pn_kind_of(a) != PN_INT || pn_kind_of(b) != PN_INT)           \
+      pn_arg_error(OPNAME);                                           \
+    int64_t x = pn_ival(a), y = pn_ival(b), r = 0;                    \
     BODY                                                              \
     pn_drop(a);                                                       \
     pn_drop(b);                                                       \
     return pn_int(r);                                                 \
   }
 
-PN_ARITH(pn_add, "add", if (ckd_add(&r, x, y)) pn_fail("整数があふれました");)
-PN_ARITH(pn_sub, "sub", if (ckd_sub(&r, x, y)) pn_fail("整数があふれました");)
+PN_ARITH(pn_add_any, "add", if (ckd_add(&r, x, y)) pn_fail("整数があふれました");)
+PN_ARITH(pn_sub_any, "sub", if (ckd_sub(&r, x, y)) pn_fail("整数があふれました");)
+
+/* a と b がどちらも Int の即値か */
+PN_HOT bool pn_both_int_imm(pn_val a, pn_val b) {
+  return ((((uintptr_t)a ^ PN_IMM_INT) | ((uintptr_t)b ^ PN_IMM_INT)) & PN_IMM_MASK) == 0;
+}
+
+/* 即値どうしの足し算と引き算は、印の付いたまま計算する((x<<2|1) + (y<<2|1) - 1 = (x+y)<<2|1)。
+   印の付いた形であふれなければ、答えも即値に入る。あふれたら(即値の外。箱に入れるか、Int があふれる)、ふつうの道へ */
+PN_HOT pn_val pn_add(pn_val a, pn_val b) {
+  intptr_t r;
+  if (pn_both_int_imm(a, b) && !__builtin_add_overflow((intptr_t)a, (intptr_t)b - 1, &r)) return (pn_val)r;
+  return pn_add_any(a, b);
+}
+PN_HOT pn_val pn_sub(pn_val a, pn_val b) {
+  intptr_t r;
+  if (pn_both_int_imm(a, b) && !__builtin_sub_overflow((intptr_t)a, (intptr_t)b - 1, &r)) return (pn_val)r;
+  return pn_sub_any(a, b);
+}
 PN_ARITH(pn_mul, "mul", if (ckd_mul(&r, x, y)) pn_fail("整数があふれました");)
 /* ユークリッドの割り算: x = y·q + r、0 <= r < |y|。余りはいつも 0 以上(数学の mod と同じ。stage0 と同じ) */
 PN_ARITH(pn_div, "div",
@@ -605,6 +702,12 @@ PN_API int pn_str_cmp(pn_val a, pn_val b) {
    左から順に調べ、最後の要素はループで調べる(長いリストでも C のスタックが深くならない)。stage0 の Core.equal と同じ順 */
 PN_API bool pn_equal(pn_val a, pn_val b) {
   for (;;) {
+    /* 即値どうしは、ポインタが同じなら同じ値。即値と箱は等しくなりえない(入る Int はいつも即値) */
+    if (pn_is_imm(a) || pn_is_imm(b)) {
+      if (!pn_is_imm(a) && a->kind == PN_FUN) pn_fail("関数は比べられません");
+      if (!pn_is_imm(b) && b->kind == PN_FUN) pn_fail("関数は比べられません");
+      return a == b;
+    }
     if (a->kind == PN_FUN || b->kind == PN_FUN) pn_fail("関数は比べられません");
     if (a->kind != b->kind) return false;
     switch (a->kind) {
@@ -640,21 +743,32 @@ PN_API bool pn_equal(pn_val a, pn_val b) {
 }
 
 /* a と b の所有権を受け取り、比較の結果を bool で返す */
-PN_API bool pn_eq_b(pn_val a, pn_val b) {
+PN_API bool pn_eq_b_any(pn_val a, pn_val b) {
   bool r = pn_equal(a, b);
   pn_drop(a);
   pn_drop(b);
   return r;
 }
 
-PN_API bool pn_lt_b(pn_val a, pn_val b) {
+PN_API bool pn_lt_b_any(pn_val a, pn_val b) {
   bool r;
-  if (a->kind == PN_INT && b->kind == PN_INT) r = a->u.i < b->u.i;
-  else if (a->kind == PN_STR && b->kind == PN_STR) r = pn_str_cmp(a, b) < 0;
+  enum pn_kind ka = pn_kind_of(a), kb = pn_kind_of(b);
+  if (ka == PN_INT && kb == PN_INT) r = pn_ival(a) < pn_ival(b);
+  else if (ka == PN_STR && kb == PN_STR) r = pn_str_cmp(a, b) < 0;
   else pn_arg_error("lt");
   pn_drop(a);
   pn_drop(b);
   return r;
+}
+
+/* Int の即値どうしは、印の付いたまま比べられる(同じ印なので、大小も同じ)。即値は捨てなくてよい */
+PN_HOT bool pn_lt_b(pn_val a, pn_val b) {
+  if (pn_both_int_imm(a, b)) return (intptr_t)a < (intptr_t)b;
+  return pn_lt_b_any(a, b);
+}
+PN_HOT bool pn_eq_b(pn_val a, pn_val b) {
+  if (pn_both_int_imm(a, b)) return a == b;
+  return pn_eq_b_any(a, b);
 }
 
 
@@ -662,11 +776,11 @@ PN_API bool pn_lt_b(pn_val a, pn_val b) {
 
 /* <s1, s2, …> -> concat。リストの所有権を受け取る。確保は 1 回(長さを先に数える) */
 PN_API pn_val pn_concat(pn_val xs) {
-  if (xs->kind != PN_LIST) pn_fail("concat は Str のリストを受けます");
+  if (pn_kind_of(xs) != PN_LIST) pn_fail("concat は Str のリストを受けます");
   size_t len = 0;
   for (uint32_t i = 0; i < xs->n; i++) {
     pn_val s = pn_list_at(xs, i);
-    if (s->kind != PN_STR) pn_fail("concat はリストの中の Str だけをつなぎます");
+    if (pn_kind_of(s) != PN_STR) pn_fail("concat はリストの中の Str だけをつなぎます");
     len += s->n;
   }
   if (len > UINT32_MAX) pn_fail("文字列が長すぎます");
@@ -687,16 +801,16 @@ PN_API pn_val pn_concat(pn_val xs) {
 
 /* Char の番号。所有権を受け取る */
 PN_API pn_val pn_codePoint(pn_val c) {
-  if (c->kind != PN_CHAR) pn_arg_error("codePoint");
-  int64_t i = c->u.i;
+  if (pn_kind_of(c) != PN_CHAR) pn_arg_error("codePoint");
+  int64_t i = pn_ival(c);
   pn_drop(c);
   return pn_int(i);
 }
 
 /* Char を 1 字の Str にする。所有権を受け取る */
 PN_API pn_val pn_toStr(pn_val c) {
-  if (c->kind != PN_CHAR) pn_arg_error("toStr");
-  int64_t v = c->u.i;
+  if (pn_kind_of(c) != PN_CHAR) pn_arg_error("toStr");
+  int64_t v = pn_ival(c);
   pn_drop(c);
   char b[4];
   uint32_t k;
@@ -716,8 +830,8 @@ PN_API pn_val pn_toStr(pn_val c) {
 
 /* 番号の Char。サロゲートと範囲の外は nullptr。所有権を受け取る */
 PN_API pn_val pn_from_code_point(pn_val n) {
-  if (n->kind != PN_INT) pn_arg_error("fromCodePoint");
-  int64_t v = n->u.i;
+  if (pn_kind_of(n) != PN_INT) pn_arg_error("fromCodePoint");
+  int64_t v = pn_ival(n);
   pn_drop(n);
   if (v < 0 || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF)) return nullptr;
   return pn_char(v);
@@ -725,7 +839,7 @@ PN_API pn_val pn_from_code_point(pn_val n) {
 
 /* Str の UTF-8 のバイト数。所有権を受け取る */
 PN_API pn_val pn_lenBytes(pn_val s) {
-  if (s->kind != PN_STR) pn_arg_error("lenBytes");
+  if (pn_kind_of(s) != PN_STR) pn_arg_error("lenBytes");
   int64_t n = s->n;
   pn_drop(s);
   return pn_int(n);
@@ -733,7 +847,7 @@ PN_API pn_val pn_lenBytes(pn_val s) {
 
 /* 空でない Str か(借用) */
 PN_API bool pn_str_nonempty(pn_val v) {
-  if (v->kind != PN_STR) pn_arg_error("unconsScalar");
+  if (pn_kind_of(v) != PN_STR) pn_arg_error("unconsScalar");
   return v->n > 0;
 }
 
@@ -756,9 +870,9 @@ PN_API pn_val pn_uncons_scalar(pn_val s) {
 /* Str の [start, end) のバイトを切り出す。両端が字の切れ目にないとき、範囲の外のときは nullptr。
    s と span(束 (Int | Int))の所有権を受け取る */
 PN_API pn_val pn_slice_span(pn_val s, pn_val span) {
-  if (s->kind != PN_STR || span->kind != PN_TUPLE || span->n != 2
-      || span->f[0]->kind != PN_INT || span->f[1]->kind != PN_INT) pn_arg_error("sliceSpan");
-  int64_t a = span->f[0]->u.i, b = span->f[1]->u.i, n = s->n;
+  if (pn_kind_of(s) != PN_STR || pn_kind_of(span) != PN_TUPLE || span->n != 2
+      || pn_kind_of(span->f[0]) != PN_INT || pn_kind_of(span->f[1]) != PN_INT) pn_arg_error("sliceSpan");
+  int64_t a = pn_ival(span->f[0]), b = pn_ival(span->f[1]), n = s->n;
   const unsigned char *p = (const unsigned char *)pn_str_data(s);
   pn_val r = nullptr;
   if (0 <= a && a <= b && b <= n && (a == n || (p[a] & 0xC0) != 0x80) && (b == n || (p[b] & 0xC0) != 0x80)) {
@@ -815,9 +929,9 @@ PN_API void pn_show_str(FILE *o, pn_val v) {
 }
 
 PN_API void pn_show(FILE *o, pn_val v) {
-  switch (v->kind) {
-    case PN_INT: fprintf(o, "%" PRId64, v->u.i); break;
-    case PN_CHAR: pn_show_char(o, v->u.i); break;
+  switch (pn_kind_of(v)) {
+    case PN_INT: fprintf(o, "%" PRId64, pn_ival(v)); break;
+    case PN_CHAR: pn_show_char(o, pn_ival(v)); break;
     case PN_STR: pn_show_str(o, v); break;
     case PN_FUN: fputs("<関数>", o); break;
     case PN_TUPLE:
@@ -877,11 +991,6 @@ PN_API void pn_init(void) {
   sigemptyset(&sa.sa_mask);
   sigaction(SIGSEGV, &sa, nullptr);
 #endif
-  for (int64_t i = PN_SMALL_LO; i <= PN_SMALL_HI; i++) {
-    pn_val o = pn_alloc(PN_INT, 0);
-    o->u.i = i;
-    pn_small_ints[i - PN_SMALL_LO] = pn_immortal(o);
-  }
   pn_unit = pn_immortal(pn_tuple(0, nullptr));
   pn_tag1_unit = pn_immortal(pn_inject(PN_SUM_1, PN_TAG_1, pn_unit));
   pn_tag2_unit = pn_immortal(pn_inject(PN_SUM_1, PN_TAG_2, pn_unit));
@@ -890,6 +999,17 @@ PN_API void pn_init(void) {
 
 /* PN_STATS=1 で確保・解放・live を表示する(そのとき live が 0 でなければ終了コード 2) */
 PN_API int pn_finish(void) {
+#ifndef PN_LIB
+  /* 置き場に取っておいたものを返す(valgrind などで、残っているように見えないように) */
+  for (uint32_t c = 0; c <= PN_POOL_SLOTS; c++) {
+    while (pn_pool[c] != nullptr) {
+      pn_obj *o = pn_pool[c];
+      pn_pool[c] = o->u.next;
+      free(o);
+    }
+    pn_pool_len[c] = 0;
+  }
+#endif
   int64_t live = (int64_t)pn_allocs - (int64_t)pn_frees;
   if (getenv("PN_STATS") != nullptr)
     fprintf(stderr, "allocs=%" PRIu64 " frees=%" PRIu64 " live=%" PRId64 "\n",
@@ -1007,8 +1127,8 @@ PN_API void pn_lib_leave(void) {
 
 /* 結果の Int を取り出す(所有権を受け取る) */
 PN_API int64_t pn_lib_int(pn_val v) {
-  if (v->kind != PN_INT) pn_fail("結果が Int ではありません");
-  int64_t i = v->u.i;
+  if (pn_kind_of(v) != PN_INT) pn_fail("結果が Int ではありません");
+  int64_t i = pn_ival(v);
   pn_drop(v);
   return i;
 }
