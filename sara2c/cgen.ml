@@ -995,7 +995,11 @@ and closure g fc env ~param ~body : v =
 
 (* ---- プログラム全体 ---- *)
 
-let generate ~(source : string) (groups : group list) : string =
+(* ライブラリとして出力するとき(sara2c --lib)に公開する関数。sara の名前、C の名前(Mod_sumTo)、引数の数。
+   引数と結果は、いまは Int(int64_t)だけ *)
+type export = { sara : string; cname : string; arity : int; sigtext : string }
+
+let generate ?(lib : (string * export list) option) ~(source : string) (groups : group list) : string =
   Hashtbl.reset seen_enums;
   let g =
     {
@@ -1013,6 +1017,15 @@ let generate ~(source : string) (groups : group list) : string =
       strs = 0;
     }
   in
+  (* 公開する関数の C の名前は外から見えるので、ほかの名前より先に取っておく *)
+  (match lib with
+   | Some (modname, exports) ->
+       List.iter
+         (fun n ->
+           Hashtbl.replace g.file_names n ();
+           Hashtbl.replace g.all_names n ())
+         ((modname ^ "_leaks") :: List.map (fun e -> e.cname) exports)
+   | None -> ());
   (* 定義の名前を先に全部決める(関数の中の名前が、あとの定義の名前とぶつからないように) *)
   let names =
     List.concat_map
@@ -1083,14 +1096,21 @@ let generate ~(source : string) (groups : group list) : string =
         defs)
     groups;
   let main_global =
-    match List.assoc_opt "main" g.globals with
-    | Some c -> c
-    | None -> error "main がありません"
+    match List.assoc_opt "main" g.globals, lib with
+    | Some c, _ -> c
+    | None, Some _ -> ""
+    | None, None -> error "main がありません"
   in
   let b = Buffer.create 8192 in
   let add = Buffer.add_string b in
-  add (Printf.sprintf "/* sara2c が %s から生成した ISO C23 のコード */\n" source);
-  add "/* ビルド: cc -std=c2x -O2 prog.c -o prog */\n\n";
+  (match lib with
+   | None ->
+       add (Printf.sprintf "/* sara2c が %s から生成した ISO C23 のコード */\n" source);
+       add "/* ビルド: cc -std=c2x -O2 prog.c -o prog */\n\n"
+   | Some (m, _) ->
+       add (Printf.sprintf "/* sara2c --lib が %s から生成した ISO C23 のコード(ライブラリ。main はない) */\n" source);
+       add (Printf.sprintf "/* ビルド: cc -std=c2x -O2 -c %s_sara.c(公開する関数は %s_sara.h に宣言してある) */\n\n" m m);
+       add "#define PN_LIB 1\n");
   add Runtime.header;
   (* 1 番目と 2 番目の構成子の名前(標準が決める)。別名(標準が付けたもの)も同じ値の名前にする *)
   add (Printf.sprintf "\n/* 1 番目と 2 番目の構成子(%s と %s)の名前 */\nenum : uint8_t { %s = PN_TAG_1, %s = PN_TAG_2 };\n"
@@ -1122,9 +1142,11 @@ let generate ~(source : string) (groups : group list) : string =
   add "static void sara_init(void) {\n";
   Buffer.add_buffer b init.buf;
   add "}\n\n";
-  add "static void sara_cleanup(void) {\n";
-  List.iter (fun (_, c) -> add (Printf.sprintf "  pn_drop(%s);\n" c)) names;
-  add "}\n\n";
+  if lib = None then begin
+    add "static void sara_cleanup(void) {\n";
+    List.iter (fun (_, c) -> add (Printf.sprintf "  pn_drop(%s);\n" c)) names;
+    add "}\n\n"
+  end;
   add "/* ---- 構成子の名前の表(和ごと。0 番目は使わない) ---- */\n";
   List.iteri
     (fun i sum ->
@@ -1132,6 +1154,40 @@ let generate ~(source : string) (groups : group list) : string =
              (String.concat ""
                 (List.map (fun (c : Prelude.ctor) -> ", " ^ c_string c.cname) (Prelude.members sum)))))
     (Prelude.sums ());
+  match lib with
+  | Some (modname, exports) ->
+      add (Printf.sprintf "\n#include \"%s_sara.h\"\n" modname);
+      add "\n/* 最初の呼び出しで 1 回だけ(pthread_once)。作った値は、このあと不滅になる */\n";
+      add "static void sara_lib_setup(void) {\n";
+      List.iteri (fun i _ -> add (Printf.sprintf "  pn_sum_names[%d] = pn_names_%d;\n" (i + 1) (i + 1)))
+        (Prelude.sums ());
+      add "  pn_init();\n  sara_consts();\n  sara_init();\n}\n";
+      add "\n/* ---- 公開する関数 ---- */\n";
+      List.iter
+        (fun e ->
+          let global =
+            match List.assoc_opt e.sara g.globals with
+            | Some c -> c
+            | None -> error ("公開する定義が見つかりません: " ^ e.sara)
+          in
+          let params = List.init e.arity (fun i -> Printf.sprintf "int64_t a%d, " (i + 1)) in
+          add (Printf.sprintf "\n/* %s */\nint %s(%sint64_t *out, char *err, size_t err_cap) {\n"
+                 (String.map (function '*' | '/' -> '_' | ch -> ch) e.sigtext) e.cname (String.concat "" params));
+          add "  if (!pn_lib_enter(err, err_cap)) return 1;\n";
+          add "  jmp_buf jb;\n  pn_jmp = &jb;\n";
+          add "  if (setjmp(jb) != 0) {\n    pn_lib_error(err, err_cap);\n    return 1;\n  }\n";
+          let call =
+            List.fold_left
+              (fun f i -> Printf.sprintf "pn_apply(%s, pn_int(a%d))" f (i + 1))
+              (Printf.sprintf "pn_dup(%s)" global) (List.init e.arity Fun.id)
+          in
+          add (Printf.sprintf "  int64_t r = pn_lib_int(%s);\n" call);
+          add "  pn_lib_leave();\n  *out = r;\n  return 0;\n}\n")
+        exports;
+      add "\n/* 試験用: 呼び出しの終わりに残っていた値の数(参照カウントの漏れ)。いつも 0 のはず */\n";
+      add (Printf.sprintf "uint64_t %s_leaks(void) { return atomic_load(&pn_lib_leaks); }\n" modname);
+      Buffer.contents b
+  | None ->
   add "\nint main(void) {\n";
   (* 構成子の名前の表(pn_show が使う): 和ごとに、タグ(1 始まり)で引く *)
   List.iteri (fun i _ -> add (Printf.sprintf "  pn_sum_names[%d] = pn_names_%d;\n" (i + 1) (i + 1)))

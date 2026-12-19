@@ -13,6 +13,15 @@
 #ifndef PN_RT_H
 #define PN_RT_H
 
+/* PN_LIB: ライブラリとして出力したとき(sara2c --lib)。生成した .c が、この見出しの前で定義する。
+   main を持たず、公開した関数を外(Haskell など)から呼ぶ。そのため:
+   - 実行時エラーで exit しない。呼び出しの入口に戻り(longjmp)、その呼び出しで確保した値を全部解放して、エラーを返す。
+   - 呼び出しの状態(末尾呼び出しの受け渡し、数え上げ)は thread_local。どのスレッドからでも同時に呼べる。
+   - 大域の定義の値は、最初の呼び出しで 1 回だけ作り(pthread_once)、そのあとは不滅にして、読むだけにする。
+   - スタックは、あふれる前に止める(シグナルは使わない)。 */
+#ifdef PN_LIB
+#  define _GNU_SOURCE 1  /* pthread_getattr_np */
+#endif
 #define _XOPEN_SOURCE 700  /* sigaltstack など */
 
 #include <inttypes.h>
@@ -30,7 +39,16 @@
 #  define ckd_mul(r, a, b) __builtin_mul_overflow((a), (b), (r))
 #endif
 
-#if defined(__unix__) || defined(__APPLE__)
+#ifdef PN_LIB
+#  include <pthread.h>
+#  include <setjmp.h>
+#  include <stdatomic.h>
+#  define PN_TLS thread_local
+#else
+#  define PN_TLS
+#endif
+
+#if !defined(PN_LIB) && (defined(__unix__) || defined(__APPLE__))
 #  include <signal.h>
 #  include <sys/resource.h>
 #  include <unistd.h>
@@ -74,21 +92,75 @@ struct pn_obj {
 
 static_assert(sizeof(void *) >= 4, "pointer size");
 
-static uint64_t pn_allocs;
-static uint64_t pn_frees;
+static PN_TLS uint64_t pn_allocs;
+static PN_TLS uint64_t pn_frees;
 static pn_val pn_unit;
 static pn_val pn_tag1_unit; /* 1 番目の構成子 () */
 static pn_val pn_tag2_unit; /* 2 番目の構成子 () */
 static pn_val pn_nil;       /* 空のリスト <>(配列を持たない) */
 
+#ifdef PN_LIB
+/* 呼び出しの入口(生成した公開関数)が setjmp した所と、エラーのメッセージ(UTF-8)。スレッドごと */
+static PN_TLS jmp_buf *pn_jmp;
+static PN_TLS char pn_err_msg[512];
+
+/* s を、UTF-8 の字の途中で切らずに、cap バイト(NUL を含む)までに写す */
+PN_API void pn_copy_msg(char *dst, size_t cap, const char *s) {
+  if (cap == 0) return;
+  size_t n = strlen(s);
+  if (n >= cap) {
+    n = cap - 1;
+    while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+  }
+  memcpy(dst, s, n);
+  dst[n] = '\0';
+}
+#endif
+
 [[noreturn]] static void pn_fail(const char *msg) {
+#ifdef PN_LIB
+  pn_copy_msg(pn_err_msg, sizeof pn_err_msg, msg);
+  longjmp(*pn_jmp, 1);
+#else
   fflush(stdout);
   fprintf(stderr, "実行時エラー: %s\n", msg);
   exit(1);
+#endif
 }
 
+#ifdef PN_LIB
+/* ライブラリでは、値の前に見えない見出しを置いて、生きている値をスレッドごとの連結リストにつなぐ。
+   エラーで入口に戻ったとき、その呼び出しで確保して、まだ解放していない値を、これでたどって全部解放する */
+typedef struct pn_link pn_link;
+struct pn_link {
+  alignas(max_align_t) pn_link *prev; /* 見出しの後ろの値が、malloc と同じ境界にそろうように */
+  pn_link *next;
+};
+static PN_TLS pn_link *pn_live;
+
+PN_API void *pn_raw_alloc(size_t size) {
+  pn_link *h = malloc(sizeof(pn_link) + size);
+  if (h == nullptr) return nullptr;
+  h->prev = nullptr;
+  h->next = pn_live;
+  if (pn_live != nullptr) pn_live->prev = h;
+  pn_live = h;
+  return h + 1;
+}
+
+PN_API void pn_raw_free(pn_val o) {
+  pn_link *h = (pn_link *)(void *)o - 1;
+  if (h->prev != nullptr) h->prev->next = h->next; else pn_live = h->next;
+  if (h->next != nullptr) h->next->prev = h->prev;
+  free(h);
+}
+#else
+#  define pn_raw_alloc malloc
+#  define pn_raw_free free
+#endif
+
 PN_API pn_val pn_alloc(enum pn_kind kind, size_t extra) {
-  pn_val o = malloc(sizeof(pn_obj) + extra);
+  pn_val o = pn_raw_alloc(sizeof(pn_obj) + extra);
   if (o == nullptr) pn_fail("メモリが足りません");
   o->rc = 1;
   o->kind = kind;
@@ -144,7 +216,7 @@ PN_API void pn_free(pn_val v) {
         }
       }
     }
-    free(o);
+    pn_raw_free(o);
     pn_frees++;
   }
   if (stack != small) free(stack);
@@ -391,14 +463,24 @@ PN_API pn_val pn_uncons_pair(pn_val xs) {
 
 #define PN_TAILCALL ((pn_val)1)
 
-static pn_val pn_tail_f;
-static pn_val pn_tail_a;
+static PN_TLS pn_val pn_tail_f;
+static PN_TLS pn_val pn_tail_a;
 
 /* 直接呼び(下の pn_direct)の末尾呼び出しが、渡す値を置く所。pn_tail_f が nullptr のとき、これを使う */
 #define PN_MAX_DIRECT 8
-static pn_fn pn_tail_dfn;
-static uint32_t pn_tail_dnc;
-static pn_val pn_tail_dcaps[PN_MAX_DIRECT];
+static PN_TLS pn_fn pn_tail_dfn;
+static PN_TLS uint32_t pn_tail_dnc;
+static PN_TLS pn_val pn_tail_dcaps[PN_MAX_DIRECT];
+
+#ifdef PN_LIB
+/* スタックの床。これより下(スタックは下へ伸びる)へ行く呼び出しは、あふれる前に止める。スレッドごとに、最初の呼び出しで決める */
+static PN_TLS uintptr_t pn_stack_floor;
+PN_API inline void pn_stack_check(void) {
+  if ((uintptr_t)__builtin_frame_address(0) < pn_stack_floor) pn_fail("スタックがあふれました");
+}
+#else
+#  define pn_stack_check() ((void)0)
+#endif
 
 /* 関数の末尾で return する。呼び出しは pn_apply のループが行う */
 PN_API inline pn_val pn_tailcall(pn_val f, pn_val a) {
@@ -434,6 +516,7 @@ PN_API inline pn_val pn_take(pn_obj *clo, uint32_t i) {
    fn が pn_take で取る入れ物は、スタックの上の仮のクロージャ(rc は 1 なので、値は移される)。
    fn が取らなかった値は、呼んだあとに捨てる。結果が PN_TAILCALL のままのこともある */
 PN_API pn_val pn_direct_run(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
+  pn_stack_check();
   union { pn_obj o; unsigned char raw[sizeof(pn_obj) + PN_MAX_DIRECT * sizeof(pn_val)]; } cl;
   cl.o.rc = 1;
   cl.o.kind = PN_FUN;
@@ -449,6 +532,7 @@ PN_API pn_val pn_direct_run(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
 
 /* f と a の所有権を受け取る。f が nullptr なら、pn_tailcall_direct が置いた値で直接呼ぶ */
 PN_API pn_val pn_apply(pn_val f, pn_val a) {
+  pn_stack_check();
   for (;;) {
     pn_val r;
     if (f == nullptr) {
@@ -474,6 +558,11 @@ PN_API pn_val pn_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
 /* ---- 算術 ---- */
 
 [[noreturn]] static void pn_arg_error(const char *op) {
+#ifdef PN_LIB
+  char msg[128];
+  snprintf(msg, sizeof msg, "演算の引数が合いません: %s", op);
+  pn_fail(msg);
+#endif
   fflush(stdout);
   fprintf(stderr, "実行時エラー: 演算の引数が合いません: %s\n", op);
   exit(1);
@@ -761,7 +850,7 @@ PN_API void pn_show(FILE *o, pn_val v) {
 
 /* ---- 起動と終了 ---- */
 
-#ifdef PN_HAVE_SIGALTSTACK
+#if defined(PN_HAVE_SIGALTSTACK) && !defined(PN_LIB)
 PN_API void pn_on_segv([[maybe_unused]] int sig) {
   static const char msg[] = "実行時エラー: スタックがあふれました\n";
   [[maybe_unused]] ssize_t w = write(2, msg, sizeof msg - 1);
@@ -770,7 +859,7 @@ PN_API void pn_on_segv([[maybe_unused]] int sig) {
 #endif
 
 PN_API void pn_init(void) {
-#ifdef PN_HAVE_SIGALTSTACK
+#if defined(PN_HAVE_SIGALTSTACK) && !defined(PN_LIB)
   /* 末尾でない再帰に備えて、スタックの上限を 256MiB まで上げる(足りなければ下のハンドラが報告する) */
   struct rlimit rl;
   if (getrlimit(RLIMIT_STACK, &rl) == 0) {
@@ -807,5 +896,122 @@ PN_API int pn_finish(void) {
             pn_allocs, pn_frees, live);
   return (getenv("PN_STATS") != nullptr && live != 0) ? 2 : 0;
 }
+
+#ifdef PN_LIB
+/* ---- ライブラリの入口と出口(生成した公開関数が使う) ----
+   公開関数の形:
+     if (!pn_lib_enter(err, cap)) return 1;
+     jmp_buf jb; pn_jmp = &jb;
+     if (setjmp(jb) != 0) { pn_lib_error(err, cap); return 1; }
+     … 呼び出して、結果を C の値にする …
+     pn_lib_leave(); return 0; */
+
+static void sara_lib_setup(void); /* 生成したコードが書く: 構成子の名前の表、定数、大域の定義 */
+
+static pthread_once_t pn_lib_once = PTHREAD_ONCE_INIT;
+static bool pn_lib_init_failed;
+static char pn_lib_init_msg[512];
+static PN_TLS bool pn_lib_busy;
+static atomic_uint_fast64_t pn_lib_leaks; /* 呼び出しの終わりに残っていた値の数(参照カウントの漏れ。試験で 0 を確かめる) */
+
+/* このスレッドのスタックの床を決める。あふれる前に止めるので、端から少し余白を残す */
+PN_API void pn_lib_stack_floor(void) {
+  if (pn_stack_floor != 0) return;
+  uintptr_t lo = 0, size = 0;
+#if defined(__linux__) || defined(__GLIBC__)
+  pthread_attr_t attr;
+  if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+    void *addr;
+    size_t sz;
+    if (pthread_attr_getstack(&attr, &addr, &sz) == 0) lo = (uintptr_t)addr, size = sz;
+    pthread_attr_destroy(&attr);
+  }
+#elif defined(__APPLE__)
+  size = pthread_get_stacksize_np(pthread_self());
+  lo = (uintptr_t)pthread_get_stackaddr_np(pthread_self()) - size;
+#endif
+  uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+  if (size == 0 || here < lo || here > lo + size) {
+    /* 分からなければ、いまの所から 512KiB まで使う */
+    lo = here > 512 * 1024 ? here - 512 * 1024 : 1;
+    size = 0;
+  }
+  uintptr_t margin = size / 4;
+  if (margin > 256 * 1024) margin = 256 * 1024;
+  if (margin < 64 * 1024) margin = 64 * 1024;
+  pn_stack_floor = lo + margin;
+}
+
+static void pn_lib_init_once(void) {
+  jmp_buf jb;
+  pn_jmp = &jb;
+  pn_lib_stack_floor();
+  if (setjmp(jb) == 0) {
+    sara_lib_setup();
+    /* 作った値(定数と大域の定義と、その中身)は全部、不滅にする。どのスレッドからも読むだけになる */
+    for (pn_link *h = pn_live; h != nullptr; h = h->next) ((pn_val)(void *)(h + 1))->rc = PN_IMMORTAL;
+  } else {
+    pn_lib_init_failed = true;
+    pn_copy_msg(pn_lib_init_msg, sizeof pn_lib_init_msg, pn_err_msg);
+  }
+  pn_live = nullptr; /* 不滅にした値は、もうつながない(失敗したときの値は、そのまま残す) */
+  pn_jmp = nullptr;
+  pn_allocs = pn_frees = 0;
+}
+
+/* 呼び出しを始める。始められないとき(大域の定義の計算に失敗した、同じスレッドで入れ子に呼んだ)は false */
+PN_API bool pn_lib_enter(char *err, size_t cap) {
+  pthread_once(&pn_lib_once, pn_lib_init_once);
+  if (pn_lib_init_failed) {
+    pn_copy_msg(err, cap, pn_lib_init_msg);
+    return false;
+  }
+  if (pn_lib_busy) {
+    pn_copy_msg(err, cap, "呼び出しの中から、もう一度呼ぶことはできません");
+    return false;
+  }
+  pn_lib_stack_floor();
+  pn_lib_busy = true;
+  return true;
+}
+
+/* この呼び出しで確保して、まだ生きている値を、中身をたどらずに全部解放する */
+PN_API uint64_t pn_lib_free_live(void) {
+  uint64_t n = 0;
+  pn_link *h = pn_live;
+  while (h != nullptr) {
+    pn_link *next = h->next;
+    free(h);
+    h = next;
+    n++;
+  }
+  pn_live = nullptr;
+  return n;
+}
+
+/* エラーで入口に戻ったとき */
+PN_API void pn_lib_error(char *err, size_t cap) {
+  pn_lib_free_live();
+  pn_copy_msg(err, cap, pn_err_msg);
+  pn_jmp = nullptr;
+  pn_lib_busy = false;
+}
+
+/* 正しく終わったとき。残っている値があれば、参照カウントの漏れとして数えてから解放する */
+PN_API void pn_lib_leave(void) {
+  uint64_t n = pn_lib_free_live();
+  if (n != 0) atomic_fetch_add(&pn_lib_leaks, n);
+  pn_jmp = nullptr;
+  pn_lib_busy = false;
+}
+
+/* 結果の Int を取り出す(所有権を受け取る) */
+PN_API int64_t pn_lib_int(pn_val v) {
+  if (v->kind != PN_INT) pn_fail("結果が Int ではありません");
+  int64_t i = v->u.i;
+  pn_drop(v);
+  return i;
+}
+#endif
 
 #endif /* PN_RT_H */
