@@ -6,7 +6,7 @@
            並列束のレーンを、ほかのスレッドでも動かすプログラムにする(par.ml。cc に -pthread を付ける)。
            sara2c --lib -o 出力先/Mod ファイル.sara
            ライブラリとして出力する。出力先/Mod_sara.c と Mod_sara.h と Mod.hs(Haskell の束縛)を書く。
-           シグネチャを書いた定義を公開する(いまは Int と Int64 だけを受け渡す。libgen.ml)。 *)
+           シグネチャを書いた定義を公開する(受け渡すのは、Int と Int64 と、その組とリスト。libgen.ml)。 *)
 
 let usage () =
   prerr_endline "使い方: sara2c [--par] [-o 出力.c] ファイル.sara";
@@ -55,7 +55,7 @@ let () =
       let groups = drop_main (Front.compile src) in
       let exports = Libgen.exports_of ~modname src groups in
       if exports = [] then
-        raise (Libgen.Lib_error "公開できる定義がありません(export に並べるか、シグネチャを書いた Int と Int64 だけを受け渡す定義を公開します)");
+        raise (Libgen.Lib_error "公開できる定義がありません(export に並べるか、シグネチャを書いた、Int と Int64 と、その組とリストだけを受け渡す定義を公開します)");
       let c = Cgen.generate ~lib:(modname, exports) ~source groups in
       (* .hs と同じ名前の .c だと、ghc が両方を Mod.o にしてしまう *)
       write (o ^ "_sara.c") c;

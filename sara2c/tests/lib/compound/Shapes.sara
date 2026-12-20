@@ -1,0 +1,61 @@
+(* sara2c --lib の試験: 組とリストの受け渡し。呼ぶ側と期待する値は Main.hs *)
+swap : (Int | Int) => (Int | Int);
+swap := _ -> (a | b) |-> (b | a);
+
+reverseOnto : Int* => Int* => Int*;
+rec reverseOnto acc := _ -> (:)? -> {
+  Up(r | rest) |-> rest -> reverseOnto ((r | acc) -> (:)) ;
+  Down |-> acc
+};
+reverse : Int* => Int*;
+reverse := _ -> reverseOnto <>;
+
+append : Int* => Int* => Int*;
+append xs := _ -> ys |-> xs ++ ys;
+
+add : (Int | Int) => Int;
+add := _ -> (a | b) |-> a + b;
+mulPair : (Int | Int) => Int;
+mulPair := _ -> (a | b) |-> a * b;
+dot : (Int | Int)* => Int;
+dot := _ -> map mulPair -> fold_left 0 (fn [ (h | r) |-> h + r ]);
+
+sum : Int* => Int;
+sum := _ -> fold_left 0 (fn [ (h | r) |-> h + r ]);
+sums : (Int*)* => Int*;
+sums := _ -> map sum;
+
+nest : (Int | (Int | Int*) | Int) => ((Int* | Int) | Int);
+nest := _ -> (a | b | c) |-> b -> (x | xs) |-> ((xs | x + a) | c);
+
+units : ()* => ()*;
+units := _ -> _ ++ _;
+
+three : (Int | Int)*;
+three := <(1 | 10), (2 | 20), (3 | 30)>;
+
+
+inverse : Int => Int;
+inverse := _ -> 100 / _;
+(* 途中で 0 除算 *)
+inverses : Int* => Int*;
+inverses := _ -> map inverse;
+
+square : Int => Int;
+square := _ -> _ * _;
+squares : Int* => Int*;
+squares := _ -> map square;
+
+(* Int64 は 1 語。結果を書いている途中で、64 ビットに収まらない数に当たる *)
+reverse64 : Int64* => Int64*;
+reverse64 := _ -> reverseOnto <>;
+squares64 : Int* => Int64*;
+squares64 := _ -> map square;
+swapped : (Int64 | Int) => (Int | Int64);
+swapped := _ -> (a | b) |-> (b | a);
+mixed : (Int64 | Int)* => (Int | Int64)*;
+mixed := _ -> map swapped;
+
+(* 公開しない: 文字列を含む *)
+label : Int => (Int | Str);
+label := _ -> (_ | "x");

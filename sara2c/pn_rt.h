@@ -2191,8 +2191,13 @@ PN_API uint64_t pn_lib_free_live(void) {
   return n;
 }
 
+/* 組やリストを返す公開関数が書いている途中の結果(malloc)。エラーで戻るときに手放す */
+static PN_TLS int64_t *pn_lib_out;
+
 /* エラーで入口に戻ったとき */
 PN_API void pn_lib_error(char *err, size_t cap) {
+  free(pn_lib_out);
+  pn_lib_out = nullptr;
   pn_lib_free_live();
   pn_copy_msg(err, cap, pn_err_msg);
   pn_jmp = nullptr;
@@ -2246,6 +2251,149 @@ PN_API void pn_lib_int_out(pn_val v, int64_t *small, int32_t *n, uint32_t **limb
   *n = v->tag ? -(int32_t)v->n : (int32_t)v->n;
   *limbs = p;
   pn_drop(v);
+}
+/* ---- 組とリストの受け渡し ----
+   境界では、値を int64_t の列に平らに並べる: Int64 は 1 語、組は成分を順に、リストは長さのあとに要素を順に。
+   Int(上限なし)は、桁数 n の 1 語のあと、n が 0 なら値の 1 語、でなければ 2^32 進の桁を 1 語に 1 つずつ |n| 語(下の桁から)。
+   n が負なら負の数。
+   形の書き方(生成したコードが定数で渡す): "i" が Int、"q" が Int64、"L" と要素の形がリスト、"T" と成分の数と ";" と各成分の形が組。 */
+
+/* 形を 1 つ読み飛ばす */
+PN_API const char *pn_shape_skip(const char *d) {
+  switch (*d++) {
+    case 'i':
+    case 'q': return d;
+    case 'L': return pn_shape_skip(d);
+    default: {
+      uint32_t n = 0;
+      while (*d != ';') n = n * 10 + (uint32_t)(*d++ - '0');
+      d++;
+      while (n-- > 0) d = pn_shape_skip(d);
+      return d;
+    }
+  }
+}
+
+/* 形が 1 語も使わないか(() と、() だけの組) */
+PN_API bool pn_shape_empty(const char *d) {
+  if (*d++ != 'T') return false;
+  uint32_t n = 0;
+  while (*d != ';') n = n * 10 + (uint32_t)(*d++ - '0');
+  d++;
+  for (; n > 0; n--, d = pn_shape_skip(d))
+    if (!pn_shape_empty(d)) return false;
+  return true;
+}
+
+PN_API int64_t pn_lib_word(const int64_t **at, const int64_t *end) {
+  if (*at == end) pn_fail("渡された値が途中で終わっています");
+  return *(*at)++;
+}
+
+PN_API pn_val pn_lib_read_int(const int64_t **at, const int64_t *end) {
+  int64_t n = pn_lib_word(at, end);
+  if (n == 0) return pn_int(pn_lib_word(at, end));
+  if (n < -(int64_t)(end - *at) || n > (int64_t)(end - *at) || n < -INT32_MAX || n > INT32_MAX)
+    pn_fail("渡された Int の桁数が正しくありません");
+  uint32_t k = n < 0 ? (uint32_t)-n : (uint32_t)n;
+  pn_val o = pn_big_new(k);
+  for (uint32_t j = 0; j < k; j++) {
+    int64_t limb = pn_lib_word(at, end);
+    if (limb < 0 || limb > (int64_t)UINT32_MAX) pn_fail("渡された Int の桁が正しくありません");
+    pn_limbs(o)[j] = (uint32_t)limb;
+  }
+  return pn_big_norm(o, n < 0);
+}
+
+/* at から 1 つの値を作る(所有)。途中で止まっても、確保した値は pn_live からたどって解放される(中身は見ない) */
+PN_API pn_val pn_lib_read(const char **d, const int64_t **at, const int64_t *end) {
+  switch (*(*d)++) {
+    case 'i': return pn_lib_read_int(at, end);
+    case 'q': return pn_int(pn_lib_word(at, end));
+    case 'L': {
+      const char *item = *d;
+      *d = pn_shape_skip(item);
+      int64_t n = pn_lib_word(at, end);
+      if (n < 0 || n > (int64_t)(UINT32_MAX / 2) || (n > end - *at && !pn_shape_empty(item)))
+        pn_fail("渡されたリストの長さが正しくありません");
+      if (n == 0) return pn_nil;
+      pn_val b = pn_buf((uint32_t)n);
+      for (int64_t k = 0; k < n; k++) {
+        const char *e = item;
+        b->f[k] = pn_lib_read(&e, at, end);
+      }
+      b->u.i = 0;
+      return pn_view(b, 0, (uint32_t)n);
+    }
+    default: {
+      uint32_t n = 0;
+      while (**d != ';') n = n * 10 + (uint32_t)(*(*d)++ - '0');
+      (*d)++;
+      if (n == 0) return pn_dup(pn_unit);
+      pn_val t = pn_alloc(PN_TUPLE, n * sizeof(pn_val));
+      t->n = n;
+      for (uint32_t k = 0; k < n; k++) t->f[k] = pn_lib_read(d, at, end);
+      return t;
+    }
+  }
+}
+
+typedef struct { size_t len, cap; } pn_wbuf;
+
+PN_API void pn_lib_put(pn_wbuf *w, int64_t x) {
+  if (w->len == w->cap) {
+    size_t cap = w->cap * 2 + 16;
+    int64_t *p = cap > SIZE_MAX / sizeof(int64_t) ? nullptr : realloc(pn_lib_out, cap * sizeof(int64_t));
+    if (p == nullptr) pn_fail("結果を渡すためのメモリが足りません");
+    pn_lib_out = p;
+    w->cap = cap;
+  }
+  pn_lib_out[w->len++] = x;
+}
+
+/* v(借用)を、形のとおりに pn_lib_out へ書く。型の検査は限られるので、形が違えばここで止める */
+PN_API void pn_lib_write(const char **d, pn_val v, pn_wbuf *w) {
+  switch (*(*d)++) {
+    case 'i': {
+      if (pn_kind_of(v) != PN_INT) pn_fail("結果が、シグネチャの形と違います(Int ではありません)");
+      int64_t i;
+      if (pn_int64_of(v, &i)) {
+        pn_lib_put(w, 0);
+        pn_lib_put(w, i);
+        return;
+      }
+      if (v->n > INT32_MAX) pn_fail("結果の Int が大きすぎて渡せません");
+      pn_lib_put(w, v->tag ? -(int64_t)v->n : (int64_t)v->n);
+      for (uint32_t j = 0; j < v->n; j++) pn_lib_put(w, (int64_t)pn_limbs(v)[j]);
+      return;
+    }
+    case 'q': {
+      if (pn_kind_of(v) != PN_INT) pn_fail("結果が、シグネチャの形と違います(Int ではありません)");
+      int64_t i;
+      if (!pn_int64_of(v, &i)) pn_fail("結果が Int64 に収まりません");
+      pn_lib_put(w, i);
+      return;
+    }
+    case 'L': {
+      const char *item = *d;
+      *d = pn_shape_skip(item);
+      if (pn_kind_of(v) != PN_LIST) pn_fail("結果が、シグネチャの形と違います(リストではありません)");
+      pn_lib_put(w, (int64_t)v->n);
+      for (uint32_t k = 0; k < v->n; k++) {
+        const char *e = item;
+        pn_lib_write(&e, pn_list_at(v, k), w);
+      }
+      return;
+    }
+    default: {
+      uint32_t n = 0;
+      while (**d != ';') n = n * 10 + (uint32_t)(*(*d)++ - '0');
+      (*d)++;
+      if (pn_kind_of(v) != PN_TUPLE || v->n != n) pn_fail("結果が、シグネチャの形と違います(組の成分の数)");
+      for (uint32_t k = 0; k < n; k++) pn_lib_write(d, v->f[k], w);
+      return;
+    }
+  }
 }
 #endif
 

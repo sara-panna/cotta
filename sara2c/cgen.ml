@@ -1015,24 +1015,38 @@ and closure ?fork g fc env ~param ~body : v =
 (* ---- プログラム全体 ---- *)
 
 (* ライブラリとして出力するとき(sara2c --lib)に公開する関数。sara の名前、C の名前(Mod_sumTo)、引数と結果の型。
-   受け渡せる型は、いまは整数だけ:
+   受け渡せる型は、整数と、その組とリスト(入れ子も):
    - Int(上限なし): C では (int64_t 値, int32_t 桁数, 桁の配列) の 3 つ。桁数が 0 なら値そのもの。
      0 でなければ、絶対値を |桁数| 個の 2^32 進の桁(下の桁から)で持ち、桁数が負なら負の数。Haskell では Integer
-   - Int64: C では int64_t、Haskell では Int64。結果が 64 ビットに収まらなければエラー *)
-type ikind = KInt | KInt64
+   - Int64: C では int64_t、Haskell では Int64。結果が 64 ビットに収まらなければエラー
+   整数だけを受け渡す関数は、C では値を上の形でそのまま渡す。組やリストがある関数は、全部の値を int64_t の列に並べて渡す(pn_rt.h) *)
+type bty = KInt | KInt64 | KTup of bty list | KList of bty
 
-type export = { sara : string; cname : string; params : ikind list; result : ikind; sigtext : string }
+type export = { sara : string; cname : string; params : bty list; result : bty; sigtext : string }
+
+let ints_only (e : export) = List.for_all (function KInt | KInt64 -> true | _ -> false) (e.result :: e.params)
+
+(* 列で渡すときの形の書き方。pn_lib_read と pn_lib_write が読む *)
+let rec shape = function
+  | KInt -> "i"
+  | KInt64 -> "q"
+  | KList t -> "L" ^ shape t
+  | KTup ts -> Printf.sprintf "T%d;%s" (List.length ts) (String.concat "" (List.map shape ts))
 
 (* 公開する関数の C の宣言(引数と、結果を書く先と、エラーの置き場) *)
 let export_params (e : export) =
+  if not (ints_only e) then "const int64_t *in, size_t in_len, int64_t **out, size_t *out_len, char *err, size_t err_cap"
+  else
   let arg i = function
     | KInt -> Printf.sprintf "int64_t a%d, int32_t a%d_n, const uint32_t *a%d_limbs, " i i i
     | KInt64 -> Printf.sprintf "int64_t a%d, " i
+    | KTup _ | KList _ -> assert false
   in
   String.concat "" (List.mapi (fun i k -> arg (i + 1) k) e.params)
   ^ (match e.result with
      | KInt -> "int64_t *out, int32_t *out_n, uint32_t **out_limbs, "
-     | KInt64 -> "int64_t *out, ")
+     | KInt64 -> "int64_t *out, "
+     | KTup _ | KList _ -> assert false)
   ^ "char *err, size_t err_cap"
 
 let generate ?(lib : (string * export list) option) ?(par = false) ~(source : string) (groups : group list) : string =
@@ -1060,7 +1074,7 @@ let generate ?(lib : (string * export list) option) ?(par = false) ~(source : st
          (fun n ->
            Hashtbl.replace g.file_names n ();
            Hashtbl.replace g.all_names n ())
-         ((modname ^ "_leaks") :: List.map (fun e -> e.cname) exports)
+         ((modname ^ "_leaks") :: (modname ^ "_free") :: List.map (fun e -> e.cname) exports)
    | None -> ());
   (* 定義の名前を先に全部決める(関数の中の名前が、あとの定義の名前とぶつからないように) *)
   let names =
@@ -1217,24 +1231,45 @@ let generate ?(lib : (string * export list) option) ?(par = false) ~(source : st
           add "  if (!pn_lib_enter(err, err_cap)) return 1;\n";
           add "  jmp_buf jb;\n  pn_jmp = &jb;\n";
           add "  if (setjmp(jb) != 0) {\n    pn_lib_error(err, err_cap);\n    return 1;\n  }\n";
-          let arg i = function
-            | KInt -> Printf.sprintf "pn_lib_int_in(a%d, a%d_n, a%d_limbs)" i i i
-            | KInt64 -> Printf.sprintf "pn_int(a%d)" i
-          in
-          let call =
+          let apply arg =
             List.fold_left
               (fun f (i, k) -> Printf.sprintf "pn_apply(%s, %s)" f (arg i k))
               (Printf.sprintf "pn_dup(%s)" global) (List.mapi (fun i k -> (i + 1, k)) e.params)
           in
-          (match e.result with
-           | KInt ->
-               add "  int64_t r;\n  int32_t rn;\n  uint32_t *rl;\n";
-               add (Printf.sprintf "  pn_lib_int_out(%s, &r, &rn, &rl);\n" call);
-               add "  pn_lib_leave();\n  *out = r;\n  *out_n = rn;\n  *out_limbs = rl;\n  return 0;\n}\n"
-           | KInt64 ->
-               add (Printf.sprintf "  int64_t r = pn_lib_int64(%s);\n" call);
-               add "  pn_lib_leave();\n  *out = r;\n  return 0;\n}\n"))
+          if ints_only e then begin
+            let call =
+              apply (fun i k ->
+                  if k = KInt then Printf.sprintf "pn_lib_int_in(a%d, a%d_n, a%d_limbs)" i i i else Printf.sprintf "pn_int(a%d)" i)
+            in
+            if e.result = KInt then begin
+              add "  int64_t r;\n  int32_t rn;\n  uint32_t *rl;\n";
+              add (Printf.sprintf "  pn_lib_int_out(%s, &r, &rn, &rl);\n" call);
+              add "  pn_lib_leave();\n  *out = r;\n  *out_n = rn;\n  *out_limbs = rl;\n  return 0;\n}\n"
+            end
+            else begin
+              add (Printf.sprintf "  int64_t r = pn_lib_int64(%s);\n" call);
+              add "  pn_lib_leave();\n  *out = r;\n  return 0;\n}\n"
+            end
+          end
+          else begin
+            if e.params = [] then add "  (void)in;\n  if (in_len != 0) pn_fail(\"渡された値が余っています\");\n"
+            else begin
+              add "  const int64_t *at = in, *end = in_len == 0 ? in : in + in_len;\n";
+              List.iteri
+                (fun i k ->
+                  add (Printf.sprintf "  const char *d%d = \"%s\";\n" (i + 1) (shape k));
+                  add (Printf.sprintf "  pn_val a%d = pn_lib_read(&d%d, &at, end);\n" (i + 1) (i + 1)))
+                e.params;
+              add "  if (at != end) pn_fail(\"渡された値が余っています\");\n"
+            end;
+            add (Printf.sprintf "  pn_val r = %s;\n" (apply (fun i _ -> Printf.sprintf "a%d" i)));
+            add (Printf.sprintf "  const char *dr = \"%s\";\n" (shape e.result));
+            add "  pn_wbuf w = {0, 0};\n  pn_lib_write(&dr, r, &w);\n  pn_drop(r);\n  pn_lib_leave();\n";
+            add "  *out = pn_lib_out;\n  *out_len = w.len;\n  pn_lib_out = nullptr;\n  return 0;\n}\n"
+          end)
         exports;
+      if List.exists (fun e -> not (ints_only e)) exports then
+        add (Printf.sprintf "\n/* 組やリストを返す関数の *out を手放す */\nvoid %s_free(int64_t *p) { free(p); }\n" modname);
       add "\n/* 試験用: 呼び出しの終わりに残っていた値の数(参照カウントの漏れ)。いつも 0 のはず */\n";
       add (Printf.sprintf "uint64_t %s_leaks(void) { return atomic_load(&pn_lib_leaks); }\n" modname);
       Buffer.contents b
