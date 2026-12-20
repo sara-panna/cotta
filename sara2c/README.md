@@ -50,16 +50,17 @@ PN_THREADS=4 ./prog     # スレッドの数(main を含む)。既定は CPU の
 
 ## ライブラリにして Haskell から呼ぶ(`--lib`、試作)
 
-sara で書いた純粋な関数を、Haskell からふつうの関数として呼べるようにします。いまは `Int` だけを受け渡す試作です。
+sara で書いた純粋な関数を、Haskell からふつうの関数として呼べるようにします。受け渡せるのは `Int`・`Int64` と、その組とリスト(入れ子も)です。試作です。
 
 ```bash
 ./_build/default/sara2c/sara2c.exe --lib calc.sara -o out/Calc   # out/Calc.hs、out/Calc_sara.c、out/Calc_sara.h
 ghc -threaded -optc-std=c2x Main.hs out/Calc.hs out/Calc_sara.c   # C の側は C23 のコンパイラが要る
 ```
 
-- **公開するもの**: ファイルの最後の文に `export sumTo, loop;` と並べれば、並べた定義を、並べた順に公開します(sara-lang の `export`)。並べた定義が `Int` だけを受け渡すシグネチャを持たなければ、コンパイルエラーです。`export` がなければ、シグネチャを書いた定義のうち、引数も結果も `Int` だけのものを全部公開し(`main` は除く)、ほかのシグネチャには警告を出します。公開しない定義も、中から使えます。
+- **公開するもの**: ファイルの最後の文に `export sumTo, loop;` と並べれば、並べた定義を、並べた順に公開します(sara-lang の `export`)。並べた定義が、受け渡せる型だけのシグネチャを持たなければ、コンパイルエラーです。`export` がなければ、シグネチャを書いた定義のうち、引数も結果も受け渡せる型のものを全部公開し(`main` は除く)、ほかのシグネチャには警告を出します。公開しない定義も、中から使えます。
 - **Haskell の側**: `sumTo : Int => Int` は `sumTo :: Integer -> Either SaraError Integer` になります(引数のない `answer : Int` は `answer :: Either SaraError Integer`)。sara の `Int` は上限がないので Haskell の `Integer`、`Int64` は Haskell の `Int64` です(結果が 64 ビットに収まらなければ「結果が Int64 に収まりません」)。`SaraError` のメッセージは、インタプリタの「実行時エラー: 」のあとと同じ文面です。呼び出しは `foreign import ccall safe` を `unsafePerformIO` で包んだもので、どのスレッドからでも同時に呼べます。名前が Haskell のキーワードなら `'` を足し、`?` は `_q` に、大文字で始まる名前は `sara` を前につけます。
 - **C の側**: `int Calc_sumTo(int64_t a1, int32_t a1_n, const uint32_t *a1_limbs, int64_t *out, int32_t *out_n, uint32_t **out_limbs, char *err, size_t err_cap)`。0 なら成功、1 なら実行時エラーで `err` にメッセージ(UTF-8)。`Int` は 3 つ組で、桁数 `n` が 0 なら値は `int64_t` そのもの、0 でなければ絶対値を `|n|` 個の 2^32 進の桁(下の桁から)で持ち、`n` が負なら負の数です。結果の桁の配列は malloc したもので、呼んだ側が free します。`Int64` は `int64_t` 1 つです。C の名前にできない(ASCII でない)名前は `Calc_f3` のような番号の名前になります(`.h` のコメントに元のシグネチャがあります)。
+- **組とリスト**: `(Int | Int64)* => Int*` は `[(Integer, Int64)] -> Either SaraError [Integer]` になります(`()` は `()`)。C では、全部の値を `int64_t` の列に平らに並べて渡します: `int Mod_f(const int64_t *in, size_t in_len, int64_t **out, size_t *out_len, char *err, size_t err_cap)`。`Int64` は 1 語、組は成分を順に、リストは長さのあとに要素を順に、`Int` は桁数 `n` の 1 語のあと、`n` が 0 なら値の 1 語、でなければ 2^32 進の桁を 1 語に 1 つずつ `|n|` 語です。`*out` は `Mod_free` で手放します。形の合わない入力や結果はエラーです。型の別名(`type`)、和、文字列、木は、まだ渡せません。整数だけの関数の形は、上のとおりで変わりません。
 - **エラーは値で返します**: 0 除算、スタックあふれのどれでも、プロセスを止めずに呼び出しの入口へ戻り(`setjmp` / `longjmp`)、その呼び出しで確保した値を全部解放してから、エラーを返します。
 - **状態はスレッドごと**(`thread_local`)です。大域の値は、最初の呼び出しのときに一度だけ(`pthread_once`)全部計算し、不滅の値にして、スレッドの間で共有します。そこで失敗すると、どの呼び出しも同じエラーを返します(isara も大域の値を全部先に計算するので、結果は同じです)。
 - **再帰の深さ**: ライブラリは呼んだ側のスレッドのスタックで動き始めます。末尾でない再帰でスタックの残りが少なくなると、ランタイムがヒープから新しいスタックの切れ端(1MiB)を取って、その上で呼び出しを続けます(戻ったら返し、16 個まで使い回す)。生成する C は変わりません。深さは切れ端の合計 `PN_STACK_MAX`(既定 256MiB。gcc で約 320 万段)までで、それを越えると「スタックがあふれました」のエラーを返します。いまは glibc の Linux だけで、ほかでは呼んだ側のスタックの床で止めます(`PN_NO_GROW` を定義しても同じ)。ThreadSanitizer と AddressSanitizer には切り替えを知らせるので、そのまま確かめられます(TSan のときは 4096 段ごとにも継ぎ足す。TSan は 1 本のスタックで 6 万 5 千フレームほどまでしか記録できないため)。

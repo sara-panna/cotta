@@ -121,6 +121,25 @@ for f in sara2c/tests/lib/errors/*.sara; do
   if [ -n "$want" ] && [ "$code" = 1 ] && [ "$got" = "$want" ]; then ok=$((ok+1)); echo "ok   [lib compile-error] $name"
   else bad=$((bad+1)); echo "FAIL [lib compile-error] $name"; echo "   期待: $want"; echo "   実際: $got (終了コード $code)"; fi
 done
+# 組とリストの受け渡し(lib/compound)。Haskell から呼んで値を比べ、C からは不正な入力と途中の失敗を AddressSanitizer で
+d=$TMP/compound; mkdir -p "$d"
+if "$S2C" --lib sara2c/tests/lib/compound/Shapes.sara -o "$d/Shapes" 2>"$d/warn" \
+   && "$CC" -std=c2x -O2 -Wall -Wextra -pedantic -Werror -c "$d/Shapes_sara.c" -o "$d/c.o" 2>"$d/cc.err"; then
+  ok=$((ok+1)); echo "ok   [lib C] Shapes"
+  if "$CC" -std=c2x -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I"$d" "$d/Shapes_sara.c" \
+       sara2c/tests/lib/compound/asan.c -o "$d/a" 2>"$d/cc.err"; then
+    if "$d/a" >"$d/out" 2>&1 && [ "$(tail -1 "$d/out")" = "bad=0" ]; then ok=$((ok+1)); echo "ok   [lib asan] Shapes"
+    else bad=$((bad+1)); echo "FAIL [lib asan] Shapes"; head -20 "$d/out"; fi
+  else echo "skip: [lib asan] $CC -fsanitize=address でビルドできません: $(head -1 "$d/cc.err")"; fi
+  if [ $have_ghc = 1 ]; then
+    cp sara2c/tests/lib/compound/Main.hs "$d/"
+    if (cd "$d" && "$GHC" -O1 -threaded -rtsopts -v0 -optc-std=c2x -optc-O2 Main.hs Shapes_sara.c -o main) >"$d/ghc.err" 2>&1 \
+       && [ "$("$d/main" +RTS -N4 2>&1)" = ok ]; then ok=$((ok+1)); echo "ok   [lib haskell] Shapes"
+    else bad=$((bad+1)); echo "FAIL [lib haskell] Shapes"; head -10 "$d/ghc.err"; fi
+  fi
+else
+  bad=$((bad+1)); echo "FAIL [lib] Shapes: $(cat "$d/warn"; head -5 "$d/cc.err" 2>/dev/null)"
+fi
 # C から 8 つのスレッドで同時に呼ぶ(ThreadSanitizer)。Basic を使う
 d=$TMP/tsan; mkdir -p "$d"
 if "$S2C" --lib sara2c/tests/lib/Basic.sara -o "$d/Basic" 2>/dev/null \

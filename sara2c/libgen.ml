@@ -4,8 +4,8 @@
 
    公開する関数(仮の決め。sara-lang にはまだ書いていない):
    - 利用者のソースでシグネチャを書いた定義を公開する。シグネチャのない定義は、中で使うだけ。
-   - 境界で受け渡せる型は、いまは整数だけ。Int(上限なし)は Haskell の Integer、Int64 は Haskell の Int64
-     (C の形は Cgen.export の説明)。ほかの型が出てくるシグネチャの定義は、警告を出して公開しない。
+   - 境界で受け渡せる型は、整数と、その組とリスト。Int(上限なし)は Haskell の Integer、Int64 は Haskell の Int64
+     (C の形は Cgen.bty の説明)。ほかの型が出てくるシグネチャの定義は、警告を出して公開しない。
    - 実行時エラーは、止まらずに値で返す(C では戻り値 1 とメッセージ、Haskell では Left)。 *)
 
 open Core
@@ -14,21 +14,25 @@ exception Lib_error of string
 
 type export = Cgen.export
 
-(* 境界で受け渡せる型 *)
-let kind_of (t : Types.ty) =
+(* 境界で受け渡せる型なら、その形 *)
+let rec boundary (t : Types.ty) : Cgen.bty option =
   match Types.prune t with
   | Types.TCon ("Int", []) -> Some Cgen.KInt
   | Types.TCon ("Int64", []) -> Some Cgen.KInt64
+  | Types.TList a -> Option.map (fun a -> Cgen.KList a) (boundary a)
+  | Types.TTup l ->
+      let parts = List.map (fun (_, t) -> boundary t) l in
+      if List.for_all Option.is_some parts then Some (Cgen.KTup (List.map Option.get parts)) else None
   | _ -> None
 
-(* シグネチャが整数 => … => 整数 なら、(引数の型, 結果の型) *)
-let rec int_shape (t : Types.ty) =
+(* シグネチャが T1 => … => R で、どれも受け渡せる型なら、(引数の型, 結果の型) *)
+let rec signature (t : Types.ty) =
   match Types.prune t with
   | Types.TFun (a, b) -> (
-      match kind_of a, int_shape b with
+      match (boundary a, signature b) with
       | Some k, Some (ps, r) -> Some (k :: ps, r)
       | _ -> None)
-  | t -> Option.map (fun r -> ([], r)) (kind_of t)
+  | t -> Option.map (fun r -> ([], r)) (boundary t)
 
 let is_ascii_ident s =
   s <> ""
@@ -64,8 +68,8 @@ let hs_base name =
   if List.mem s hs_keywords then s ^ "'" else s
 
 (* 公開する定義。ファイルの最後に export があれば、並べた名前だけを並べた順に公開し、
-   どれも、シグネチャがあって整数(Int か Int64)だけを受け渡すものでなければならない(でなければコンパイルエラー)。
-   export がなければ、シグネチャを書いた定義のうち整数だけを受け渡すものを、定義の順に全部公開する(ほかは警告)。
+   どれも、シグネチャがあって受け渡せる型だけのものでなければならない(でなければコンパイルエラー)。
+   export がなければ、シグネチャを書いた定義のうち受け渡せる型だけのものを、定義の順に全部公開する(ほかは警告)。
    Front.compile のあとで呼ぶ(export は Front.last_exports から読む) *)
 let exports_of ~(modname : string) (src : string) (groups : group list) : export list =
   let { Front.body; _ } = Front.take_head src in
@@ -73,7 +77,7 @@ let exports_of ~(modname : string) (src : string) (groups : group list) : export
   let defined = List.concat_map (fun g -> List.map (fun (d : def) -> d.name) g.defs) groups in
   let listed = !Front.last_exports in
   let sig_text name t = name ^ " : " ^ Types.show (Types.new_names ()) t in
-  let chosen : (string * Types.ty * (Cgen.ikind list * Cgen.ikind)) list =
+  let chosen : (string * Types.ty * (Cgen.bty list * Cgen.bty)) list =
     if listed <> [] then
       List.map
         (fun (name, l) ->
@@ -81,11 +85,11 @@ let exports_of ~(modname : string) (src : string) (groups : group list) : export
           | None ->
               raise (Lib_error (Printf.sprintf "%d行目: export の %s にシグネチャがありません(外へ渡す型を書きます)" l name))
           | Some t -> (
-              match int_shape t with
+              match signature t with
               | None ->
                   raise
                     (Lib_error
-                       (Printf.sprintf "%d行目: %s は公開できません(外と受け渡せる型は、いまは Int と Int64 だけです)" l
+                       (Printf.sprintf "%d行目: %s は公開できません(外と受け渡せる型は、Int と Int64 と、その組とリストだけです)" l
                           (sig_text name t)))
               | Some shape -> (name, t, shape)))
         listed
@@ -100,9 +104,9 @@ let exports_of ~(modname : string) (src : string) (groups : group list) : export
             match List.assoc_opt n env.sigs with
             | None -> None
             | Some t -> (
-                match int_shape t with
+                match signature t with
                 | None ->
-                    prerr_endline ("警告: " ^ sig_text n t ^ " は公開しません(外と受け渡せる型は、いまは Int と Int64 だけです)");
+                    prerr_endline ("警告: " ^ sig_text n t ^ " は公開しません(外と受け渡せる型は、Int と Int64 と、その組とリストだけです)");
                     None
                 | Some shape -> Some (n, t, shape))
           end)
@@ -111,6 +115,7 @@ let exports_of ~(modname : string) (src : string) (groups : group list) : export
   in
   let used = Hashtbl.create 16 in
   Hashtbl.add used (modname ^ "_leaks") ();
+  Hashtbl.add used (modname ^ "_free") ();
   List.mapi
     (fun i (name, t, (params, result)) ->
       let rec pick base k =
@@ -137,6 +142,12 @@ let header ~(source : string) ~(modname : string) (exports : export list) : stri
   add "   Int(上限なし)は、引数では (a, a_n, a_limbs) の 3 つ、結果では (*out, *out_n, *out_limbs) の 3 つ。\n";
   add "   桁数 n が 0 なら、値は a(*out)そのもの。0 でなければ、絶対値を |n| 個の 2^32 進の桁(下の桁から)で持ち、\n";
   add "   n が負なら負の数。結果の桁の配列は malloc したもので、呼んだ側が free する(n が 0 なら nullptr)。 */\n\n";
+  if List.exists (fun e -> not (Cgen.ints_only e)) exports then begin
+    add "/* 組やリストを受け渡す関数は、値を int64_t の列に平らに並べる: Int64 は 1 語、組は成分を順に、リストは長さのあとに要素を順に。\n";
+    add "   Int は桁数 n の 1 語のあと、n が 0 なら値の 1 語、でなければ 2^32 進の桁を 1 語に 1 つずつ |n| 語。\n";
+    add "   in には全部の引数を順に並べる。成功すれば *out に結果の列(malloc)と *out_len を書くので、下の関数で手放す */\n";
+    add (Printf.sprintf "void %s_free(int64_t *p);\n\n" modname)
+  end;
   List.iter
     (fun (e : export) ->
       add (Printf.sprintf "/* %s */\n" (String.map (function '*' | '/' -> '_' | ch -> ch) e.sigtext));
@@ -218,48 +229,147 @@ let haskell ~(source : string) ~(modname : string) (exports : export list) : str
   add "    limbs :: P.Integer -> [W.Word32]\n";
   add "    limbs 0 = []\n";
   add "    limbs m = P.fromInteger (m F..&. 0xFFFFFFFF) : limbs (F.shiftR m 32)\n";
-  let hs_ty = function Cgen.KInt -> "P.Integer" | Cgen.KInt64 -> "I.Int64" in
-  let ffi_arg = function Cgen.KInt -> "I.Int64 -> I.Int32 -> F.Ptr W.Word32 -> " | Cgen.KInt64 -> "I.Int64 -> " in
+  if List.exists (fun e -> not (Cgen.ints_only e)) exports then begin
+    add "\n-- 組やリストは、Int64 の列に平らに並べて渡す(C の側の宣言を参照)\n";
+    add (Printf.sprintf "foreign import ccall unsafe \"%s_free\"\n  sara'free :: F.Ptr I.Int64 -> P.IO ()\n\n" modname);
+    add "sara'callL :: (F.Ptr I.Int64 -> CT.CSize -> F.Ptr (F.Ptr I.Int64) -> F.Ptr CT.CSize -> CS.CString -> CT.CSize -> P.IO CT.CInt)\n";
+    add "  -> [I.Int64] -> ([I.Int64] -> (a, [I.Int64])) -> P.IO (P.Either SaraError a)\n";
+    add "sara'callL f ws get =\n";
+    add "  F.withArrayLen ws P.$ \\n inp ->\n";
+    add "    F.alloca P.$ \\out -> F.alloca P.$ \\len ->\n";
+    add "      sara'call (f inp (P.fromIntegral n) out len) (do\n";
+    add "        p <- F.peek out\n";
+    add "        k <- F.peek len\n";
+    add "        xs <- F.peekArray (P.fromIntegral k) p\n";
+    (* the whole list is in Haskell before the C memory goes *)
+    add "        P.length xs `P.seq` sara'free p\n";
+    add "        P.return (P.fst (get xs)))\n\n";
+    add "sara'getI :: [I.Int64] -> (I.Int64, [I.Int64])\n";
+    add "sara'getI (x : r) = (x, r)\n";
+    add "sara'getI [] = P.error \"sara: a short result\"\n\n";
+    add "sara'getL :: ([I.Int64] -> (a, [I.Int64])) -> [I.Int64] -> ([a], [I.Int64])\n";
+    add "sara'getL g ws = case sara'getI ws of\n";
+    add "  (n, r) -> sara'many n [] r\n";
+    add "  where\n";
+    add "    sara'many 0 done r = (P.reverse done, r)\n";
+    add "    sara'many k done r = case g r of (x, r') -> sara'many (k P.- 1) (x : done) r'\n\n";
+    add "-- Int(上限なし)は、桁数のあとに、値か桁\n";
+    add "sara'putInteger :: P.Integer -> [I.Int64] -> [I.Int64]\n";
+    add "sara'putInteger x rest\n";
+    add "  | x P.>= P.toInteger (P.minBound :: I.Int64) P.&& x P.<= P.toInteger (P.maxBound :: I.Int64) =\n";
+    add "      0 : P.fromInteger x : rest\n";
+    add "  | P.otherwise =\n";
+    add "      let ws = limbs (P.abs x)\n";
+    add "          n = P.fromIntegral (P.length ws)\n";
+    add "      in (if x P.< 0 then P.negate n else n) : ws P.++ rest\n";
+    add "  where\n";
+    add "    limbs :: P.Integer -> [I.Int64]\n";
+    add "    limbs 0 = []\n";
+    add "    limbs m = P.fromInteger (m F..&. 0xFFFFFFFF) : limbs (F.shiftR m 32)\n\n";
+    add "sara'getInteger :: [I.Int64] -> (P.Integer, [I.Int64])\n";
+    add "sara'getInteger ws = case sara'getI ws of\n";
+    add "  (0, r) -> case sara'getI r of (v, r') -> (P.toInteger v, r')\n";
+    add "  (n, r) -> case P.splitAt (P.fromIntegral (P.abs n)) r of\n";
+    add "    (ls, r') ->\n";
+    add "      let m = P.foldr (\\w acc -> P.toInteger w P.+ F.shiftL acc 32) 0 ls\n";
+    add "      in (if n P.< 0 then P.negate m else m, r')\n"
+  end;
+  let rec hs_ty = function
+    | Cgen.KInt -> "P.Integer"
+    | Cgen.KInt64 -> "I.Int64"
+    | Cgen.KList t -> "[" ^ hs_ty t ^ "]"
+    | Cgen.KTup ts -> "(" ^ String.concat ", " (List.map hs_ty ts) ^ ")"
+  in
+  (* the words of the value named [v], put before the rest of the list *)
+  let fresh = ref 0 in
+  let next p = incr fresh; p ^ string_of_int !fresh in
+  let rec put v = function
+    | Cgen.KInt -> Printf.sprintf "(sara'putInteger %s)" v
+    | Cgen.KInt64 -> Printf.sprintf "(%s :)" v
+    | Cgen.KList t ->
+        let x = next "x" in
+        Printf.sprintf "(\\k -> P.fromIntegral (P.length %s) : P.foldr (\\%s -> %s) k %s)" v x (put x t) v
+    | Cgen.KTup ts ->
+        let xs = List.map (fun _ -> next "y") ts in
+        let body = List.fold_right2 (fun x t rest -> put x t ^ " P.$ " ^ rest) xs ts "k" in
+        Printf.sprintf "(\\k -> case %s of (%s) -> %s)" v (String.concat ", " xs) body
+  in
+  let rec get = function
+    | Cgen.KInt -> "sara'getInteger"
+    | Cgen.KInt64 -> "sara'getI"
+    | Cgen.KList t -> "(sara'getL " ^ get t ^ ")"
+    | Cgen.KTup ts ->
+        let xs = List.map (fun _ -> next "z") ts and rs = List.map (fun _ -> next "r") ts in
+        let start = next "r" in
+        let rec chain from = function
+          | [] -> Printf.sprintf "((%s), %s)" (String.concat ", " xs) from
+          | (x, r, t) :: more -> Printf.sprintf "case %s %s of (%s, %s) -> %s" (get t) from x r (chain r more)
+        in
+        Printf.sprintf "(\\%s -> %s)" start (chain start (List.map2 (fun x (r, t) -> (x, r, t)) xs (List.combine rs ts)))
+  in
+  let ffi_arg = function Cgen.KInt -> "I.Int64 -> I.Int32 -> F.Ptr W.Word32 -> " | _ -> "I.Int64 -> " in
   let ffi_res = function
     | Cgen.KInt -> "F.Ptr I.Int64 -> F.Ptr I.Int32 -> F.Ptr (F.Ptr W.Word32) -> "
-    | Cgen.KInt64 -> "F.Ptr I.Int64 -> "
+    | _ -> "F.Ptr I.Int64 -> "
   in
   List.iteri
     (fun i ((e : export), n) ->
       let args = List.mapi (fun j k -> (Printf.sprintf "a%d" (j + 1), k)) e.params in
       let ffi = Printf.sprintf "sara'ffi'%d" (i + 1) in
-      add "\n";
-      add
-        (Printf.sprintf "foreign import ccall safe \"%s\"\n  %s :: %s%sCS.CString -> CT.CSize -> P.IO CT.CInt\n"
-           e.cname ffi (String.concat "" (List.map ffi_arg e.params)) (ffi_res e.result));
-      add "\n";
-      add (Printf.sprintf "-- | %s\n" e.sigtext);
-      add
-        (Printf.sprintf "%s :: %sP.Either SaraError %s\n" n
-           (String.concat "" (List.map (fun k -> hs_ty k ^ " -> ") e.params))
-           (hs_ty e.result));
-      if e.params = [] then add (Printf.sprintf "{-# NOINLINE %s #-}\n" n);
-      (* Int の引数は sara'withInteger で 3 つにしてから渡す *)
-      let call_args =
-        String.concat ""
-          (List.map
-             (fun (a, k) -> match k with Cgen.KInt -> Printf.sprintf " %s'v %s'n %s'l" a a a | Cgen.KInt64 -> " " ^ a)
-             args)
-      in
-      let callr = match e.result with Cgen.KInt -> "sara'callInteger" | Cgen.KInt64 -> "sara'callInt64" in
-      let body =
-        List.fold_right
-          (fun (a, k) inner ->
-            match k with
-            | Cgen.KInt -> Printf.sprintf "sara'withInteger %s (\\%s'v %s'n %s'l -> %s)" a a a a inner
-            | Cgen.KInt64 -> inner)
-          args
-          (Printf.sprintf "%s (%s%s)" callr ffi call_args)
-      in
-      add
-        (Printf.sprintf "%s%s = U.unsafePerformIO (%s)\n" n
-           (String.concat "" (List.map (fun (a, _) -> " " ^ a) args))
-           body))
+      if Cgen.ints_only e then begin
+        add "\n";
+        add
+          (Printf.sprintf "foreign import ccall safe \"%s\"\n  %s :: %s%sCS.CString -> CT.CSize -> P.IO CT.CInt\n"
+             e.cname ffi (String.concat "" (List.map ffi_arg e.params)) (ffi_res e.result));
+        add "\n";
+        add (Printf.sprintf "-- | %s\n" e.sigtext);
+        add
+          (Printf.sprintf "%s :: %sP.Either SaraError %s\n" n
+             (String.concat "" (List.map (fun k -> hs_ty k ^ " -> ") e.params))
+             (hs_ty e.result));
+        if e.params = [] then add (Printf.sprintf "{-# NOINLINE %s #-}\n" n);
+        (* Int の引数は sara'withInteger で 3 つにしてから渡す *)
+        let call_args =
+          String.concat ""
+            (List.map
+               (fun (a, k) -> match k with Cgen.KInt -> Printf.sprintf " %s'v %s'n %s'l" a a a | _ -> " " ^ a)
+               args)
+        in
+        let callr = match e.result with Cgen.KInt -> "sara'callInteger" | _ -> "sara'callInt64" in
+        let body =
+          List.fold_right
+            (fun (a, k) inner ->
+              match k with
+              | Cgen.KInt -> Printf.sprintf "sara'withInteger %s (\\%s'v %s'n %s'l -> %s)" a a a a inner
+              | _ -> inner)
+            args
+            (Printf.sprintf "%s (%s%s)" callr ffi call_args)
+        in
+        add
+          (Printf.sprintf "%s%s = U.unsafePerformIO (%s)\n" n
+             (String.concat "" (List.map (fun (a, _) -> " " ^ a) args))
+             body)
+      end
+      else begin
+        add "\n";
+        add
+          (Printf.sprintf
+             "foreign import ccall safe \"%s\"\n  %s :: F.Ptr I.Int64 -> CT.CSize -> F.Ptr (F.Ptr I.Int64) -> F.Ptr CT.CSize -> CS.CString -> CT.CSize -> P.IO CT.CInt\n"
+             e.cname ffi);
+        add "\n";
+        add (Printf.sprintf "-- | %s\n" e.sigtext);
+        add
+          (Printf.sprintf "%s :: %sP.Either SaraError %s\n" n
+             (String.concat "" (List.map (fun k -> hs_ty k ^ " -> ") e.params))
+             (hs_ty e.result));
+        if e.params = [] then add (Printf.sprintf "{-# NOINLINE %s #-}\n" n);
+        fresh := 0;
+        let words = List.fold_right (fun (a, k) rest -> put a k ^ " (" ^ rest ^ ")") args "[]" in
+        add
+          (Printf.sprintf "%s%s = U.unsafePerformIO (sara'callL %s (%s) %s)\n" n
+             (String.concat "" (List.map (fun (a, _) -> " " ^ a) args))
+             ffi words (get e.result))
+      end)
     named;
   add "\n-- | 試験用: 呼び出しの終わりに残っていた値の数(参照カウントの漏れ)。いつも 0 のはず\n";
   add (Printf.sprintf "foreign import ccall unsafe \"%s_leaks\"\n  saraLeaks :: P.IO W.Word64\n" modname);
