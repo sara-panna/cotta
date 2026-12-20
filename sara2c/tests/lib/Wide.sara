@@ -1,0 +1,8 @@
+(* Int64 は、Haskell の Int64 と C の int64_t で受け渡す。結果が 64 ビットに収まらなければエラー。
+   Int(上限なし)と混ぜてもよい(Int は Haskell の Integer) *)
+double64 : Int64 => Int64;
+double64 := _ -> _ * 2;
+mixed : Int64 => Int => Int;
+mixed a := _ -> b |-> a * b;
+narrow : Int => Int64;
+narrow := _ -> _ + 1;
