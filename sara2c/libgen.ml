@@ -4,8 +4,10 @@
 
    公開する関数(仮の決め。sara-lang にはまだ書いていない):
    - 利用者のソースでシグネチャを書いた定義を公開する。シグネチャのない定義は、中で使うだけ。
-   - 境界で受け渡せる型は、整数と、その組とリスト。Int(上限なし)は Haskell の Integer、Int64 は Haskell の Int64
-     (C の形は Cgen.bty の説明)。ほかの型が出てくるシグネチャの定義は、警告を出して公開しない。
+   - 境界で受け渡せる型と、Haskell の型(2026-12-21 に決めた対応):
+       Int → Integer、Int64 → Int64、Str → Text、Char → Char、() → ()、
+       A* → [a]、(A | B) → (a, b)、二択 u'A +| d'B → Either b a(上のレーンが Right、下が Left)。
+     C の形は Cgen.bty と pn_rt.h の説明。ほかの型(和、Float、関数)が出てくるシグネチャの定義は、警告を出して公開しない。
    - 実行時エラーは、止まらずに値で返す(C では戻り値 1 とメッセージ、Haskell では Left)。 *)
 
 open Core
@@ -19,6 +21,10 @@ let rec boundary (t : Types.ty) : Cgen.bty option =
   match Types.prune t with
   | Types.TCon ("Int", []) -> Some Cgen.KInt
   | Types.TCon ("Int64", []) -> Some Cgen.KInt64
+  | Types.TCon ("Str", []) -> Some Cgen.KStr
+  | Types.TCon ("Char", []) -> Some Cgen.KChar
+  | Types.TSum (u, d) -> (
+      match (boundary u, boundary d) with Some u, Some d -> Some (Cgen.KSum (u, d)) | _ -> None)
   | Types.TList a -> Option.map (fun a -> Cgen.KList a) (boundary a)
   | Types.TTup l ->
       let parts = List.map (fun (_, t) -> boundary t) l in
@@ -89,7 +95,7 @@ let exports_of ~(modname : string) (src : string) (groups : group list) : export
               | None ->
                   raise
                     (Lib_error
-                       (Printf.sprintf "%d行目: %s は公開できません(外と受け渡せる型は、Int と Int64 と、その組とリストだけです)" l
+                       (Printf.sprintf "%d行目: %s は公開できません(外と受け渡せる型は、Int、Int64、Str、Char と、その組、リスト、二択だけです)" l
                           (sig_text name t)))
               | Some shape -> (name, t, shape)))
         listed
@@ -106,7 +112,7 @@ let exports_of ~(modname : string) (src : string) (groups : group list) : export
             | Some t -> (
                 match signature t with
                 | None ->
-                    prerr_endline ("警告: " ^ sig_text n t ^ " は公開しません(外と受け渡せる型は、Int と Int64 と、その組とリストだけです)");
+                    prerr_endline ("警告: " ^ sig_text n t ^ " は公開しません(外と受け渡せる型は、Int、Int64、Str、Char と、その組、リスト、二択だけです)");
                     None
                 | Some shape -> Some (n, t, shape))
           end)
@@ -143,8 +149,10 @@ let header ~(source : string) ~(modname : string) (exports : export list) : stri
   add "   桁数 n が 0 なら、値は a(*out)そのもの。0 でなければ、絶対値を |n| 個の 2^32 進の桁(下の桁から)で持ち、\n";
   add "   n が負なら負の数。結果の桁の配列は malloc したもので、呼んだ側が free する(n が 0 なら nullptr)。 */\n\n";
   if List.exists (fun e -> not (Cgen.ints_only e)) exports then begin
-    add "/* 組やリストを受け渡す関数は、値を int64_t の列に平らに並べる: Int64 は 1 語、組は成分を順に、リストは長さのあとに要素を順に。\n";
+    add "/* 整数のほかを受け渡す関数は、値を int64_t の列に平らに並べる: Int64 は 1 語、組は成分を順に、リストは長さのあとに要素を順に。\n";
     add "   Int は桁数 n の 1 語のあと、n が 0 なら値の 1 語、でなければ 2^32 進の桁を 1 語に 1 つずつ |n| 語。\n";
+    add "   Char はスカラ値の 1 語。Str は UTF-8 のバイト数の 1 語のあと、バイトを 1 語に 8 つずつ(下のバイトから)。\n";
+    add "   二択 u'A +| d'B は、上なら 1、下なら 2 の 1 語のあと、そのレーンの値。\n";
     add "   in には全部の引数を順に並べる。成功すれば *out に結果の列(malloc)と *out_len を書くので、下の関数で手放す */\n";
     add (Printf.sprintf "void %s_free(int64_t *p);\n\n" modname)
   end;
@@ -187,7 +195,21 @@ let haskell ~(source : string) ~(modname : string) (exports : export list) : str
   add "import qualified Foreign.C.Types as CT\n";
   add "import qualified GHC.Foreign as GF\n";
   add "import qualified GHC.IO.Encoding as E\n";
-  add "import qualified System.IO.Unsafe as U\n\n";
+  add "import qualified System.IO.Unsafe as U\n";
+  let rec has_str = function
+    | Cgen.KStr -> true
+    | Cgen.KList t -> has_str t
+    | Cgen.KTup ts -> List.exists has_str ts
+    | Cgen.KSum (u, d) -> has_str u || has_str d
+    | Cgen.KInt | Cgen.KInt64 | Cgen.KChar -> false
+  in
+  let uses_text = List.exists (fun (e : export) -> List.exists has_str (e.result :: e.params)) exports in
+  if uses_text then begin
+    add "import qualified Data.ByteString as BS\n";
+    add "import qualified Data.Text as T\n";
+    add "import qualified Data.Text.Encoding as TE\n"
+  end;
+  add "\n";
   add "-- | sara の実行時エラー。メッセージは、インタプリタ(isara)の「実行時エラー: 」のあとと同じ文面\n";
   add "newtype SaraError = SaraError P.String\n  deriving (P.Eq, P.Show)\n\n";
   add "-- 呼び出して、結果かエラーを読む。C の関数は、どのスレッドからでも同時に呼べる\n";
@@ -272,13 +294,43 @@ let haskell ~(source : string) ~(modname : string) (exports : export list) : str
     add "  (n, r) -> case P.splitAt (P.fromIntegral (P.abs n)) r of\n";
     add "    (ls, r') ->\n";
     add "      let m = P.foldr (\\w acc -> P.toInteger w P.+ F.shiftL acc 32) 0 ls\n";
-    add "      in (if n P.< 0 then P.negate m else m, r')\n"
+    add "      in (if n P.< 0 then P.negate m else m, r')\n\n";
+    add "sara'getChar :: [I.Int64] -> (P.Char, [I.Int64])\n";
+    add "sara'getChar ws = case sara'getI ws of (c, r) -> (P.toEnum (P.fromIntegral c), r)\n\n";
+    add "-- 二択は、上なら 1、下なら 2 のあとに、そのレーンの値。上のレーンが Right\n";
+    add "sara'getEither :: ([I.Int64] -> (a, [I.Int64])) -> ([I.Int64] -> (b, [I.Int64])) -> [I.Int64] -> (P.Either b a, [I.Int64])\n";
+    add "sara'getEither up down ws = case sara'getI ws of\n";
+    add "  (1, r) -> case up r of (x, r') -> (P.Right x, r')\n";
+    add "  (2, r) -> case down r of (y, r') -> (P.Left y, r')\n";
+    add "  _ -> P.error \"sara: a bad lane\"\n";
+    if uses_text then begin
+      add "\n-- Str は UTF-8 のバイト数のあとに、バイトを 1 語に 8 つずつ(下のバイトから)\n";
+      add "sara'putText :: T.Text -> [I.Int64] -> [I.Int64]\n";
+      add "sara'putText t rest = P.fromIntegral (BS.length bs) : go bs\n";
+      add "  where\n";
+      add "    bs = TE.encodeUtf8 t\n";
+      add "    go b\n";
+      add "      | BS.null b = rest\n";
+      add "      | P.otherwise = case BS.splitAt 8 b of\n";
+      add "          (h, tl) -> BS.foldr (\\w acc -> F.shiftL acc 8 F..|. P.fromIntegral w) 0 h : go tl\n\n";
+      add "sara'getText :: [I.Int64] -> (T.Text, [I.Int64])\n";
+      add "sara'getText ws = case sara'getI ws of\n";
+      add "  (n, r) -> case P.splitAt ((P.fromIntegral n P.+ 7) `P.div` 8) r of\n";
+      add "    (ls, r') ->\n";
+      add "      let bytes = P.take (P.fromIntegral n) (P.concatMap unword ls)\n";
+      add "      in (TE.decodeUtf8 (BS.pack bytes), r')\n";
+      add "  where\n";
+      add "    unword w = [P.fromIntegral (F.shiftR w (8 P.* j)) | j <- [0 .. 7 :: P.Int]]\n"
+    end
   end;
   let rec hs_ty = function
     | Cgen.KInt -> "P.Integer"
     | Cgen.KInt64 -> "I.Int64"
     | Cgen.KList t -> "[" ^ hs_ty t ^ "]"
     | Cgen.KTup ts -> "(" ^ String.concat ", " (List.map hs_ty ts) ^ ")"
+    | Cgen.KStr -> "T.Text"
+    | Cgen.KChar -> "P.Char"
+    | Cgen.KSum (u, d) -> "(P.Either " ^ hs_ty d ^ " " ^ hs_ty u ^ ")"
   in
   (* the words of the value named [v], put before the rest of the list *)
   let fresh = ref 0 in
@@ -293,6 +345,11 @@ let haskell ~(source : string) ~(modname : string) (exports : export list) : str
         let xs = List.map (fun _ -> next "y") ts in
         let body = List.fold_right2 (fun x t rest -> put x t ^ " P.$ " ^ rest) xs ts "k" in
         Printf.sprintf "(\\k -> case %s of (%s) -> %s)" v (String.concat ", " xs) body
+    | Cgen.KStr -> Printf.sprintf "(sara'putText %s)" v
+    | Cgen.KChar -> Printf.sprintf "(P.fromIntegral (P.fromEnum %s) :)" v
+    | Cgen.KSum (u, d) ->
+        let x = next "u" and y = next "d" in
+        Printf.sprintf "(\\k -> case %s of { P.Right %s -> 1 : %s k ; P.Left %s -> 2 : %s k })" v x (put x u) y (put y d)
   in
   let rec get = function
     | Cgen.KInt -> "sara'getInteger"
@@ -306,6 +363,9 @@ let haskell ~(source : string) ~(modname : string) (exports : export list) : str
           | (x, r, t) :: more -> Printf.sprintf "case %s %s of (%s, %s) -> %s" (get t) from x r (chain r more)
         in
         Printf.sprintf "(\\%s -> %s)" start (chain start (List.map2 (fun x (r, t) -> (x, r, t)) xs (List.combine rs ts)))
+    | Cgen.KStr -> "sara'getText"
+    | Cgen.KChar -> "sara'getChar"
+    | Cgen.KSum (u, d) -> Printf.sprintf "(sara'getEither %s %s)" (get u) (get d)
   in
   let ffi_arg = function Cgen.KInt -> "I.Int64 -> I.Int32 -> F.Ptr W.Word32 -> " | _ -> "I.Int64 -> " in
   let ffi_res = function
