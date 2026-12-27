@@ -3,8 +3,8 @@
    使い方: sara2c [-o 出力.c] ファイル.sara
            出力先を省くと標準出力に書く。出力はランタイム込みの単体の C ファイル。
            sara2c --split -o 出力.c ファイル.sara
-           ランタイムを出力の中に入れず、隣に pn.h(使う言葉の表)と pn_rt.h(その中身)として書く。
-           出力.c は #include "pn.h" で始まり、プログラムだけになる。
+           ランタイムを出力の中に入れず、隣に pn.h(使う言葉の表)と pn_rt.c(その中身)として書く。
+           出力.c は #include "pn.h" で始まり、#include "pn_rt.c" で終わる、プログラムだけのファイルになる。
            sara2c --par [-o 出力.c] ファイル.sara
            並列束のレーンを、ほかのスレッドでも動かすプログラムにする(par.ml。cc に -pthread を付ける)。
            sara2c --lib -o 出力先/Mod ファイル.sara
@@ -78,7 +78,7 @@ let () =
           write o c;
           if split then
             List.iter (fun (name, text) -> write (Filename.concat (Filename.dirname o) name) text)
-              (("pn.h", Runtime.pn_h) :: ("pn_rt.h", Runtime.pn_rt_h) :: headers)
+              (("pn.h", Runtime.pn_h) :: ("pn_rt.c", Runtime.pn_rt_c) :: headers)
   with Front.Compile_error m | Cgen.Cgen_error m | Libgen.Lib_error m ->
     prerr_endline ("コンパイルエラー: " ^ m);
     exit 1

@@ -38,3 +38,5 @@ int main(void) {
   pn_print_main(sara_main());
   return pn_finish();
 }
+
+/* ==== プログラムはここまで。ここから下はランタイムの中身(pn_rt.c) ==== */

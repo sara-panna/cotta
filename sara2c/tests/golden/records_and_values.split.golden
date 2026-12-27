@@ -113,6 +113,9 @@ int main(void) {
   pn_print_main(sara_main());
   return pn_finish();
 }
+
+/* ランタイムの中身。別にコンパイルせず、ここで 1 つにまとめる(小さな関数が、上のプログラムに展開されるように) */
+#include "pn_rt.c"
 ---- sara_std.h
 /* sara の標準 を C にしたもの(sara2c が records_and_values.sara から生成。使う定義だけ)
    // は、元の sara(C ではない)。その下が、同じことをする C。pn_ で始まる言葉は、pn.h にある。

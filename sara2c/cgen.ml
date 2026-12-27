@@ -1,5 +1,5 @@
 (* cgen.ml -- Core から ISO C23 を生成する。
-   値の所有権の約束(pn_rt.h と同じ):
+   値の所有権の約束(pn_rt.c と同じ):
    - 式は「所有している」値を作る。使い終わったら drop する。
    - 変数を使うときは pn_dup して新しい参照を作る。ただし、持っている名前をそのあと使わないなら、
      dup せずに移す(Perceus と同じ。下の env.after)。捕まえた名前も、関数が共有されていなければ移す(pn_take)。
@@ -254,7 +254,7 @@ let keywords =
       "sizeof"; "static"; "static_assert"; "struct"; "switch"; "thread_local"; "true"; "typedef";
       "typeof"; "typeof_unqual"; "union"; "unsigned"; "void"; "volatile"; "while" ]
 
-(* pn_rt.h が読むヘッダーのマクロと、ファイルの水準の宣言(reserved/gen.sh で作る) *)
+(* pn_rt.c が読むヘッダーのマクロと、ファイルの水準の宣言(reserved/gen.sh で作る) *)
 let macros = table (lines Reserved.macros)
 let decls = table (lines Reserved.decls)
 
@@ -1593,7 +1593,7 @@ let export_params (e : export) =
 (* out: 出力するファイルの名前(作り方のコメントに書く)。split なら、ランタイムを中に入れず、#include "pn.h" にして、
    読み込んださらりは、元のファイルごとのヘッダーに分ける。返すのは、.c の中身と、分けたヘッダー(名前と中身) *)
 (* ライブラリの .c の先頭。ヘッダーを読む前に決めておくこと *)
-let lib_prologue = {|#define _GNU_SOURCE 1        /* pn_rt.h が使う(pthread_getattr_np) */
+let lib_prologue = {|#define _GNU_SOURCE 1        /* pn_rt.c が使う(pthread_getattr_np) */
 /* ThreadSanitizer は longjmp を見張って、呼び出しの記録を巻き戻す。_FORTIFY_SOURCE(Ubuntu などの gcc の既定)だと
    longjmp が __longjmp_chk になり、TSan に見えずに記録だけが積もって、エラーを繰り返すうちに TSan が落ちる */
 #if defined(__SANITIZE_THREAD__)
@@ -1604,6 +1604,10 @@ let lib_prologue = {|#define _GNU_SOURCE 1        /* pn_rt.h が使う(pthread_g
 #  endif
 #endif
 |}
+
+(* 1 つのファイルにまとめるときは、pn_rt.c の中の #include "pn.h" は要らない(もう上にある) *)
+let without_include text =
+  String.concat "\n" (List.filter (fun l -> l <> {|#include "pn.h"|}) (String.split_on_char '\n' text))
 
 let generate ?(lib : (string * export list) option) ?(par = false) ?(split = false) ?(out = "prog.c") ~(source : string) ~(view : Srcview.t)
     (groups : group list) : string * (string * string) list =
@@ -1793,8 +1797,15 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?(split = fal
   let steps = List.rev !steps in
   let b = Buffer.create 8192 in
   let add = Buffer.add_string b in
-  let runtime () = add (if split then "#include \"pn.h\"\n" else Runtime.single) in
-  let where = if split then "" else "。前半はランタイム(pn.h と pn_rt.h)で、プログラムは「ここからプログラム」から" in
+  (* ランタイムの中身は、プログラムの後ろに置く。プログラムは pn.h の言葉だけで書いてある *)
+  let runtime () =
+    if split then add "\n/* ランタイムの中身。別にコンパイルせず、ここで 1 つにまとめる(小さな関数が、上のプログラムに展開されるように) */\n#include \"pn_rt.c\"\n"
+    else begin
+      add "\n/* ==== プログラムはここまで。ここから下はランタイムの中身(pn_rt.c) ==== */\n";
+      add (without_include Runtime.pn_rt_c)
+    end
+  in
+  let where = if split then "" else "。言葉の表(pn.h)、プログラム、ランタイムの中身(pn_rt.c)の順に並ぶ" in
   let exe = Filename.remove_extension out in
   (match lib with
    | None when par ->
@@ -1808,7 +1819,7 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?(split = fal
        add (Printf.sprintf "/* sara2c --lib が %s から生成した ISO C23 のコード(ライブラリ。main はない)%s */\n" source where);
        add (Printf.sprintf "/* ビルド: cc -std=c2x -O2 -c %s_sara.c(公開する関数は %s_sara.h に宣言してある) */\n\n" m m);
        add ("#define PN_LIB 1\n" ^ lib_prologue));
-  runtime ();
+  add (if split then "#include \"pn.h\"\n" else Runtime.pn_h);
   (* 使う和だけを書く。番号も詰めて振り直す(読んださらりの型の数で、出力が変わらないように)。1 は pn.h の二択 *)
   let sums =
     List.mapi (fun i s -> (i + 1, s)) (Prelude.sums ())
@@ -2052,7 +2063,8 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?(split = fal
   in
   match lib with
   | Some (modname, exports) ->
-      add (Printf.sprintf "#include \"%s_sara.h\"\n" modname);
+      runtime ();
+      add (Printf.sprintf "\n#include \"%s_sara.h\"\n" modname);
       add "\n/* 最初の呼び出しで 1 回だけ(pthread_once)。作った値は、このあと不滅になる */\n";
       add "static void sara_lib_setup(void) {\n";
       setup ();
@@ -2125,4 +2137,5 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?(split = fal
   setup ();
   add (Printf.sprintf "  pn_print_main(%s);\n" !main_code);
   add "  return pn_finish();\n}\n";
+  runtime ();
   (Buffer.contents b, headers)

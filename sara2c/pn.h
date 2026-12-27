@@ -1,6 +1,6 @@
 /* pn.h -- sara2c が書いた C を読むための言葉の表
  *
- * 生成したプログラムに出てくる pn_… は、全部ここにある(中身は pn_rt.h。動きを知るだけなら、見なくてよい)。
+ * 生成したプログラムに出てくる pn_… は、全部ここにある(中身は pn_rt.c。動きを知るだけなら、見なくてよい)。
  *
  * 値   pn_val は値へのポインタ。Int、Str、List や、プログラムが決めた型の名前は、どれも pn_val の別名。
  *      読み手のための札で、C は区別しない。
@@ -18,14 +18,26 @@
  *      ほかの小文字の pn_… は、全部ふつうの関数。
  * 調べる gdb で値を見るなら、p *x ではなく call pn_show(stdout, x)(小さい数と文字は、ポインタの中に直接入っている)。
  *
- * sara2c --lib の出力ではさらに pn_call、--par の出力では pn_fork と pn_join を使う(pn_rt.h に説明がある)。
+ * sara2c --lib の出力ではさらに pn_call、--par の出力では pn_fork と pn_join を使う(このファイルの終わりに説明がある)。
  */
 #ifndef PN_H
 #define PN_H
 
-#define _XOPEN_SOURCE 700      /* pn_rt.h が使う(sigaltstack)。ヘッダーを読む前に決めておく */
+#define _XOPEN_SOURCE 700      /* pn_rt.c が使う(sigaltstack)。ヘッダーを読む前に決めておく */
 #include <stddef.h>
 #include <stdint.h>
+
+/* 警告を止めるところ: 使わない定義も、止まらない再帰も、sara では正しいプログラム */
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic ignored "-Wunused-function"
+#  if defined(__clang__) || __GNUC__ >= 12
+#    pragma GCC diagnostic ignored "-Winfinite-recursion"
+#  endif
+#  ifdef __clang__
+#    pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments" /* pn_closure(f) と、... に何も渡さない */
+#    pragma clang diagnostic ignored "-Wundefined-internal" /* このヘッダーだけを読んだとき(エディターなど)。中身は pn_rt.c */
+#  endif
+#endif
 
 typedef struct pn_obj pn_obj;
 typedef pn_obj *pn_val;        /* 値。引数なら、受け取った側のものになる */
@@ -142,5 +154,68 @@ static void pn_init(const char *(*ctor_name)(uint16_t ctor)); /* 構成子の番
 static void pn_print_main(pn_val x);              /* main = (Up 3 | <"a", "b">) のように書いて、手放す */
 static int pn_finish(void);                       /* 後片づけ。main の終了コードを返す */
 
-#include "pn_rt.h"
+/* ---- ここから下は、上のマクロと、静的な値を書くためのもの。読むときは飛ばしてよい ---- */
+
+/* 並べた引数の数(0 〜 16)と、それを配列にしたもの。これより多いときは、pn_list_n(数, 配列) と書く */
+#define PN_COUNT_(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, n, ...) n
+#define PN_COUNT(...) \
+  PN_COUNT_(__VA_ARGS__ __VA_OPT__(,) 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0)
+#define PN_ARGS(...) (pn_val[]){ __VA_ARGS__ }
+#define PN_CAPS(...) (pn_val[PN_COUNT(__VA_ARGS__) + 1]){ __VA_ARGS__ }  /* 0 個でもよい */
+
+typedef void (*pn_anyfn)(void);
+enum : uint32_t { PN_MAX_ARGS = 8 };               /* C の関数にする引数の数の上限 */
+static pn_val pn_tuple_n(uint32_t n, pn_val *xs);
+static pn_val pn_list_n(uint32_t n, pn_val *xs);
+static void pn_open_n(pn_val t, uint32_t n, pn_val *const *out);
+static pn_val pn_closure_n(pn_fn fn, uint32_t n, pn_val *caps);
+static pn_bounce pn_tail_to(pn_anyfn fn, uint32_t n, const pn_val *args);
+
+/* 値の中身 */
+enum : uint32_t { PN_IMMORTAL = UINT32_MAX }; /* 不滅の値の rc */
+enum : uint8_t { PN_POOL_SLOTS = 4, PN_POOL_NONE = UINT8_MAX }; /* 大きさの組の番号 cls */
+/* () は 0 個の組(PN_TUPLE で n = 0)。「ない」専用の種類は持たない */
+/* リストは、共有できる配列 PN_BUF の一部を指す見方 PN_LIST(pn_rt.c の「リスト」) */
+/* PN_TASK は並列束のレーン(PN_PAR のときだけ作る。値としては見えない) */
+enum pn_kind : uint8_t { PN_INT, PN_STR, PN_TUPLE, PN_INJECT, PN_FUN, PN_LIST, PN_BUF, PN_CHAR, PN_TASK };
+
+struct pn_obj {
+  uint32_t rc;
+  enum pn_kind kind;
+  uint8_t tag;   /* PN_INJECT: タグ(その和の中の位置) */
+  uint8_t sum;   /* PN_INJECT: 和の番号。構成子の正体は(和の番号, タグ)。分岐でも確かめる */
+  uint8_t cls;   /* 確保の大きさの組(pn_rt.c の「置き場」)。PN_POOL_NONE なら malloc / free だけ */
+  uint32_t n;    /* PN_TUPLE / PN_INJECT / PN_FUN: f の個数。PN_STR: バイト数。PN_LIST: 長さ。PN_BUF: 容量 */
+  union {
+    int64_t i;   /* PN_INT。PN_CHAR: Unicode のスカラ値。PN_LIST: 配列の中の始まり。PN_BUF: 持っている要素の始まり(lo) */
+    pn_fn fn;    /* PN_FUN */
+    pn_obj *next; /* 置き場で、次の空き */
+  } u;
+  pn_val f[];    /* PN_STR では UTF-8 のバイト列(NUL 終端)として使う */
+};
+
+#ifdef PN_LIB  /* ライブラリ(sara2c --lib)でだけ使う */
+/* 定義 f の呼び出し f(a, b)。呼ぶ前にスタックの残りを見て、足りなければ継ぎ足す */
+static pn_val pn_call_n(pn_anyfn fn, uint32_t n, const pn_val *args);
+#define pn_call(f, ...) pn_call_n((pn_anyfn)(f), PN_COUNT(__VA_ARGS__), PN_ARGS(__VA_ARGS__))
+#endif
+#ifdef PN_PAR  /* レーンを並べて動かすプログラム(sara2c --par)でだけ使う */
+typedef struct pn_lane pn_lane;                   /* レーンの置き場。呼ぶ関数のスタックに置く */
+/* まだ渡していないレーン。作ったスレッドのスタックの上にあり、関数と捕まえた値を持つだけ(確保しない)。
+   渡すときに初めて、クロージャとレーンの値(PN_TASK)を作る */
+#define PN_LANE_CAPS 8
+struct pn_lane {
+  pn_fn fn;
+  uint32_t nc;
+  pn_val caps[PN_LANE_CAPS];
+  pn_val clo;      /* 捕まえた値が PN_LANE_CAPS より多いときだけ、先に作ったクロージャ */
+  pn_val task;     /* 渡したあとのレーンの値(自分の参照)。渡していなければ nullptr */
+  pn_lane *prev, *next;
+};
+/* fn をレーンにする(手の空いたスレッドが先に動かすかもしれない)。a と b の持ち方は pn_closure(fn, a, b) と同じ */
+static pn_val pn_fork_n(pn_lane *l, pn_fn fn, uint32_t nc, pn_val *caps);
+#define pn_fork(lane, fn, ...) pn_fork_n(lane, fn, PN_COUNT(__VA_ARGS__), PN_CAPS(__VA_ARGS__))
+static pn_val pn_join(pn_val lane);               /* レーンの答えを待つ。まだだれも動かしていなければ、ここで動かす */
+#endif
+
 #endif /* PN_H */

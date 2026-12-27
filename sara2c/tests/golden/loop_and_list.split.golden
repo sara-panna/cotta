@@ -44,3 +44,6 @@ int main(void) {
   pn_print_main(sara_main());
   return pn_finish();
 }
+
+/* ランタイムの中身。別にコンパイルせず、ここで 1 つにまとめる(小さな関数が、上のプログラムに展開されるように) */
+#include "pn_rt.c"
