@@ -192,14 +192,21 @@ for f in sara2c/tests/golden/*.sara; do
   if ! "$S2C" "$f" -o "$TMP/g.c" 2>"$TMP/ce"; then
     bad=$((bad+1)); echo "FAIL [見た目] $name: sara2c が失敗: $(cat "$TMP/ce")"; continue
   fi
-  sed -n '/^\/\* 1 番目と 2 番目の構成子/,$p' "$TMP/g.c" >"$TMP/g.part"
+  sed -n '/^\/\* ==== ここからプログラム/,$p' "$TMP/g.c" >"$TMP/g.part"
   if [ -n "${UPDATE_GOLDEN:-}" ]; then cp "$TMP/g.part" "$gold"; fi
   if cmp -s "$TMP/g.part" "$gold"; then ok=$((ok+1)); echo "ok   [見た目] $name"
   else bad=$((bad+1)); echo "FAIL [見た目] $name: 生成した C が $gold と違います"; diff -u "$gold" "$TMP/g.part" | head -20; fi
+  # --split: ランタイムを pn_rt.h に分けても、プログラムの部分は同じ(下で、分けたほうもビルドする)
+  mkdir -p "$TMP/split"
+  "$S2C" --split -o "$TMP/split/g.c" "$f"
+  if sed -n '/^\/\* ==== ここからプログラム/,$p' "$TMP/split/g.c" | cmp -s - "$gold" && cmp -s "$TMP/split/pn_rt.h" sara2c/pn_rt.h; then
+    ok=$((ok+1)); echo "ok   [見た目 --split] $name"
+  else bad=$((bad+1)); echo "FAIL [見た目 --split] $name"; fi
   want=$("$ISARA" "$f" 2>&1)
   for cc in ${CCS:-gcc clang}; do
     command -v "$cc" >/dev/null 2>&1 || continue
-    if "$cc" -std=c2x -O2 -Wall -Wextra -pedantic -Werror "$TMP/g.c" -o "$TMP/g" 2>"$TMP/cc.err" \
+    if "$cc" -std=c2x -O2 -Wall -Wextra -pedantic -Werror "$TMP/split/g.c" -o "$TMP/g" 2>"$TMP/cc.err" && [ "$("$TMP/g" 2>&1)" = "$want" ] \
+       && "$cc" -std=c2x -O2 -Wall -Wextra -pedantic -Werror "$TMP/g.c" -o "$TMP/g" 2>"$TMP/cc.err" \
        && [ "$(PN_STATS=1 "$TMP/g" 2>"$TMP/ge")" = "$want" ] && grep -q ' live=0$' "$TMP/ge"; then
       ok=$((ok+1)); echo "ok   [見た目 $cc] $name"
     else bad=$((bad+1)); echo "FAIL [見た目 $cc] $name: $(head -3 "$TMP/cc.err")"; fi

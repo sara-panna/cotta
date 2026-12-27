@@ -1,0 +1,119 @@
+/* ==== ここからプログラム: records_and_values.sara ====
+   関数の上の // は、元の sara。pn_ で始まる言葉の説明は、pn_rt.h の先頭にある */
+
+// type 二択 A B := Up A +| Down B;
+enum 二択 : uint8_t { 二択_Up = 1, 二択_Down };
+// type 点 := 点 (Int | Int);
+enum 点 : uint8_t { 点_点 = 1 };
+// type 形 := 円 点 Int +| 多角形 点*;
+enum 形 : uint8_t { 形_円 = 1, 形_多角形 };
+enum : uint8_t { 上 = 二択_Up, 下 = 二択_Down };
+
+/* 和の番号と、表示に使う構成子の名前 */
+enum : uint8_t { 二択_sum = 1, 点_sum, 形_sum };
+static const char *const *const sara_names[] = {
+  [二択_sum] = PN_NAMES("Up", "Down"),
+  [点_sum] = PN_NAMES("点"),
+  [形_sum] = PN_NAMES("円", "多角形"),
+};
+
+/* 型の名前。C にとっては、どれも同じ pn_val */
+typedef pn_val List, Fun, Int, 点, 形, Str, Bundle;
+
+/* 文字列と大きな数(起動時に 1 度だけ作る) */
+static Str str_偶数, str_奇数;
+static void sara_consts(void) {
+  str_偶数 = pn_const_str("偶数");
+  str_奇数 = pn_const_str("奇数");
+}
+
+// rec map : (A => B) => [A* => B*];
+// rec map f := _ -> (:)? -> { Up(h | t) |-> ((h -> f) | (t -> map f)) -> (:) ; Down |-> <> };
+static List map(Fun f, List in) {
+  if (pn_list_nonempty(in)) {
+    pn_val h; List t;
+    pn_uncons(in, &h, &t);
+    pn_val tmp = pn_apply(pn_dup(f), h);
+    return pn_cons(tmp, map(f, t));
+  }
+  pn_drop(in);
+  pn_drop(f);
+  return pn_nil;
+}
+
+// 動かす : Int => 点 => 点;
+// 動かす d := _ -> { 点(x | y) |-> (x + d | y) -> 点.点 };
+static 点 動かす(Int d, 点 in) {
+  Int x, y;
+  pn_open(pn_unwrap_only(in, 点), &x, &y);
+  return pn_new(点, 点, pn_tuple(pn_add(x, d), y));
+}
+PN_VALUE_2(動かす)
+
+// 頂点 : 形 => 点*;
+// 頂点 := _ -> { 円(中心 | 半径) |-> <中心, 中心 -> 動かす 半径> ; 多角形(ps) |-> ps };
+static List 頂点(形 in) {
+  switch (pn_tag_of(in, 形)) {
+  case 形_円: {
+    点 中心; Int 半径;
+    pn_open(pn_unwrap(in), &中心, &半径);
+    点 tmp = pn_dup(中心);
+    return pn_list(tmp, 動かす(半径, 中心));
+  }
+  case 形_多角形: return pn_unwrap(in);
+  default: pn_fail("合う枝がありません");
+  }
+}
+
+static pn_bounce 偶数か(Int in);
+static pn_bounce 奇数か(Int in);
+
+// rec 偶数か : Int => Str
+// and 奇数か : Int => Str;
+// 偶数か := _ -> { (_ = 0)? -> "偶数" ; else -> (_ - 1) -> 奇数か };
+static pn_bounce 偶数か(Int in) {
+  if (pn_eq(in, pn_int(0))) {
+    pn_drop(in);
+    return str_偶数;
+  }
+  return pn_tail(奇数か, pn_sub(in, pn_int(1)));
+}
+
+// 奇数か := _ -> { (_ = 0)? -> "奇数" ; else -> (_ - 1) -> 偶数か };
+static pn_bounce 奇数か(Int in) {
+  if (pn_eq(in, pn_int(0))) {
+    pn_drop(in);
+    return str_奇数;
+  }
+  return pn_tail(偶数か, pn_sub(in, pn_int(1)));
+}
+PN_VALUE_1(偶数か)
+
+// 三角 := <(0 | 0) -> 点.点, (4 | 0) -> 点.点, (0 | 3) -> 点.点>;
+static List 三角;
+static List 三角_init(void) {
+  return pn_list(
+      pn_new(点, 点, pn_tuple(pn_int(0), pn_int(0))),
+      pn_new(点, 点, pn_tuple(pn_int(4), pn_int(0))),
+      pn_new(点, 点, pn_tuple(pn_int(0), pn_int(3))));
+}
+
+// main := ( 三角 -> 形.多角形 -> 頂点 -> map (動かす 10)
+//         | (1 | 2) -> 点.点 -> (c) |-> (c | 5) -> 形.円 -> 頂点
+//         | <2, 3> -> map 偶数か );
+static Bundle sara_main(void) {
+  List x = 頂点(pn_new(形, 多角形, pn_dup(三角)));
+  List map_out = map(pn_closure(動かす_with1, pn_int(10)), x);
+  点 c = pn_new(点, 点, pn_tuple(pn_int(1), pn_int(2)));
+  List 頂点_out = 頂点(pn_new(形, 円, pn_tuple(c, pn_int(5))));
+  return pn_tuple(map_out, 頂点_out, map(pn_value(偶数か), pn_list(pn_int(2), pn_int(3))));
+}
+
+int main(void) {
+  pn_init(sara_names);
+  sara_consts();
+  三角 = 三角_init();
+  pn_print_main(sara_main());
+  pn_drop(三角);
+  return pn_finish();
+}

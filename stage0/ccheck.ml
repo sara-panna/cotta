@@ -147,7 +147,13 @@ type scope = {
   lams : (string * ((string * ty) list * string * core)) list;
 }
 
-let with_local sc x t = { sc with locals = (x, t) :: sc.locals }
+(* 検査のあいだに名前へ結んだ型: (定義の名前, 局所の名前, 型)。局所の名前が "" なら、定義そのものの型。
+   検査の結果には関わらない。sara2c が、生成する C の変数に型の名前を書くために読む(見た目だけに使う) *)
+let bound : (string * string * ty) list ref = ref []
+let bound_def = ref ""
+let note x t = bound := (!bound_def, x, t) :: !bound
+
+let with_local sc x t = note x t; { sc with locals = (x, t) :: sc.locals }
 
 let is_made_name x = String.length x >= 1 && x.[0] = '%'
 
@@ -209,6 +215,7 @@ let rec gather sc e : ty * item list =
   | Open (xs, t, k) ->
       let tt, it = gather sc t in
       let vs = List.map (fun _ -> fresh ()) xs in
+      List.iter2 note xs vs;
       let tk, ik = gather { sc with locals = List.combine xs vs @ sc.locals } k in
       (tk, it @ [ Unpack (List.length xs, tt, vs) ] @ ik)
   | Lam (x, Open ([], Var y, k)) when x = y ->
@@ -411,6 +418,7 @@ let check_groups ?(libs = []) (src : string) (groups : Core.group list) : (int *
   let lib_known = List.filter (fun (n, _) -> List.mem n defined) lsigs in
   let known = ref (user.sigs @ lib_known @ std_known) in
   let sc () = { env; locals = []; known = !known; lams = [] } in
+  bound := [];
   let is_fun = function Lam _ -> true | _ -> false in
   List.find_map
     (fun (g : Core.group) ->
@@ -428,14 +436,16 @@ let check_groups ?(libs = []) (src : string) (groups : Core.group list) : (int *
             | Some t -> Some t
             | None -> (match List.assoc_opt d.name lsigs with Some t -> Some t | None -> List.assoc_opt d.name (Lazy.force std_env).sigs)
           in
+          bound_def := d.name;
           match own with
-          | Some t -> (try solve (check (sc ()) d.value (rigid t)); None with Error m -> at m)
+          | Some t -> note "" (rigid t); (try solve (check (sc ()) d.value (rigid t)); None with Error m -> at m)
           | None when is_fun d.value || g.recursive -> at "関数にはシグネチャが要ります"
           | None ->
               (try
                  let t, is = gather (sc ()) d.value in
                  solve is;
                  known := (d.name, t) :: !known;
+                 note "" t;
                  None
                with Error m -> at m))
         g.defs)

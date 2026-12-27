@@ -11,6 +11,25 @@
  *   和のタグは構成子の位置(1 始まり)。0 はどのタグでもない。
  *   比較の結果などは、1 番目(成り立つ。Up)か 2 番目(成り立たない。Down)。
  *   リストは和ではなく、配列の一部を指す見方(PN_LIST)。(:)? で聞いたときだけ Up (先頭 | 残り) か Down () になる。
+ *
+ * 生成したプログラムを読むための言葉(これだけ知っていれば、ランタイムの中身は見なくてよい):
+ *   Int、Str、List、色 …      どれも pn_val の別名。C は区別しない。読み手のための札
+ *   pn_int(3)、pn_char(U'あ')   数と文字。文字列は str_赤 のような名前
+ *   pn_tuple(a, b)、pn_list(a, b, c)、pn_new(色, Red)、pn_new(二択, Up, x)
+ *                               束、リスト、構成子。中身は渡した値の持ち主になる(数は自分で数える)
+ *   pn_dup(x)                   x をもう 1 回使う(持ち主を 1 人ふやす)
+ *   pn_drop(x)                  x をもう使わない(持ち主を 1 人へらす。0 人になったら片づける)
+ *   pn_eq(a, b)、pn_lt(a, b)    比べるだけ。pn_eq_drop と pn_lt_drop は、比べてから 2 つとも手放す
+ *   pn_is(x, 色, Red)           x は 色.Red か(見るだけ)
+ *   pn_tag_of(x, 色)            x の札(switch で 色_Red などと比べる)。pn_tag_take は、見てから x を手放す
+ *   pn_unwrap(x)                構成子の中身を取り出す(x は手放す)
+ *   pn_open(t, &a, &b)          束を開いて、成分を a と b に入れる(t は手放す)。リストの先頭と残りは pn_uncons(xs, &h, &t)
+ *   f(a, b)                     sara の定義は、そのまま C の関数。引数は渡した先が片づける
+ *   pn_value(f)、pn_closure(f_fn, x)   関数を値にする。後ろに並べた x は、関数が持っていく値
+ *   pn_apply(f, x)              値になった関数を呼ぶ
+ *   return pn_tail(f, x);  return pn_tailcall(g, x);
+ *                               末尾呼び出し。自分は先に終わり、呼び出しは戻った先が行う(スタックを積まない)
+ *   pn_run(f(x))                末尾呼び出しで終わるかもしれない関数(pn_bounce を返すもの)を、答えが出るまで進める
  */
 #ifndef PN_RT_H
 #define PN_RT_H
@@ -121,9 +140,33 @@ typedef struct pn_obj pn_obj;
 typedef pn_obj *pn_val;
 /* clo は呼ばれた関数自身(借用)、arg は引数(所有) */
 typedef pn_val (*pn_fn)(pn_obj *clo, pn_val arg);
+/* 末尾呼び出しで終わるかもしれない関数の結果。pn_run に渡すと答えになる */
+typedef pn_val pn_bounce;
 
-/* 和の番号(1 始まり)とタグから構成子の名前。生成するコードの main が埋める。0 は和のない値 */
-static const char *const *pn_sum_names[256];
+/* 止まらない再帰も、使わない定義も、sara では正しいプログラム */
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic ignored "-Wunused-function"
+#  if defined(__clang__) || __GNUC__ >= 12
+#    pragma GCC diagnostic ignored "-Winfinite-recursion"
+#  endif
+/* pn_new(色, Red) のように、... に何も渡さない呼び方。C23 では正しいが、clang 18 は -std=c2x -pedantic でまだ警告する */
+#  ifdef __clang__
+#    pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
+#  endif
+#endif
+
+/* 並べた引数の数(0 〜 16)。pn_tuple(a, b) のように、数を書かずに済ませるため。
+   それより多いときは、数を書く形(pn_tuple_n など)を使う */
+#define PN_COUNT_(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, n, ...) n
+#define PN_COUNT(...) \
+  PN_COUNT_(__VA_ARGS__ __VA_OPT__(,) 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0)
+/* 並べた値を配列にする。PN_CAPS は 0 個でもよい(1 つ余分に取る) */
+#define PN_ARGS(...) (pn_val[]){ __VA_ARGS__ }
+#define PN_CAPS(...) (pn_val[PN_COUNT(__VA_ARGS__) + 1]){ __VA_ARGS__ }
+
+/* 和の番号(1 始まり)とタグから構成子の名前。生成するコードが表を作り、pn_init に渡す。0 は和のない値 */
+static const char *const *const *pn_sum_names;
+#define PN_NAMES(...) (const char *const[]){ nullptr, __VA_ARGS__ }
 enum : uint8_t { PN_SUM_1 = 1 };  /* 最初の和(標準の二択)。比較の結果と (:)? の答えはこの和 */
 
 /* 和の構成子のタグは、位置(1 始まり)。値は core.ml の tag1 / tag2 と同じ。名前(Up など)は、生成するコードが付ける */
@@ -748,7 +791,8 @@ PN_API pn_val pn_const_big(const char *s) {
 PN_HOT pn_val pn_char(int64_t c) { return pn_imm(c, PN_IMM_CHAR); }
 
 /* xs の所有権はタプルへ移る */
-PN_API pn_val pn_tuple(uint32_t n, pn_val *xs) {
+#define pn_tuple(...) pn_tuple_n(PN_COUNT(__VA_ARGS__), PN_ARGS(__VA_ARGS__))
+PN_API pn_val pn_tuple_n(uint32_t n, pn_val *xs) {
   pn_val o = pn_alloc(PN_TUPLE, n * sizeof(pn_val));
   o->n = n;
   for (uint32_t i = 0; i < n; i++) o->f[i] = xs[i];
@@ -764,8 +808,20 @@ PN_API pn_val pn_inject(uint8_t sum, uint8_t tag, pn_val payload) {
   return o;
 }
 
-/* caps の所有権はクロージャへ移る */
-PN_API pn_val pn_closure(pn_fn fn, uint32_t n, pn_val *caps) {
+/* pn_new(色, Red)、pn_new(二択, Up, x): 型の名前と構成子の名前で作る(sara の 色.Red、x -> 二択.Up)。
+   生成するコードが、色_sum(和の番号)と 色_Red(タグ)を決めておく。中身を書かなければ () */
+#define pn_new(SUM, CTOR, ...) PN_NEW##__VA_OPT__(_WITH)(SUM##_sum, SUM##_##CTOR __VA_OPT__(,) __VA_ARGS__)
+#define PN_NEW(sum, tag) pn_inject_unit(sum, tag)
+#define PN_NEW_WITH(sum, tag, x) pn_inject(sum, tag, x)
+/* 標準の二択の Up () と Down () は、不滅の値を使い回す */
+PN_HOT pn_val pn_inject_unit(uint8_t sum, uint8_t tag) {
+  if (sum == PN_SUM_1) return tag == PN_TAG_1 ? pn_tag1_unit : pn_tag2_unit;
+  return pn_inject(sum, tag, pn_unit);
+}
+
+/* 関数の値を作る。pn_closure(f_fn, x, y) の x と y は、関数が捕まえる値(所有権はクロージャへ移る) */
+#define pn_closure(fn, ...) pn_closure_n(fn, PN_COUNT(__VA_ARGS__), PN_CAPS(__VA_ARGS__))
+PN_API pn_val pn_closure_n(pn_fn fn, uint32_t n, pn_val *caps) {
   pn_val o = pn_alloc(PN_FUN, n * sizeof(pn_val));
   o->u.fn = fn;
   o->n = n;
@@ -778,7 +834,9 @@ PN_API pn_val pn_closure(pn_fn fn, uint32_t n, pn_val *caps) {
 PN_API pn_val pn_const_int(int64_t i) { return pn_immortal(pn_int(i)); } /* 即値ならそのまま */
 PN_API pn_val pn_const_char(int64_t c) { return pn_char(c); }
 
-PN_API pn_val pn_const_str(const char *s, size_t len) {
+/* pn_const_str("赤"): 長さは配列の大きさから(途中に \0 があってもよい) */
+#define pn_const_str(s) pn_const_str_n(s, sizeof(s) - 1)
+PN_API pn_val pn_const_str_n(const char *s, size_t len) {
   if (len > UINT32_MAX) pn_fail("文字列が長すぎます");
   pn_val o = pn_alloc(PN_STR, len + 1);
   o->n = (uint32_t)len;
@@ -796,20 +854,51 @@ PN_HOT uint8_t pn_tag(pn_val v) {
   return v->tag;
 }
 
-/* 分岐の前に、値がその和の構成子かを確かめる。色.Red と 形.Circle はどちらもタグ 1 なので、
-   和の番号を見ないと別の型の値で別の枝が動いてしまう */
-PN_HOT void pn_check_sum(pn_val v, uint8_t sum) {
-  if (pn_is_imm(v) || v->kind != PN_INJECT) pn_fail("タグのない値は分岐できません");
+/* 値 v の、和 sum の中での札(借用)。その和の値でなければ止まる。色.Red と 形.Circle はどちらもタグ 1 なので、
+   和の番号を見ないと、別の型の値で別の枝が動いてしまう */
+#define pn_tag_of(v, SUM) pn_tag_in(v, SUM##_sum)
+PN_HOT uint8_t pn_tag_in(pn_val v, uint8_t sum) {
+  uint8_t t = pn_tag(v);
   if (v->sum != sum) pn_fail("合う枝がありません");
+  return t;
 }
 
-/* 値 v(借用)が、和 sum の構成子 tag か。別の和の構成子が並ぶ分岐と、else のある分岐で使う */
-PN_HOT bool pn_is(pn_val v, uint8_t sum, uint8_t tag) {
-  return !pn_is_imm(v) && v->kind == PN_INJECT && v->sum == sum && v->tag == tag;
+/* 札だけ見れば足りるとき: 札を読んで、v を手放す */
+#define pn_tag_take(v, SUM) pn_tag_take_in(v, SUM##_sum)
+PN_HOT uint8_t pn_tag_take_in(pn_val v, uint8_t sum) {
+  uint8_t t = pn_tag_in(v, sum);
+  pn_drop(v);
+  return t;
+}
+
+/* 値 v(借用)が、その構成子か: pn_is(v, 色, Red)。別の和の構成子が並ぶ分岐と、else のある分岐で使う。
+   札のない値(数や束)なら止まる */
+#define pn_is(v, SUM, CTOR) pn_is_in(v, SUM##_sum, SUM##_##CTOR)
+PN_HOT bool pn_is_in(pn_val v, uint8_t sum, uint8_t tag) { return pn_tag(v) == tag && v->sum == sum; }
+
+/* 条件ガードの腕は、どれか 1 本だけが成り立つ約束。holds は成り立った腕の数 */
+PN_HOT void pn_one_arm(int holds) {
+  if (holds > 1) pn_fail("2つの条件が同時に成り立ちました");
 }
 
 /* 借用。タグを持つ値 v が drop される前に dup すること */
 PN_API inline pn_val pn_payload(pn_val v) { return v->f[0]; }
+
+/* 構成子の値 v(所有)から、中身を取り出す(札はもう見てあること)。v の持ち主が 1 人なら、写さずに移す */
+PN_HOT pn_val pn_unwrap(pn_val v) {
+  pn_val x = v->f[0];
+  if (v->rc == 1) v->f[0] = pn_unit;
+  else pn_dup(x);
+  pn_drop(v);
+  return x;
+}
+
+/* 構成子が 1 つだけの和なら、分けることはないので、和の番号だけ確かめて取り出す */
+#define pn_unwrap_only(v, SUM) pn_unwrap_in(v, SUM##_sum)
+PN_HOT pn_val pn_unwrap_in(pn_val v, uint8_t sum) {
+  (void)pn_tag_in(v, sum);
+  return pn_unwrap(v);
+}
 
 /* 番号 i は 1 始まり(① が 1) */
 PN_API pn_val pn_proj(pn_val t, uint32_t i) {
@@ -819,19 +908,28 @@ PN_API pn_val pn_proj(pn_val t, uint32_t i) {
   return r;
 }
 
-/* 束を開く: t -> (x | y) |-> 。成分の数が名前の数と違えば止まる */
-PN_API void pn_open_check(pn_val t, uint32_t n) {
+[[noreturn, gnu::noinline]] static void pn_open_fail(pn_val t, uint32_t n) {
   if (pn_kind_of(t) != PN_TUPLE) pn_fail("束でない値は開けません");
-  if (t->n != n) {
-    char msg[128];
-    snprintf(msg, sizeof msg, "束の成分の数が合いません: %u つの名前で、%u つの束を開こうとしました",
-             (unsigned)n, (unsigned)t->n);
-    pn_fail(msg);
-  }
+  char msg[128];
+  snprintf(msg, sizeof msg, "束の成分の数が合いません: %u つの名前で、%u つの束を開こうとしました",
+           (unsigned)n, (unsigned)t->n);
+  pn_fail(msg);
 }
 
-/* 借用。束 t が drop される前に dup すること。番号 i は 1 始まり */
-PN_API inline pn_val pn_field(pn_val t, uint32_t i) { return t->f[i - 1]; }
+/* 束を開く: t -> (x | y) |-> は pn_open(t, &x, &y)。成分は受け取った側の持ち物になり、t は手放す。
+   使わない成分には nullptr を渡す。成分の数が名前の数と違えば止まる。t の持ち主が 1 人なら、成分を写さずに移す */
+#define pn_open(t, ...) pn_open_n(t, PN_COUNT(__VA_ARGS__), (pn_val *[PN_COUNT(__VA_ARGS__) + 1]){ __VA_ARGS__ })
+PN_HOT void pn_open_n(pn_val t, uint32_t n, pn_val *const *out) {
+  if (pn_kind_of(t) != PN_TUPLE || t->n != n) pn_open_fail(t, n);
+  bool only = t->rc == 1;
+  for (uint32_t i = 0; i < n; i++) {
+    if (out[i] == nullptr) continue;
+    *out[i] = t->f[i];
+    if (only) t->f[i] = pn_unit;
+    else pn_dup(t->f[i]);
+  }
+  pn_drop(t);
+}
 
 /* ---- リスト ----
    リストは有限で、全部が一度にある(和ではない。横の積)。共有できる配列 PN_BUF の一部を指す見方 PN_LIST で持つ。
@@ -866,7 +964,8 @@ PN_API void pn_buf_trim(pn_val buf, uint32_t start) {
 }
 
 /* <a, b, c>。xs の所有権はリストへ移る */
-PN_API pn_val pn_list(uint32_t n, pn_val *xs) {
+#define pn_list(...) pn_list_n(PN_COUNT(__VA_ARGS__), PN_ARGS(__VA_ARGS__))
+PN_API pn_val pn_list_n(uint32_t n, pn_val *xs) {
   if (n == 0) return pn_nil;
   pn_val b = pn_buf(n);
   for (uint32_t i = 0; i < n; i++) b->f[i] = xs[i];
@@ -925,7 +1024,7 @@ PN_API bool pn_list_nonempty(pn_val v) {
 }
 
 /* 空でないリスト xs(所有)を、先頭 *h と残り *rest(どちらも所有)に分ける */
-PN_API void pn_uncons_split(pn_val xs, pn_val *h, pn_val *rest) {
+PN_API void pn_uncons(pn_val xs, pn_val *h, pn_val *rest) {
   pn_val buf = xs->f[0];
   uint32_t s = (uint32_t)xs->u.i, len = xs->n;
   if (xs->rc == 1) {
@@ -952,8 +1051,8 @@ PN_API void pn_uncons_split(pn_val xs, pn_val *h, pn_val *rest) {
 /* 空でないリスト xs(所有)から、束 (先頭 | 残り) */
 PN_API pn_val pn_uncons_pair(pn_val xs) {
   pn_val hr[2];
-  pn_uncons_split(xs, &hr[0], &hr[1]);
-  return pn_tuple(2, hr);
+  pn_uncons(xs, &hr[0], &hr[1]);
+  return pn_tuple_n(2, hr);
 }
 
 
@@ -966,11 +1065,28 @@ static pn_obj pn_tailcall_mark;
 static PN_TLS pn_val pn_tail_f;
 static PN_TLS pn_val pn_tail_a;
 
-/* 直接呼び(下の pn_direct)の末尾呼び出しが、渡す値を置く所。pn_tail_f が nullptr のとき、これを使う */
-#define PN_MAX_DIRECT 8
-static PN_TLS pn_fn pn_tail_dfn;
-static PN_TLS uint32_t pn_tail_dnc;
-static PN_TLS pn_val pn_tail_dcaps[PN_MAX_DIRECT];
+/* sara の定義は、そのまま C の関数(引数は 1 〜 PN_MAX_ARGS 個)にする。値として持ち回るときは、この形に変えておき、
+   引数の数で元の形に戻して呼ぶ */
+#define PN_MAX_ARGS 8
+typedef void (*pn_anyfn)(void);
+PN_HOT pn_val pn_call_any(pn_anyfn f, uint32_t n, const pn_val *a) {
+  typedef pn_val V;
+  switch (n) {
+    case 1: return ((V (*)(V))f)(a[0]);
+    case 2: return ((V (*)(V, V))f)(a[0], a[1]);
+    case 3: return ((V (*)(V, V, V))f)(a[0], a[1], a[2]);
+    case 4: return ((V (*)(V, V, V, V))f)(a[0], a[1], a[2], a[3]);
+    case 5: return ((V (*)(V, V, V, V, V))f)(a[0], a[1], a[2], a[3], a[4]);
+    case 6: return ((V (*)(V, V, V, V, V, V))f)(a[0], a[1], a[2], a[3], a[4], a[5]);
+    case 7: return ((V (*)(V, V, V, V, V, V, V))f)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    default: return ((V (*)(V, V, V, V, V, V, V, V))f)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+  }
+}
+
+/* 定義への末尾呼び出し(pn_tail)が、渡す値を置く所。pn_tail_f が nullptr のとき、これを使う */
+static PN_TLS pn_anyfn pn_tail_fn;
+static PN_TLS uint32_t pn_tail_n;
+static PN_TLS pn_val pn_tail_args[PN_MAX_ARGS];
 
 #ifdef PN_LIB
 /* スタックの床。これより下(スタックは下へ伸びる)へ行く呼び出しは、スタックを継ぎ足すか(PN_HAVE_GROW)、あふれる前に止める。
@@ -978,7 +1094,7 @@ static PN_TLS pn_val pn_tail_dcaps[PN_MAX_DIRECT];
 static PN_TLS uintptr_t pn_stack_floor;
 PN_API inline bool pn_stack_low(void) { return (uintptr_t)__builtin_frame_address(0) < pn_stack_floor; }
 PN_API pn_val pn_grow_apply(pn_val f, pn_val a);
-PN_API pn_val pn_grow_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a);
+PN_API pn_val pn_grow_call(pn_anyfn fn, uint32_t n, const pn_val *args);
 #  if defined(PN_HAVE_GROW) && defined(PN_TSAN)
 /* ThreadSanitizer は、スレッド(ファイバー)ごとの呼び出しの記録が 6 万 5 千段ほどまでしか持てない。
    そこで TSan のときは、スタックの残りに加えて、入れ子の深さでも切れ端を継ぎ足す(切れ端ごとに TSan のファイバーを作る) */
@@ -992,21 +1108,12 @@ static PN_TLS uint32_t pn_tsan_depth;
 #else
 #  define pn_stack_low() false
 #  define pn_grow_apply(f, a) (f)
-#  define pn_grow_direct(fn, nc, caps, a) (a)
 #endif
 #ifndef pn_depth_low
 #  define pn_depth_low() false
 #  define pn_depth_in() ((void)0)
 #  define pn_depth_out() ((void)0)
 #  define pn_depth_reset() ((void)0)
-#endif
-
-/* 直接呼び。--par では、参照カウントの印の道が増えたぶん gcc が展開をやめ、末尾でない再帰の 1 段のスタックが
-   大きくなった(100 万段で 60MB)。--par のときだけ、必ず展開する */
-#ifdef PN_PAR
-#  define PN_DIRECT PN_HOT
-#else
-#  define PN_DIRECT PN_API
 #endif
 
 /* 関数の末尾で return する。呼び出しは pn_apply のループが行う */
@@ -1016,14 +1123,13 @@ PN_API inline pn_val pn_tailcall(pn_val f, pn_val a) {
   return PN_TAILCALL;
 }
 
-/* 引数がそろった大域の関数の末尾呼び出し。中間のクロージャを作らず、内側の関数 fn と、
-   それが pn_take で取る値 caps[0 .. nc) と、最後の引数 a を、そのまま pn_apply のループへ渡す */
-PN_API inline pn_val pn_tailcall_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
+/* 呼び合う定義どうし(even と odd など)の末尾呼び出し: return pn_tail(odd, x); */
+#define pn_tail(f, ...) pn_tail_to((pn_anyfn)(f), PN_COUNT(__VA_ARGS__), PN_ARGS(__VA_ARGS__))
+PN_API inline pn_val pn_tail_to(pn_anyfn fn, uint32_t n, const pn_val *args) {
   pn_tail_f = nullptr;
-  pn_tail_dfn = fn;
-  pn_tail_dnc = nc;
-  for (uint32_t i = 0; i < nc; i++) pn_tail_dcaps[i] = caps[i];
-  pn_tail_a = a;
+  pn_tail_fn = fn;
+  pn_tail_n = n;
+  for (uint32_t i = 0; i < n; i++) pn_tail_args[i] = args[i];
   return PN_TAILCALL;
 }
 
@@ -1039,41 +1145,14 @@ PN_HOT pn_val pn_take(pn_obj *clo, uint32_t i) {
   return pn_dup(clo->f[i]);
 }
 
-/* 内側の関数 fn を、捕まえる値 caps[0 .. nc) と最後の引数 a で、クロージャを作らずに 1 回呼ぶ。
-   fn が pn_take で取る入れ物は、スタックの上の仮のクロージャ(rc は 1 なので、値は移される)。
-   fn が取らなかった値は、呼んだあとに捨てる。結果が PN_TAILCALL のままのこともある */
-PN_DIRECT pn_val pn_direct_run(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
-  union { pn_obj o; unsigned char raw[sizeof(pn_obj) + PN_MAX_DIRECT * sizeof(pn_val)]; } cl;
-  cl.o.rc = 1;
-  cl.o.kind = PN_FUN;
-  cl.o.tag = 0;
-  cl.o.sum = 0;
-  cl.o.cls = PN_POOL_NONE;
-  cl.o.n = nc;
-  cl.o.u.fn = fn;
-  for (uint32_t i = 0; i < nc; i++) cl.o.f[i] = caps[i];
-  pn_val r = fn(&cl.o, a);
-  for (uint32_t i = 0; i < nc; i++) pn_drop(cl.o.f[i]);
-  return r;
-}
-
-/* f と a の所有権を受け取る。f が nullptr なら、pn_tailcall_direct が置いた値で直接呼ぶ */
-#ifdef PN_PAR
-/* pn_apply の中では展開しない(展開すると、pn_apply の枠が大きくなり、クロージャで呼び合う末尾でない再帰が深くなる) */
-[[gnu::noinline]] static pn_val pn_direct_run_out(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
-  return pn_direct_run(fn, nc, caps, a);
-}
-#else
-#  define pn_direct_run_out pn_direct_run
-#endif
-
+/* f と a の所有権を受け取る。f が nullptr なら、pn_tail が置いた定義を呼ぶ */
 PN_API pn_val pn_apply(pn_val f, pn_val a) {
   if (pn_stack_low() || pn_depth_low()) return pn_grow_apply(f, a);
   pn_depth_in();
   for (;;) {
     pn_val r;
     if (f == nullptr) {
-      r = pn_direct_run_out(pn_tail_dfn, pn_tail_dnc, pn_tail_dcaps, a);
+      r = pn_call_any(pn_tail_fn, pn_tail_n, pn_tail_args);
     } else {
       if (pn_kind_of(f) != PN_FUN) pn_fail("関数でない値を呼びました");
       r = f->u.fn(f, a);
@@ -1088,21 +1167,58 @@ PN_API pn_val pn_apply(pn_val f, pn_val a) {
   }
 }
 
-/* 引数がそろった大域の関数を、中間のクロージャを作らずに呼ぶ(pn_apply を引数の数だけ重ねる代わり) */
-PN_DIRECT pn_val pn_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
-  if (pn_stack_low() || pn_depth_low()) return pn_grow_direct(fn, nc, caps, a);
-  pn_depth_in();
-  pn_val r = pn_direct_run(fn, nc, caps, a);
-  pn_depth_out();
-  if (r != PN_TAILCALL) return r;
-  return pn_apply(pn_tail_f, pn_tail_a);
+/* 関数が末尾呼び出しで終わっていたら、答えが出るまで続きを呼ぶ */
+PN_HOT pn_val pn_run(pn_bounce r) {
+  return r != PN_TAILCALL ? r : pn_apply(pn_tail_f, pn_tail_a);
 }
+
+#ifdef PN_LIB
+/* ライブラリでの定義の呼び出し: pn_call(f, a, b)。呼ぶ前にスタックの残りを見る(プログラムでは f(a, b) とそのまま呼ぶ) */
+#define pn_call(f, ...) pn_call_n((pn_anyfn)(f), PN_COUNT(__VA_ARGS__), PN_ARGS(__VA_ARGS__))
+PN_API inline pn_val pn_call_n(pn_anyfn fn, uint32_t n, const pn_val *args) {
+  if (pn_stack_low() || pn_depth_low()) return pn_grow_call(fn, n, args);
+  pn_depth_in();
+  pn_val r = pn_call_any(fn, n, args);
+  pn_depth_out();
+  return pn_run(r);
+}
+#endif
+
+/* 定義 f を値として使えるようにする(生成するコードが、値として使う定義の後ろに PN_VALUE_n(f) と書く。n は引数の数)。
+   sara の関数は 1 つずつ引数を受けるので、f に i 個渡したあとの関数 f_with1、f_with2 … を作る。
+   pn_value(f) は、まだ何も渡していない f(確保しない、不滅の値)。pn_closure(f_with1, a) は、a だけ渡した f */
+#define pn_value(f) (&f##_with0)
+#define PN_VALUE_OBJ(f, first) \
+  [[maybe_unused]] static pn_obj f##_with0 = { .rc = PN_IMMORTAL, .kind = PN_FUN, .cls = PN_POOL_NONE, .u = { .fn = first } };
+#define PN_TAKE_1(c) pn_take(c, 0)
+#define PN_TAKE_2(c) PN_TAKE_1(c), pn_take(c, 1)
+#define PN_TAKE_3(c) PN_TAKE_2(c), pn_take(c, 2)
+#define PN_TAKE_4(c) PN_TAKE_3(c), pn_take(c, 3)
+#define PN_TAKE_5(c) PN_TAKE_4(c), pn_take(c, 4)
+#define PN_TAKE_6(c) PN_TAKE_5(c), pn_take(c, 5)
+#define PN_TAKE_7(c) PN_TAKE_6(c), pn_take(c, 6)
+#define PN_LAST(f, i) static pn_val f##_with##i(pn_obj *c, pn_val x) { return f(PN_TAKE_##i(c), x); }
+#define PN_STEP(f, i, next) \
+  static pn_val f##_with##i(pn_obj *c, pn_val x) { return pn_closure(f##_with##next, PN_TAKE_##i(c), x); }
+#define PN_FIRST(f) \
+  static pn_val f##_first(pn_obj *, pn_val x) { return pn_closure(f##_with1, x); } PN_VALUE_OBJ(f, f##_first)
+#define PN_VALUE_1(f) static pn_val f##_first(pn_obj *, pn_val x) { return f(x); } PN_VALUE_OBJ(f, f##_first)
+#define PN_VALUE_2(f) PN_LAST(f, 1) PN_FIRST(f)
+#define PN_VALUE_3(f) PN_LAST(f, 2) PN_STEP(f, 1, 2) PN_FIRST(f)
+#define PN_VALUE_4(f) PN_LAST(f, 3) PN_STEP(f, 2, 3) PN_STEP(f, 1, 2) PN_FIRST(f)
+#define PN_VALUE_5(f) PN_LAST(f, 4) PN_STEP(f, 3, 4) PN_STEP(f, 2, 3) PN_STEP(f, 1, 2) PN_FIRST(f)
+#define PN_VALUE_6(f) PN_LAST(f, 5) PN_STEP(f, 4, 5) PN_STEP(f, 3, 4) PN_STEP(f, 2, 3) PN_STEP(f, 1, 2) PN_FIRST(f)
+#define PN_VALUE_7(f) \
+  PN_LAST(f, 6) PN_STEP(f, 5, 6) PN_STEP(f, 4, 5) PN_STEP(f, 3, 4) PN_STEP(f, 2, 3) PN_STEP(f, 1, 2) PN_FIRST(f)
+#define PN_VALUE_8(f) \
+  PN_LAST(f, 7) PN_STEP(f, 6, 7) PN_STEP(f, 5, 6) PN_STEP(f, 4, 5) PN_STEP(f, 3, 4) PN_STEP(f, 2, 3) PN_STEP(f, 1, 2) \
+  PN_FIRST(f)
 
 #ifdef PN_LIB
 /* ---- スタックの継ぎ足し ----
    ライブラリは呼んだ側のスレッドのスタックで動く。末尾でない再帰が深くなって床に届いたら、
    ヒープ(mmap)から新しいスタックの切れ端を取り、その上で呼び出しを続ける。戻ったら切れ端を返す。
-   生成するコードは変わらない(pn_apply と pn_direct の入口で、床を見るだけ)。深さは、切れ端の合計(PN_STACK_MAX)まで。
+   床を見るのは pn_apply と pn_call の入口。深さは、切れ端の合計(PN_STACK_MAX)まで。
    - エラー(pn_fail)は、切れ端の入口でいったん受け止め、元のスタックへ戻ってから、そこでもう一度投げる。
      スタックをまたいで longjmp しないので、切れ端を 1 つずつ返しながら、公開関数の入口まで戻れる。
    - ThreadSanitizer と AddressSanitizer には、切り替えを知らせる(ファイバーの API)。 */
@@ -1122,11 +1238,11 @@ static PN_TLS size_t pn_stack_grown; /* いま使っている切れ端の合計 
    (TSan のファイバーも、切れ端と同じだけ生きる。作っては捨てると、TSan の記録の領域が足りなくなる) */
 /* 切れ端への頼み。呼ぶ側のスタックに置くので小さく保つ(ucontext_t は 1KB ほどある) */
 typedef struct {
-  int kind; /* 0: pn_apply(f, a)、1: pn_direct(fn, nc, caps, a) */
+  int kind; /* 0: pn_apply(f, a)、1: 定義 fn(args[0 .. n)) */
   pn_val f, a, r;
-  pn_fn fn;
-  uint32_t nc;
-  pn_val *caps;
+  pn_anyfn fn;
+  uint32_t n;
+  const pn_val *args;
   bool failed;
 } pn_grow_req;
 
@@ -1198,7 +1314,7 @@ static void pn_seg_entry(void) {
     pn_jmp = &jb;
     pn_grow_req *rq = s->rq;
     if (setjmp(jb) == 0) {
-      rq->r = rq->kind == 0 ? pn_apply(rq->f, rq->a) : pn_direct(rq->fn, rq->nc, rq->caps, rq->a);
+      rq->r = rq->kind == 0 ? pn_apply(rq->f, rq->a) : pn_call_n(rq->fn, rq->n, rq->args);
       rq->failed = false;
     } else {
       rq->failed = true;
@@ -1291,15 +1407,14 @@ static pn_seg *pn_seg_new(void) {
   pn_grow_req rq = {.kind = 0, .f = f, .a = a};
   return pn_grow(&rq);
 }
-[[gnu::noinline]] PN_API pn_val pn_grow_direct(pn_fn fn, uint32_t nc, pn_val *caps, pn_val a) {
-  pn_grow_req rq = {.kind = 1, .fn = fn, .nc = nc, .caps = caps, .a = a};
+[[gnu::noinline]] PN_API pn_val pn_grow_call(pn_anyfn fn, uint32_t n, const pn_val *args) {
+  pn_grow_req rq = {.kind = 1, .fn = fn, .n = n, .args = args};
   return pn_grow(&rq);
 }
 #  else
 /* 継ぎ足せないとき: 床で止める */
 PN_API pn_val pn_grow_apply([[maybe_unused]] pn_val f, [[maybe_unused]] pn_val a) { pn_fail("スタックがあふれました"); }
-PN_API pn_val pn_grow_direct([[maybe_unused]] pn_fn fn, [[maybe_unused]] uint32_t nc, [[maybe_unused]] pn_val *caps,
-                             [[maybe_unused]] pn_val a) {
+PN_API pn_val pn_grow_call([[maybe_unused]] pn_anyfn fn, [[maybe_unused]] uint32_t n, [[maybe_unused]] const pn_val *args) {
   pn_fail("スタックがあふれました");
 }
 #  endif
@@ -1308,9 +1423,9 @@ PN_API pn_val pn_grow_direct([[maybe_unused]] pn_fn fn, [[maybe_unused]] uint32_
 /* ---- 並列(PN_PAR) ----
    並列束 ( a | b | c ) のレーンは、仕様では互いに独立に計算する。sara2c --par は、重いレーン(呼び出しを含むもの)が
    2 つ以上ある束を、最初の重いレーンはその場で、あとのレーンは「レーン」(PN_TASK)にして、ほかのスレッドでも動かせるようにする:
-     pn_val lane = pn_fork(pn_closure(…));   レーンを作る(まだ動かさない。作ったスレッドの「まだ渡していない列」に並ぶ)
+     pn_val out = pn_fork(&lane, f_fn, x);   レーンを作る(まだ動かさない。作ったスレッドの「まだ渡していない列」に並ぶ)
      … 最初の重いレーンを計算する …
-     pn_val v = pn_join(lane);                答えを受け取る(だれも持っていかなければ、ここで動かす)
+     pn_val v = pn_join(out);                答えを受け取る(だれも持っていかなければ、ここで動かす)
    - 渡す: 手の空いたスレッドがあるとき、レーンを作るところ(pn_fork)で、いちばん古い(外側の、大きい)まだ渡していないレーンを
      待ち行列に出す。出す数は 1 スレッドあたり、働き手の数まで貯まり、200 マイクロ秒ごとに 1 つ増える。小さいレーンを出しすぎて遅くならないように。
      出すときは、そのレーンが持つ値に、たどれる限り共有の印(PN_MT)を付ける。印の付いた値だけ、参照カウントを不可分の操作で数える。
@@ -1336,12 +1451,13 @@ static size_t pn_par_stack = (size_t)256 * 1024 * 1024;
 
 /* まだ渡していないレーン。作ったスレッドのスタックの上にあり、関数と捕まえた値を持つだけ(確保しない)。
    渡すときに初めて、クロージャとレーンの値(PN_TASK)を作る */
+#define PN_LANE_CAPS 8
 typedef struct pn_lane pn_lane;
 struct pn_lane {
   pn_fn fn;
   uint32_t nc;
-  pn_val caps[PN_MAX_DIRECT];
-  pn_val clo;      /* 捕まえた値が PN_MAX_DIRECT より多いときだけ、先に作ったクロージャ */
+  pn_val caps[PN_LANE_CAPS];
+  pn_val clo;      /* 捕まえた値が PN_LANE_CAPS より多いときだけ、先に作ったクロージャ */
   pn_val task;     /* 渡したあとのレーンの値(自分の参照)。渡していなければ nullptr */
   pn_lane *prev, *next;
 };
@@ -1429,7 +1545,7 @@ PN_API void pn_latent_unlink(pn_lane *l) {
 PN_API void pn_give_oldest(void) {
   pn_lane *l = pn_latent_head;
   pn_latent_unlink(l);
-  pn_val clo = l->clo != nullptr ? l->clo : pn_closure(l->fn, l->nc, l->caps);
+  pn_val clo = l->clo != nullptr ? l->clo : pn_closure_n(l->fn, l->nc, l->caps);
   l->clo = nullptr;
   pn_share(clo);
   pn_val t = pn_alloc(PN_TASK, sizeof(pn_task_rec));
@@ -1480,12 +1596,13 @@ PN_API void pn_par_poll(void) {
 
 /* レーンを作る。fn は () を受けてレーンの値を返す関数、caps[0 .. nc) はそれが捕まえる値(所有)。
    l はこの呼び出し元のスタックの上に置く。返す値は l を指す印で、pn_join に渡す */
-PN_API pn_val pn_fork(pn_lane *l, pn_fn fn, uint32_t nc, pn_val *caps) {
+#define pn_fork(lane, fn, ...) pn_fork_n(lane, fn, PN_COUNT(__VA_ARGS__), PN_CAPS(__VA_ARGS__))
+PN_API pn_val pn_fork_n(pn_lane *l, pn_fn fn, uint32_t nc, pn_val *caps) {
   l->fn = fn;
   l->nc = nc;
   l->clo = nullptr;
   l->task = nullptr;
-  if (nc > PN_MAX_DIRECT) l->clo = pn_closure(fn, nc, caps);
+  if (nc > PN_LANE_CAPS) l->clo = pn_closure_n(fn, nc, caps);
   else for (uint32_t i = 0; i < nc; i++) l->caps[i] = caps[i];
   l->prev = pn_latent_tail;
   l->next = nullptr;
@@ -1548,13 +1665,30 @@ PN_API size_t pn_stack_used(void) {
   return pn_stack_base > here ? pn_stack_base - here : 0;
 }
 
+/* まだ渡していないレーンを、クロージャを作らずにその場で動かす。
+   関数が pn_take で取る入れ物は、スタックの上の仮のクロージャ(rc は 1 なので、値は移される)。取らなかった値は、呼んだあとに捨てる */
+PN_HOT pn_val pn_lane_run(pn_lane *l) {
+  union { pn_obj o; unsigned char raw[sizeof(pn_obj) + PN_LANE_CAPS * sizeof(pn_val)]; } cl;
+  cl.o.rc = 1;
+  cl.o.kind = PN_FUN;
+  cl.o.tag = 0;
+  cl.o.sum = 0;
+  cl.o.cls = PN_POOL_NONE;
+  cl.o.n = l->nc;
+  cl.o.u.fn = l->fn;
+  for (uint32_t i = 0; i < l->nc; i++) cl.o.f[i] = l->caps[i];
+  pn_val r = l->fn(&cl.o, pn_unit);
+  for (uint32_t i = 0; i < l->nc; i++) pn_drop(cl.o.f[i]);
+  return pn_run(r);
+}
+
 /* レーンの答えを受け取る(pn_fork が返したもの)。だれも持っていかなければ、ここで動かす */
 PN_API pn_val pn_join(pn_val lv) {
   pn_lane *l = (pn_lane *)(void *)lv;
   if (l->task == nullptr) {
     pn_latent_unlink(l);
     if (l->clo != nullptr) return pn_apply(l->clo, pn_unit);
-    return pn_direct(l->fn, l->nc, l->caps, pn_unit);
+    return pn_lane_run(l);
   }
   pn_val t = l->task;
   pn_task_rec *r = pn_task_of(t);
@@ -1791,15 +1925,8 @@ PN_API bool pn_equal(pn_val a, pn_val b) {
   }
 }
 
-/* a と b の所有権を受け取り、比較の結果を bool で返す */
-PN_API bool pn_eq_b_any(pn_val a, pn_val b) {
-  bool r = pn_equal(a, b);
-  pn_drop(a);
-  pn_drop(b);
-  return r;
-}
-
-PN_API bool pn_lt_b_any(pn_val a, pn_val b) {
+/* 大小(借用) */
+PN_API bool pn_less(pn_val a, pn_val b) {
   bool r;
   enum pn_kind ka = pn_kind_of(a), kb = pn_kind_of(b);
   if (ka == PN_INT && kb == PN_INT) {
@@ -1810,19 +1937,38 @@ PN_API bool pn_lt_b_any(pn_val a, pn_val b) {
   }
   else if (ka == PN_STR && kb == PN_STR) r = pn_str_cmp(a, b) < 0;
   else pn_arg_error("lt");
+  return r;
+}
+
+/* 比べて bool にする。pn_lt と pn_eq は見るだけ(借用)、_drop の付くほうは、比べてから 2 つとも手放す。
+   Int の即値どうしは、印の付いたまま比べられる(同じ印なので、大小も同じ)。即値は捨てなくてよい */
+PN_HOT bool pn_lt(pn_val a, pn_val b) {
+  if (pn_both_int_imm(a, b)) return (intptr_t)a < (intptr_t)b;
+  return pn_less(a, b);
+}
+PN_HOT bool pn_eq(pn_val a, pn_val b) {
+  if (pn_both_int_imm(a, b)) return a == b;
+  return pn_equal(a, b);
+}
+PN_API bool pn_lt_drop_any(pn_val a, pn_val b) {
+  bool r = pn_less(a, b);
   pn_drop(a);
   pn_drop(b);
   return r;
 }
-
-/* Int の即値どうしは、印の付いたまま比べられる(同じ印なので、大小も同じ)。即値は捨てなくてよい */
-PN_HOT bool pn_lt_b(pn_val a, pn_val b) {
-  if (pn_both_int_imm(a, b)) return (intptr_t)a < (intptr_t)b;
-  return pn_lt_b_any(a, b);
+PN_API bool pn_eq_drop_any(pn_val a, pn_val b) {
+  bool r = pn_equal(a, b);
+  pn_drop(a);
+  pn_drop(b);
+  return r;
 }
-PN_HOT bool pn_eq_b(pn_val a, pn_val b) {
+PN_HOT bool pn_lt_drop(pn_val a, pn_val b) {
+  if (pn_both_int_imm(a, b)) return (intptr_t)a < (intptr_t)b;
+  return pn_lt_drop_any(a, b);
+}
+PN_HOT bool pn_eq_drop(pn_val a, pn_val b) {
   if (pn_both_int_imm(a, b)) return a == b;
-  return pn_eq_b_any(a, b);
+  return pn_eq_drop_any(a, b);
 }
 
 
@@ -1919,7 +2065,7 @@ PN_API pn_val pn_uncons_scalar(pn_val s) {
   ((char *)rest->f)[m] = '\0';
   pn_drop(s);
   pn_val xs[2] = { pn_char(c), rest };
-  return pn_tuple(2, xs);
+  return pn_tuple_n(2, xs);
 }
 
 /* Str の [start, end) のバイトを切り出す。両端が字の切れ目にないとき、範囲の外のときは nullptr。
@@ -2011,8 +2157,8 @@ PN_API void pn_show(FILE *o, pn_val v) {
       fputc('>', o);
       break;
     case PN_INJECT: {
-      /* 構成子の名前は、生成するコードが pn_sum_names に入れる。なければ「タグ3」のように番号 */
-      const char *nm = pn_sum_names[v->sum] ? pn_sum_names[v->sum][v->tag] : nullptr;
+      /* 構成子の名前は、生成するコードが作った表から。なければ「タグ3」のように番号 */
+      const char *nm = pn_sum_names != nullptr && v->sum != 0 ? pn_sum_names[v->sum][v->tag] : nullptr;
       if (nm) fprintf(o, "%s ", nm);
       else fprintf(o, "タグ%u ", (unsigned)v->tag);
       pn_show(o, v->f[0]);
@@ -2021,6 +2167,14 @@ PN_API void pn_show(FILE *o, pn_val v) {
     case PN_TASK:
     case PN_BUF: break;
   }
+}
+
+/* main の値を書いて、手放す */
+PN_API void pn_print_main(pn_val v) {
+  fputs("main = ", stdout);
+  pn_show(stdout, v);
+  fputc('\n', stdout);
+  pn_drop(v);
 }
 
 /* ---- 起動と終了 ---- */
@@ -2041,7 +2195,9 @@ PN_API void pn_on_segv([[maybe_unused]] int sig) {
 }
 #endif
 
-PN_API void pn_init(void) {
+/* names は、和の番号から構成子の名前の表を引く表 */
+PN_API void pn_init(const char *const *const *names) {
+  pn_sum_names = names;
 #if defined(PN_HAVE_SIGALTSTACK) && !defined(PN_LIB)
   /* 末尾でない再帰に備えて、スタックの上限を 256MiB まで上げる(足りなければ下のハンドラが報告する) */
   struct rlimit rl;
@@ -2067,7 +2223,7 @@ PN_API void pn_init(void) {
   pn_par_start(0);
 #  endif
 #endif
-  pn_unit = pn_immortal(pn_tuple(0, nullptr));
+  pn_unit = pn_immortal(pn_tuple_n(0, nullptr));
   pn_tag1_unit = pn_immortal(pn_inject(PN_SUM_1, PN_TAG_1, pn_unit));
   pn_tag2_unit = pn_immortal(pn_inject(PN_SUM_1, PN_TAG_2, pn_unit));
   pn_nil = pn_immortal(pn_view(nullptr, 0, 0));

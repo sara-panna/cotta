@@ -2,6 +2,8 @@
 
    使い方: sara2c [-o 出力.c] ファイル.sara
            出力先を省くと標準出力に書く。出力はランタイム込みの単体の C ファイル。
+           sara2c --split -o 出力.c ファイル.sara
+           ランタイムを出力の中に入れず、隣に pn_rt.h として書く(出力.c は #include "pn_rt.h" で始まり、プログラムだけになる)。
            sara2c --par [-o 出力.c] ファイル.sara
            並列束のレーンを、ほかのスレッドでも動かすプログラムにする(par.ml。cc に -pthread を付ける)。
            sara2c --lib -o 出力先/Mod ファイル.sara
@@ -9,7 +11,7 @@
            シグネチャを書いた定義を公開する(受け渡すのは、Int と Int64 と、その組とリスト。libgen.ml)。 *)
 
 let usage () =
-  prerr_endline "使い方: sara2c [--par] [-o 出力.c] ファイル.sara";
+  prerr_endline "使い方: sara2c [--par] [--split] [-o 出力.c] ファイル.sara";
   prerr_endline "        sara2c --lib -o 出力先/Mod ファイル.sara   (Mod_sara.c と Mod_sara.h と Mod.hs を書く)";
   exit 2
 
@@ -35,7 +37,8 @@ let drop_main (groups : Core.group list) : Core.group list =
 let () =
   let args = List.tl (Array.to_list Sys.argv) in
   let par = List.mem "--par" args in
-  let args = List.filter (fun a -> a <> "--par") args in
+  let split = List.mem "--split" args in
+  let args = List.filter (fun a -> a <> "--par" && a <> "--split") args in
   let lib, out, path =
     match args with
     | [ "--lib"; "-o"; o; p ] | [ "--lib"; p; "-o"; o ] | [ "-o"; o; "--lib"; p ] -> (true, Some o, p)
@@ -48,6 +51,8 @@ let () =
   let source = Filename.basename path in
   try
     if lib && par then raise (Libgen.Lib_error "--par と --lib は一緒に使えません");
+    if lib && split then raise (Libgen.Lib_error "--split と --lib は一緒に使えません");
+    if split && out = None then usage ();
     if lib then begin
       let o = Option.get out in
       let modname = Filename.basename o in
@@ -56,7 +61,7 @@ let () =
       let exports = Libgen.exports_of ~modname src groups in
       if exports = [] then
         raise (Libgen.Lib_error "公開できる定義がありません(export に並べるか、シグネチャを書いた、Int と Int64 と、その組とリストだけを受け渡す定義を公開します)");
-      let c = Cgen.generate ~lib:(modname, exports) ~source groups in
+      let c = Cgen.generate ~lib:(modname, exports) ~source ~view:(Srcview.of_program ~file:source src) groups in
       (* .hs と同じ名前の .c だと、ghc が両方を Mod.o にしてしまう *)
       write (o ^ "_sara.c") c;
       write (o ^ "_sara.h") (Libgen.header ~source ~modname exports);
@@ -65,8 +70,12 @@ let () =
     else
       let groups = Front.compile src in
       let groups = if par then Par.program groups else groups in
-      let c = Cgen.generate ~par ~source groups in
-      match out with None -> print_string c | Some o -> write o c
+      let c = Cgen.generate ~par ?rt:(if split then Some "pn_rt.h" else None) ~source ~view:(Srcview.of_program ~file:source src) groups in
+      match out with
+      | None -> print_string c
+      | Some o ->
+          write o c;
+          if split then write (Filename.concat (Filename.dirname o) "pn_rt.h") Runtime.header
   with Front.Compile_error m | Cgen.Cgen_error m | Libgen.Lib_error m ->
     prerr_endline ("コンパイルエラー: " ^ m);
     exit 1
