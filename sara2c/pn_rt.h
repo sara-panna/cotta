@@ -2256,14 +2256,20 @@ PN_API void pn_lib_int_out(pn_val v, int64_t *small, int32_t *n, uint32_t **limb
    境界では、値を int64_t の列に平らに並べる: Int64 は 1 語、組は成分を順に、リストは長さのあとに要素を順に。
    Int(上限なし)は、桁数 n の 1 語のあと、n が 0 なら値の 1 語、でなければ 2^32 進の桁を 1 語に 1 つずつ |n| 語(下の桁から)。
    n が負なら負の数。
-   形の書き方(生成したコードが定数で渡す): "i" が Int、"q" が Int64、"L" と要素の形がリスト、"T" と成分の数と ";" と各成分の形が組。 */
+   Char は Unicode のスカラ値の 1 語。Str は UTF-8 のバイト数の 1 語のあと、バイトを 1 語に 8 つずつ(下のバイトから、端は 0 で埋める)。
+   二択(u'A +| d'B)は、上なら 1、下なら 2 の 1 語のあと、そのレーンの値。
+   形の書き方(生成したコードが定数で渡す): "i" が Int、"q" が Int64、"c" が Char、"s" が Str、"L" と要素の形がリスト、
+   "T" と成分の数と ";" と各成分の形が組、"E" と上の形と下の形が二択。 */
 
 /* 形を 1 つ読み飛ばす */
 PN_API const char *pn_shape_skip(const char *d) {
   switch (*d++) {
     case 'i':
-    case 'q': return d;
+    case 'q':
+    case 'c':
+    case 's': return d;
     case 'L': return pn_shape_skip(d);
+    case 'E': return pn_shape_skip(pn_shape_skip(d));
     default: {
       uint32_t n = 0;
       while (*d != ';') n = n * 10 + (uint32_t)(*d++ - '0');
@@ -2305,11 +2311,63 @@ PN_API pn_val pn_lib_read_int(const int64_t **at, const int64_t *end) {
   return pn_big_norm(o, n < 0);
 }
 
+/* s[0 .. n) が正しい UTF-8 か(長すぎる形、サロゲート、U+10FFFF を越えるものは正しくない) */
+PN_API bool pn_utf8_ok(const unsigned char *s, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    unsigned char c = s[i];
+    if (c < 0x80) { i++; continue; }
+    size_t k;
+    uint32_t cp, min;
+    if ((c & 0xE0) == 0xC0) k = 2, cp = c & 0x1F, min = 0x80;
+    else if ((c & 0xF0) == 0xE0) k = 3, cp = c & 0x0F, min = 0x800;
+    else if ((c & 0xF8) == 0xF0) k = 4, cp = c & 0x07, min = 0x10000;
+    else return false;
+    if (n - i < k) return false;
+    for (size_t j = 1; j < k; j++) {
+      if ((s[i + j] & 0xC0) != 0x80) return false;
+      cp = cp << 6 | (s[i + j] & 0x3F);
+    }
+    if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+    i += k;
+  }
+  return true;
+}
+
+PN_API pn_val pn_lib_read_str(const int64_t **at, const int64_t *end) {
+  int64_t n = pn_lib_word(at, end);
+  if (n < 0 || n >= (int64_t)UINT32_MAX || (n + 7) / 8 > end - *at) pn_fail("渡された Str の長さが正しくありません");
+  pn_val o = pn_alloc(PN_STR, (size_t)n + 1);
+  o->n = (uint32_t)n;
+  unsigned char *p = (unsigned char *)o->f;
+  for (int64_t k = 0; k < n; k += 8) {
+    uint64_t w = (uint64_t)pn_lib_word(at, end);
+    for (int64_t j = 0; j < 8 && k + j < n; j++) p[k + j] = (unsigned char)(w >> (8 * j));
+  }
+  p[n] = '\0';
+  if (!pn_utf8_ok(p, (size_t)n)) pn_fail("渡された Str が正しい UTF-8 ではありません");
+  return o;
+}
+
 /* at から 1 つの値を作る(所有)。途中で止まっても、確保した値は pn_live からたどって解放される(中身は見ない) */
 PN_API pn_val pn_lib_read(const char **d, const int64_t **at, const int64_t *end) {
   switch (*(*d)++) {
     case 'i': return pn_lib_read_int(at, end);
     case 'q': return pn_int(pn_lib_word(at, end));
+    case 'c': {
+      int64_t c = pn_lib_word(at, end);
+      if (c < 0 || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) pn_fail("渡された Char が正しくありません");
+      return pn_char(c);
+    }
+    case 's': return pn_lib_read_str(at, end);
+    case 'E': {
+      const char *up = *d, *down = pn_shape_skip(up);
+      *d = pn_shape_skip(down);
+      int64_t tag = pn_lib_word(at, end);
+      if (tag != 1 && tag != 2) pn_fail("渡された二択のレーンが正しくありません(上は 1、下は 2)");
+      const char *e = tag == 1 ? up : down;
+      return pn_inject(PN_SUM_1, (uint8_t)tag, pn_lib_read(&e, at, end));
+    }
     case 'L': {
       const char *item = *d;
       *d = pn_shape_skip(item);
@@ -2372,6 +2430,31 @@ PN_API void pn_lib_write(const char **d, pn_val v, pn_wbuf *w) {
       int64_t i;
       if (!pn_int64_of(v, &i)) pn_fail("結果が Int64 に収まりません");
       pn_lib_put(w, i);
+      return;
+    }
+    case 'c':
+      if (pn_kind_of(v) != PN_CHAR) pn_fail("結果が、シグネチャの形と違います(Char ではありません)");
+      pn_lib_put(w, pn_ival(v));
+      return;
+    case 's': {
+      if (pn_kind_of(v) != PN_STR) pn_fail("結果が、シグネチャの形と違います(Str ではありません)");
+      const unsigned char *p = (const unsigned char *)pn_str_data(v);
+      pn_lib_put(w, (int64_t)v->n);
+      for (uint32_t k = 0; k < v->n; k += 8) {
+        uint64_t x = 0;
+        for (uint32_t j = 0; j < 8 && k + j < v->n; j++) x |= (uint64_t)p[k + j] << (8 * j);
+        pn_lib_put(w, (int64_t)x);
+      }
+      return;
+    }
+    case 'E': {
+      const char *up = *d, *down = pn_shape_skip(up);
+      *d = pn_shape_skip(down);
+      if (pn_kind_of(v) != PN_INJECT || v->sum != PN_SUM_1 || (v->tag != 1 && v->tag != 2))
+        pn_fail("結果が、シグネチャの形と違います(二択ではありません)");
+      pn_lib_put(w, v->tag);
+      const char *e = v->tag == 1 ? up : down;
+      pn_lib_write(&e, v->f[0], w);
       return;
     }
     case 'L': {

@@ -1020,7 +1020,14 @@ and closure ?fork g fc env ~param ~body : v =
      0 でなければ、絶対値を |桁数| 個の 2^32 進の桁(下の桁から)で持ち、桁数が負なら負の数。Haskell では Integer
    - Int64: C では int64_t、Haskell では Int64。結果が 64 ビットに収まらなければエラー
    整数だけを受け渡す関数は、C では値を上の形でそのまま渡す。組やリストがある関数は、全部の値を int64_t の列に並べて渡す(pn_rt.h) *)
-type bty = KInt | KInt64 | KTup of bty list | KList of bty
+type bty =
+  | KInt
+  | KInt64
+  | KTup of bty list
+  | KList of bty
+  | KStr               (* Str: Haskell では Text *)
+  | KChar              (* Char *)
+  | KSum of bty * bty  (* 二択 u'A +| d'B: Haskell では Either B A(上のレーンが Right) *)
 
 type export = { sara : string; cname : string; params : bty list; result : bty; sigtext : string }
 
@@ -1032,6 +1039,9 @@ let rec shape = function
   | KInt64 -> "q"
   | KList t -> "L" ^ shape t
   | KTup ts -> Printf.sprintf "T%d;%s" (List.length ts) (String.concat "" (List.map shape ts))
+  | KStr -> "s"
+  | KChar -> "c"
+  | KSum (u, d) -> "E" ^ shape u ^ shape d
 
 (* 公開する関数の C の宣言(引数と、結果を書く先と、エラーの置き場) *)
 let export_params (e : export) =
@@ -1040,13 +1050,13 @@ let export_params (e : export) =
   let arg i = function
     | KInt -> Printf.sprintf "int64_t a%d, int32_t a%d_n, const uint32_t *a%d_limbs, " i i i
     | KInt64 -> Printf.sprintf "int64_t a%d, " i
-    | KTup _ | KList _ -> assert false
+    | _ -> assert false
   in
   String.concat "" (List.mapi (fun i k -> arg (i + 1) k) e.params)
   ^ (match e.result with
      | KInt -> "int64_t *out, int32_t *out_n, uint32_t **out_limbs, "
      | KInt64 -> "int64_t *out, "
-     | KTup _ | KList _ -> assert false)
+     | _ -> assert false)
   ^ "char *err, size_t err_cap"
 
 let generate ?(lib : (string * export list) option) ?(par = false) ~(source : string) (groups : group list) : string =
@@ -1269,7 +1279,7 @@ let generate ?(lib : (string * export list) option) ?(par = false) ~(source : st
           end)
         exports;
       if List.exists (fun e -> not (ints_only e)) exports then
-        add (Printf.sprintf "\n/* 組やリストを返す関数の *out を手放す */\nvoid %s_free(int64_t *p) { free(p); }\n" modname);
+        add (Printf.sprintf "\n/* 整数のほかを受け渡す関数の *out を手放す */\nvoid %s_free(int64_t *p) { free(p); }\n" modname);
       add "\n/* 試験用: 呼び出しの終わりに残っていた値の数(参照カウントの漏れ)。いつも 0 のはず */\n";
       add (Printf.sprintf "uint64_t %s_leaks(void) { return atomic_load(&pn_lib_leaks); }\n" modname);
       Buffer.contents b

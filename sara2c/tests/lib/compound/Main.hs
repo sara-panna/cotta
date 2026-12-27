@@ -5,6 +5,7 @@ import Control.Concurrent
 import Control.Exception (evaluate)
 import Control.Monad (forM, forM_, unless)
 import Data.Int (Int64)
+import qualified Data.Text as T
 import Prelude hiding (sum, reverse)
 import qualified Prelude as P
 import Shapes hiding (sum)
@@ -41,6 +42,20 @@ calls n = do
   check "reverse64" (reverse64 ws) (P.reverse ws)
   check "mixed" (mixed [(maxBound, big), (minBound, -1)]) [(big, maxBound), (-1, minBound)]
   failing "too big while writing" (squares64 [1, 2, 3, hi])
+  -- 文字列、文字、二択
+  let name = T.pack ("さら" ++ show n ++ "😀")
+  check "label" (label n) (n, T.pack "x")
+  check "greet" (greet name) (T.concat [T.pack "こんにちは、", name, T.pack "さん"])
+  check "greet, empty" (greet T.empty) (T.pack "こんにちは、さん")
+  check "bytes" (bytes name) (toInteger (length (show n)) + 6 + 4)
+  check "joinAll" (joinAll [name, T.empty, T.pack "abcdefghi"]) (T.concat [name, T.pack "abcdefghi"])
+  check "codes" (codes "aあ😀") [97, 12354, 128512]
+  check "char? up" (char_q 12354) (Right 'あ')
+  check "char? surrogate" (char_q 55296) (Left 55296)
+  check "safeDiv" (safeDiv (7 * n, 7)) (Right n)
+  check "safeDiv by zero" (safeDiv (n, 0)) (Left (T.pack "0 では割れません"))
+  check "lanes" (lanes [Right n, Left (T.pack "あい"), Right big]) (n + 6 + big)
+  check "units2" (units2 [Right (), Left (), Right ()]) 2
   -- a call still works after one that failed
   check "after errors" (inverses [1, 2]) [100, 50]
   where reverse' = Shapes.reverse
