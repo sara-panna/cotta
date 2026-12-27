@@ -1,4 +1,4 @@
-(* 期待: コンパイルエラー: 4行目: label : Int => Str は公開できません(外と受け渡せる型は、Int と Int64 と、その組とリストだけです) *)
-label : Int => Str;
-label := _ -> (_ = 0)? -> { Up |-> "0" ; Down |-> "ほか" };
-export label;
+(* 期待: コンパイルエラー: 4行目: apply : (Int => Int) => Int は公開できません(外と受け渡せる型は、Int、Int64、Str、Char と、その組、リスト、二択だけです) *)
+apply : (Int => Int) => Int;
+apply := _ -> f |-> 3 -> f;
+export apply;

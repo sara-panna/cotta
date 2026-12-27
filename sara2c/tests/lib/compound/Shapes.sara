@@ -56,6 +56,23 @@ swapped := _ -> (a | b) |-> (b | a);
 mixed : (Int64 | Int)* => (Int | Int64)*;
 mixed := _ -> map swapped;
 
-(* 公開しない: 文字列を含む *)
+(* 文字列(Haskell では Text)、文字、二択(Haskell では Either。上が Right) *)
 label : Int => (Int | Str);
 label := _ -> (_ | "x");
+greet : Str => Str;
+greet := _ -> name |-> f"こんにちは、{name}さん";
+bytes : Str => Int;
+bytes := _ -> lenBytes;
+joinAll : Str* => Str;
+joinAll := _ -> concat;
+codes : Char* => Int*;
+codes := _ -> map codePoint;
+char? : Int => u'Char +| d'Int;
+char? := _ -> n |-> n -> fromCodePoint? -> { Up(c) |-> c -> inU ; Down |-> n -> inD };
+(* 0 で割るときは、止めずに下のレーンで理由を返す *)
+safeDiv : (Int | Int) => u'Int +| d'Str;
+safeDiv := _ -> (a | b) |-> { (b = 0)? -> "0 では割れません" -> inD ; else -> a / b -> inU };
+lanes : (u'Int +| d'Str)* => Int;
+lanes := _ -> fold_left 0 (fn [ (h | r) |-> h -> { Up(n) |-> n + r ; Down(s) |-> (s -> lenBytes) + r } ]);
+units2 : (u'() +| d'())* => Int;
+units2 := _ -> fold_left 0 (fn [ (h | r) |-> h -> { Up |-> r + 1 ; Down |-> r } ]);
