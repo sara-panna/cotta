@@ -48,10 +48,13 @@ let add (t : t) ~file ?(rename = Fun.id) (src : string) =
           end)
         (Types.statements toks)
 
+(* コンパイラが持っている標準の定義の、ファイルの代わりの名前 *)
+let builtin = "標準"
+
 (* Front.compile のあとで呼ぶ(読んださらりは Front.last_libs にある) *)
 let of_program ~(file : string) (src : string) : t =
   let t = empty () in
-  add t ~file:"標準" Stdsrc.source;
+  add t ~file:builtin Stdsrc.source;
   List.iter
     (fun (lb : Front.lib) ->
       add t ~file:lb.rel ~rename:(fun n -> match List.assoc_opt n lb.renames with Some y -> y | None -> n) lb.text)
@@ -102,3 +105,9 @@ let def_comment (t : t) name =
     (List.filter_map (fun tbl -> Option.map show (Hashtbl.find_opt tbl name)) [ t.sigs; t.defs ])
 
 let type_comment (t : t) name = match Hashtbl.find_opt t.types name with Some s -> show s | None -> ""
+
+(* その定義や型を書いてあるファイル(さらりの相対パス) *)
+let file_of_def (t : t) name =
+  match Hashtbl.find_opt t.defs name with Some s -> Some s.file | None -> Option.map (fun s -> s.file) (Hashtbl.find_opt t.sigs name)
+
+let file_of_type (t : t) name = Option.map (fun s -> s.file) (Hashtbl.find_opt t.types name)

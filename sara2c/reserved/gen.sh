@@ -1,13 +1,14 @@
 #!/bin/sh
-# pn_rt.h(とそれが読むヘッダー)がファイルの水準で宣言する名前と、マクロの名前を書き出す。
+# pn.h と pn_rt.h(とそれが読むヘッダー)がファイルの水準で宣言する名前と、マクロの名前を書き出す。
 # sara2c は、生成する C の名前がこれとぶつからないようにする(ぶつかれば後ろに _ をつける)。
-# pn_rt.h のインクルードを変えたら、もう一度走らせる: sh sara2c/reserved/gen.sh
+# そのインクルードを変えたら、もう一度走らせる: sh sara2c/reserved/gen.sh
 # 要るもの: clang と python3
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cp "$here/../pn_rt.h" "$tmp/pn_rt.c"
+cp "$here/../pn.h" "$here/../pn_rt.h" "$tmp/"
+echo '#include "pn.h"' > "$tmp/pn_rt.c"
 cat > "$tmp/decls.py" <<'PY'
 import json, sys
 names = set()

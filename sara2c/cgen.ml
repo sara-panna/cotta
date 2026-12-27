@@ -12,14 +12,15 @@
      return pn_tailcall(f, x)。どちらも自分は先に終わり、続きは pn_run か pn_apply のループが呼ぶので、
      C のスタックを積まない。こう終わりうる関数は pn_bounce を返すと書き、呼ぶ側が pn_run(even(x)) で受ける。
    - 上の組の定義への末尾呼び出しは、ただの return g(x)(定義は上から下へ並ぶので、深さは定義の数まで)。
-   - 値として渡す定義だけに、PN_VALUE_n(f) を書く(1 つずつ引数を受ける形を作るマクロ)。
+   - 値として渡す定義だけに、その値 f_value と、引数を 1 つずつ受ける関数 f_arg1、f_arg2 … を書く。
+     マクロで名前を作らない(f_arg1 を検索すれば、書いてあるところが見つかるように)。
 
    人が読める C にするための決まり:
    - 関数の上に、元の sara の文をコメントで並べる(srcview.ml)。
    - C の名前は sara の名前から作る(ぶつかれば 2, 3 … をつける)。型の検査が決めた型があれば、
      その名前(Int、List、色)で宣言する。どれも pn_val の別名なので、意味には関わらない。
    - 小さい数と文字は、使うところに pn_int(3)、pn_char(U'あ') と書く。文字列は str_赤 のような名前にする。
-   - 構成子は pn_new(色, Red)、枝は case 色_Red。番号を裸で書かない。
+   - 構成子は pn_new(色_Red, x)、枝は case 色_Red。番号を裸で書かない。作るときも分けるときも、同じ名前を書く。
    - 式は、できるだけ C の式のまま入れ子にする(一時変数を作らない)。
      ただし、失敗しうる呼び出し(関数の呼び出しや算術)は、書いた順に評価されるよう、
      1 つの式の中に 1 つまで、それも最後に評価される位置にだけ置く。ほかは名前に入れる。
@@ -72,13 +73,16 @@ type fn = {
   loops : bool; (* 自分への末尾呼び出しがある(本体を for (;;) で包む) *)
   bounces : bool; (* 末尾呼び出しの印(PN_TAILCALL)を返しうる *)
   ret : string; (* 結果の型の C の名前 *)
-  mutable as_value : bool; (* どこかで値として使う(PN_VALUE_n が要る) *)
+  mutable given : int option; (* 値として使うとき、先に渡しておく引数の数のいちばん小さいもの(0 なら f_value が要る)*)
   mutable early : bool; (* 定義より前(同じ組の中)で使う(宣言が要る) *)
   mutable early_value : bool; (* 同じ組の中で、値として使う *)
 }
 
-(* 和の C での名前。cn を 色 とすると、型は 色、和の番号は 色_sum、構成子のタグは 色_Red *)
+(* 和の C での名前。cn を 色 とすると、型は 色、構成子の番号は 色_Red *)
 type sum = { cn : string; ctors : (int * string) list (* タグ → 色_ のあとの名前 *) }
+
+(* 起動時に作る定数。text は、名前からはわからない中身 *)
+type const_made = { ctype : string; cvar : string; init : string; text : string option; first : int (* はじめに使う組の番号 *) }
 
 type g = {
   lib : bool;
@@ -86,12 +90,11 @@ type g = {
   sums : sum array; (* 和の番号 - 1 で引く *)
   mutable used_sums : int list; (* 作るか分けるかする和(これだけを書き出す) *)
   type_names : (string, string) Hashtbl.t; (* 型(Int、List …)→ C の名前 *)
-  mutable used_types : string list; (* typedef を書く型の C の名前(新しいものが先) *)
   local_types : (string * string, string) Hashtbl.t; (* (定義、名前)→ 型の C の名前。名前が "" なら定義そのもの *)
   consts : (string, string) Hashtbl.t; (* 定数の値 → C の名前 *)
   statics : (string, unit) Hashtbl.t; (* 不滅の値の C の式(drop も dup も要らない。移さない) *)
-  mutable const_decls : (string * string) list; (* 型と名前。新しいものが先 *)
-  const_inits : Buffer.t;
+  mutable consts_made : const_made list; (* 新しいものが先 *)
+  mutable used_types : string list; (* 使った型の C の名前 *)
   mutable out : Buffer.t; (* いま作っている組の関数 *)
   mutable globals : (string * string) list; (* いま見えている定義の名前 → C の名前 *)
   file_names : (string, unit) Hashtbl.t; (* ファイルの水準の C の名前 *)
@@ -111,7 +114,9 @@ type mode =
 type fc = {
   mutable buf : Buffer.t;
   mutable ind : int;
-  locals : (string, unit) Hashtbl.t;
+  mutable locals : (string, unit) Hashtbl.t; (* いま見えている名前 *)
+  mutable bounced : bool; (* 末尾呼び出しの印を返しうる *)
+  temps : (string, unit) Hashtbl.t; (* コンパイラが付けた名前(1 度しか使わないなら、名前にしなくてよい) *)
   tys : (string, string) Hashtbl.t; (* C の変数 → 型の C の名前 *)
   mutable consumed : S.t;
   mode : mode;
@@ -258,13 +263,13 @@ let starts p s = String.length s >= String.length p && String.sub s 0 (String.le
 (* 局所の名前で避けるもの。関数の中では、マクロとキーワードとランタイムの名前だけがぶつかる *)
 let bad_local n =
   Hashtbl.mem keywords n || Hashtbl.mem macros n || starts "pn_" n || starts "PN_" n || starts "_" n
-  || n = "clo" || n = "main"
+  || n = "self" || n = "main"
 
 (* ファイルの水準では、ヘッダーが宣言する名前(exit や free など)も避ける *)
 let bad_file n = bad_local n || Hashtbl.mem decls n || starts "sara_" n
 
 (* sara の名前を C の名前にする。Core が作る名前の % を取り、? は _q、' は _p にする *)
-let mangle x =
+let rec mangle x =
   (* コンパイラが作る名前(%x72 など)は、% と後ろの番号を取る(ぶつかれば pick が番号をつけ直す) *)
   let x =
     if starts "%" x then begin
@@ -277,7 +282,8 @@ let mangle x =
       while !d < len && x.[!d] >= '0' && x.[!d] <= '9' do incr d done;
       if len > 0 && x.[0] = 'o' && !d > 1 && !d < len then begin
         let rest = String.sub x !d (len - !d) in
-        if starts "%" rest then String.sub rest 1 (String.length rest - 1) else rest
+        (* 展開を重ねた名前(%o9%o8%x)は、いちばん内側まで *)
+        if starts "%" rest then mangle rest else rest
       end
       else x
     end
@@ -327,27 +333,48 @@ let local_name g fc base =
 
 let new_fc g ~def ~cdef ~mode ~ind =
   ignore g;
-  { buf = Buffer.create 256; ind; locals = Hashtbl.create 16; tys = Hashtbl.create 16; consumed = S.empty; mode; def; cdef }
+  { buf = Buffer.create 256; ind; locals = Hashtbl.create 16; bounced = false; temps = Hashtbl.create 16; tys = Hashtbl.create 16; consumed = S.empty; mode; def; cdef }
 
 (* ---- 型の名前 ----
-   どれも pn_val の別名(typedef)。型の検査(ccheck.ml)が決めた型を、読み手のための札として書く。
+   どれも pn_val の別名(typedef。Int や List は pn.h に、宣言した和は、その構成子の enum の隣に書く)。型の検査(ccheck.ml)が決めた型を、読み手のための札として書く。
    型変数や、下のレーンの並びのように 1 つの名前で言えないものは pn_val のまま *)
 
 let base_types = [ "Int"; "Str"; "Char"; "Float"; "Byte"; "Int8"; "Int16"; "Int32"; "Int64"; "UInt8"; "UInt16"; "UInt32"; "UInt64" ]
+
+(* 名前の付いた束(type Cursor := (last: Int | rest: Token* ))と同じ形か。成分の名前も同じで、型変数を含まないこと *)
+let rec same_shape a b =
+  match Types.prune a, Types.prune b with
+  | TCon (n, xs), TCon (m, ys) -> n = m && List.length xs = List.length ys && List.for_all2 same_shape xs ys
+  | TList a, TList b -> same_shape a b
+  | TFun (a, b), TFun (c, d) | TSum (a, b), TSum (c, d) -> same_shape a c && same_shape b d
+  | TTup xs, TTup ys when List.length xs = List.length ys ->
+      List.for_all2 (fun (n, a) (m, b) -> n = m && same_shape a b) xs ys
+  | TLane xs, TLane ys -> List.length xs = List.length ys && List.for_all2 same_shape xs ys
+  | _ -> false
+
+(* 束 t に付いている、ただ 1 つの別名。名前のない成分だけの束は、どの (Int | Int) も同じになるので、別名で呼ばない *)
+let bundle_alias t =
+  let labelled = match Types.prune t with TTup l -> List.exists (fun (n, _) -> n <> None) l | _ -> false in
+  if not labelled then None
+  else
+    match Hashtbl.fold (fun n (ps, b) acc -> if ps = [] && same_shape b t then n :: acc else acc) Types.aliases [] with
+    | [ n ] -> Some n
+    | _ -> None
 
 let type_key (t : Types.ty) =
   match Types.prune t with
   | TCon (n, _) when List.mem n base_types || List.mem n (Prelude.sums ()) -> n
   | TList _ -> "List"
   | TTup [] -> "Unit"
-  | TTup _ -> "Bundle"
+  | TTup _ as t -> (match bundle_alias t with Some n -> n | None -> "Bundle")
   | TFun _ -> "Fun"
   | TSum _ -> (match Prelude.sums () with s :: _ -> s | [] -> "")
   | TCon _ | TLane _ | TGen _ | TVar _ -> ""
 
 (* 型の名前を使う(typedef を書く) *)
 let use_type g cty =
-  if cty <> any && not (List.mem cty g.used_types) then g.used_types <- cty :: g.used_types;
+  if not (List.mem cty g.used_types) then g.used_types <- cty :: g.used_types;
+  Array.iteri (fun i (s : sum) -> if s.cn = cty && not (List.mem (i + 1) g.used_sums) then g.used_sums <- (i + 1) :: g.used_sums) g.sums;
   cty
 
 let named_type g key = match Hashtbl.find_opt g.type_names key with Some c -> c | None -> any
@@ -357,6 +384,8 @@ let local_type g fc x = match Hashtbl.find_opt g.local_types (fc.def, x) with So
 let new_local g fc ?(ty = any) base =
   let n = local_name g fc base in
   Hashtbl.replace fc.tys n ty;
+  Hashtbl.remove fc.temps n;
+  fc.consumed <- S.remove n fc.consumed; (* 終わった枝の中の、同じ名前の変数のことは忘れる *)
   n
 
 (* 変数の宣言の頭: "Int n" *)
@@ -376,13 +405,10 @@ let sum_of g id =
   if not (List.mem id g.used_sums) then g.used_sums <- id :: g.used_sums;
   g.sums.(id - 1)
 let ctor_name (s : sum) tag = List.assoc tag s.ctors
-let label g id tag = let s = sum_of g id in s.cn ^ "_" ^ ctor_name s tag
 
-(* 最初の和(標準の二択)の札は、標準が付けた別名の最初のもの(上 / 下)で書く。なければ 二択_Up *)
-let tag_label g t =
-  match List.find_opt (fun (c : Prelude.ctor) -> c.csumid = sum1 && c.ctag = t) !Prelude.ctors with
-  | Some c -> (match List.filter ident_ok c.std_aliases with a :: _ -> a | [] -> label g sum1 t)
-  | None -> label g sum1 t
+(* 構成子の C の名前: 色_Red。最初の和(標準の二択)だけは、pn.h が決めた 上 と 下(標準の別名と同じ)で書く。
+   作るときも分けるときも、この 1 つの名前を使う *)
+let label g id tag = if id = sum1 then if tag = tag1 then "上" else "下" else let s = sum_of g id in s.cn ^ "_" ^ ctor_name s tag
 
 (* ---- 定数 ----
    小さい Int と Char は、即値なので、使うところにそのまま書く(どの大きさのポインタでも箱にならない範囲)。
@@ -399,22 +425,42 @@ let c_char c =
     let s = c_string (Buffer.contents b) in
     let s = String.sub s 1 (String.length s - 2) in
     (* エスケープになる字(制御文字、見えない書式文字)は番号で *)
-    if s = Buffer.contents b || s = "\\\"" then "U'" ^ Buffer.contents b ^ "'" else Printf.sprintf "0x%X" c
+    let blank = c = 0xA0 || c = 0x1680 || (c >= 0x2000 && c <= 0x200A) || c = 0x202F || c = 0x205F || c = 0x3000 in
+    if blank then Printf.sprintf "0x%X" c (* 見えない空白 *)
+    else if s = Buffer.contents b || s = "\\\"" then "U'" ^ Buffer.contents b ^ "'" else Printf.sprintf "0x%X" c
+
+(* 1 字から 3 字の記号の読み *)
+let symbol_name s =
+  let name = function
+    | '(' -> "lparen" | ')' -> "rparen" | '[' -> "lbracket" | ']' -> "rbracket" | '{' -> "lbrace" | '}' -> "rbrace"
+    | '<' -> "lt" | '>' -> "gt" | '=' -> "eq" | '+' -> "plus" | '-' -> "minus" | '*' -> "star" | '/' -> "slash"
+    | '%' -> "percent" | '|' -> "bar" | '&' -> "amp" | '!' -> "bang" | '?' -> "question" | '.' -> "dot" | ',' -> "comma"
+    | ':' -> "colon" | ';' -> "semi" | '"' -> "quote" | '\'' -> "apos" | '\\' -> "backslash" | '#' -> "hash" | '@' -> "at"
+    | '^' -> "caret" | '~' -> "tilde" | '$' -> "dollar" | '`' -> "backquote" | ' ' -> "space" | '\n' -> "newline" | '\t' -> "tab"
+    | '_' -> "underscore" | _ -> ""
+  in
+  let parts = List.map name (List.of_seq (String.to_seq s)) in
+  if s <> "" && String.length s <= 3 && List.for_all (fun p -> p <> "") parts then Some (String.concat "_" parts) else None
 
 let const g c : v =
   let static ty code =
     Hashtbl.replace g.statics code ();
     atom ~ty:(named_type g ty) code
   in
-  let global ty key base init =
+  let global ?text ty key base init =
     let name =
       match Hashtbl.find_opt g.consts key with
       | Some name -> name
       | None ->
           let name = file_name g (base ()) in
           Hashtbl.add g.consts key name;
-          g.const_decls <- (use_type g (named_type g ty), name) :: g.const_decls;
-          Buffer.add_string g.const_inits (Printf.sprintf "  %s = %s;\n" name init);
+          (* 名前から中身がわかる(空白を _ にしただけ、記号の読み)なら、書かなくてよい *)
+          let plain t =
+            let w = String.map (function ' ' -> '_' | ch -> ch) t in
+            name = "str_" ^ w || t = "" || Option.map (( ^ ) "str_") (symbol_name t) = Some name
+          in
+          let text = match text with Some t when not (plain t) -> Some (c_string t) | _ -> None in
+          g.consts_made <- { ctype = named_type g ty; cvar = name; init; text; first = g.now } :: g.consts_made;
           name
     in
     static ty name
@@ -435,17 +481,36 @@ let const g c : v =
              | None -> Printf.sprintf "pn_const_big(%s)" (c_string (Bigint.to_string n))))
   | Char c -> static "Char" (Printf.sprintf "pn_char(%s)" (c_char c))
   | Str s ->
-      (* 短くて、空白を _ にすれば C の名前の続きになる字だけなら、その字を名前に使う(str_赤 など) *)
+      (* 名前から中身がわかるようにする: 記号だけなら、その読み(str_lparen)。字があれば、名前にならない字を _ にして使う。
+         長いものは、はじめの 14 字まで。記号ばかりのものは番号。名前から中身が決まらなければ、宣言の隣に書く *)
       let base () =
-        let word = String.map (function ' ' -> '_' | ch -> ch) s in
-        if s = "" then "str_empty"
-        else if String.length s <= 24 && String.trim s = s && ident_ok ("x" ^ word) then "str_" ^ word
-        else begin
-          g.strs <- g.strs + 1;
-          Printf.sprintf "str_%d" g.strs
-        end
+        match symbol_name s with
+        | Some n -> "str_" ^ n
+        | None ->
+            let b = Buffer.create 32 and i = ref 0 and letters = ref 0 and cut = ref None in
+            while !i < String.length s do
+              let d = String.get_utf_8_uchar s !i in
+              let len = Uchar.utf_decode_length d in
+              let ch = String.sub s !i len in
+              if Uchar.utf_decode_is_valid d && ident_ok ("x" ^ ch) && ch <> "_" then begin
+                incr letters;
+                Buffer.add_string b ch;
+                if !letters = 14 then cut := Some (Buffer.contents b)
+              end
+              else if Buffer.length b > 0 && Buffer.nth b (Buffer.length b - 1) <> '_' then Buffer.add_char b '_';
+              i := !i + len
+            done;
+            let w = Buffer.contents b in
+            let w = if String.ends_with ~suffix:"_" w then String.sub w 0 (String.length w - 1) else w in
+            if s = "" then "str_empty"
+            else if !letters > 0 && String.length w * 2 >= String.length s && not (String.for_all (fun c -> c >= '0' && c <= '9') w)
+            then "str_" ^ (match !cut with Some c when !letters > 24 -> c | _ -> w)
+            else begin
+              g.strs <- g.strs + 1;
+              Printf.sprintf "str_%d" g.strs
+            end
       in
-      global "Str" ("s" ^ s) base (Printf.sprintf "pn_const_str(%s)" (c_string s))
+      global ~text:s "Str" ("s" ^ s) base (Printf.sprintf "pn_const_str(%s)" (c_string s))
 
 
 (* ---- 式の材料 ---- *)
@@ -510,10 +575,10 @@ let codes vs = List.map (fun v -> v.code) vs
 
 (* 定義 c を、いまの所から使えるようにする。同じ組の、まだ書いていない定義なら、先に宣言が要る
    (自分の中で自分を呼ぶなら要らない) *)
-let use_fn g fc ?(value = false) c (f : fn) =
-  if value then f.as_value <- true;
+let use_fn g fc ?given c (f : fn) =
+  Option.iter (fun n -> f.given <- Some (match f.given with Some m -> min m n | None -> n)) given;
   if f.group = g.now then
-    if value then f.early_value <- true
+    if given <> None then f.early_value <- true
     else match fc.mode with Def (self, _) when self = c -> () | _ -> f.early <- true
 
 (* 名前を使う。不滅の値はそのまま、持っていてあとで使わないなら移す、それ以外は dup *)
@@ -526,8 +591,8 @@ let use_var g fc env x =
   in
   match if M.mem x env.vars then None else Hashtbl.find_opt g.fns c with
   | Some f ->
-      use_fn g fc ~value:true c f;
-      let code = "pn_value(" ^ c ^ ")" in
+      use_fn g fc ~given:0 c f;
+      let code = "&" ^ c ^ "_value" in
       Hashtbl.replace g.statics code ();
       atom ~ty code
   | None ->
@@ -541,8 +606,12 @@ let use_var g fc env x =
 (* 値をいま評価して、一時変数に入れる *)
 let materialize ?base g fc v =
   let n = new_local g fc ~ty:v.ty (match base with Some b -> b | None -> v.hint) in
+  if base = None then Hashtbl.replace fc.temps n ();
   emit fc "%s = %s;" (declare g fc n) v.code;
   { (atom ~ty:v.ty n) with fresh = true }
+
+(* 受け取らない成分。何を捨てたのかがわかるよう、名前を添える *)
+let skipped x = match mangle x with "unused" | "v" -> "nullptr" | n -> "nullptr /* " ^ n ^ " */"
 
 (* 値を読むための C の変数と、それを読み終えたら drop するか。
    移した変数や一時変数はそのまま使って最後に捨てる。pn_dup(x) なら、dup せずに x を借りて読む *)
@@ -598,6 +667,47 @@ let find_decl fc x =
 let rewrite fc ls =
   Buffer.clear fc.buf;
   List.iter (fun l -> Buffer.add_string fc.buf (l ^ "\n")) ls
+
+(* s の中の名前 n を code に取り替える。1 度だけ出てくるときだけ *)
+let replace_once s n code =
+  let ln = String.length n and ls = String.length s in
+  let rec at i = if i + ln > ls then None else if String.sub s i ln = n && mentions (String.sub s (max 0 (i - 1)) (min ls (i + ln + 1) - max 0 (i - 1))) n then Some i else at (i + 1) in
+  match at 0 with
+  | None -> None
+  | Some i ->
+      let before = String.sub s 0 i and after = String.sub s (i + ln) (ls - i - ln) in
+      if mentions after n then None else Some (before ^ code ^ after)
+
+(* 読む幅。日本語の字は 2 つ分 *)
+let width s =
+  let w = ref 0 and i = ref 0 in
+  while !i < String.length s do
+    let d = String.get_utf_8_uchar s !i in
+    let len = Uchar.utf_decode_length d in
+    w := !w + if len >= 3 then 2 else 1;
+    i := !i + len
+  done;
+  !w
+
+(* 文 stmt を書く。すぐ上の文が、コンパイラが付けた名前に値を入れるだけのもの(List x = map(f, in);)で、
+   stmt がそれを 1 度だけ使うなら、名前を付けずに中へ書く: return fold_left(z, g, map(f, in));
+   safe: stmt のほかの部分が、失敗しうる呼び出しを含まない(書いた順に評価されるように) *)
+let emit_inlined fc ~safe stmt =
+  let last =
+    match List.rev (lines (Buffer.contents fc.buf)) with
+    | l :: _ when safe -> (
+        (* 「型 名前 = 式;」の名前 *)
+        match String.split_on_char ' ' (String.trim l) with _ :: n :: "=" :: _ when Hashtbl.mem fc.temps n -> Some n | _ -> None)
+    | _ -> None
+  in
+  match Option.bind last (fun n -> Option.map (fun d -> (n, d)) (find_decl fc n)) with
+  | Some (n, (before, code, [])) -> (
+      match replace_once stmt n code with
+      | Some s when (fc.ind * 2) + width s <= 100 && not (String.contains s '\n') ->
+          rewrite fc before;
+          emit fc "%s" s
+      | _ -> emit fc "%s" stmt)
+  | _ -> emit fc "%s" stmt
 
 (* ---- 定義の呼び出し ---- *)
 
@@ -724,30 +834,31 @@ let rec expr g fc env (e : core) : v =
           let n = List.length args in
           if n < d.arity then begin
             (* 引数がまだそろわない: 渡した分だけを持つ関数の値 *)
-            use_fn g fc ~value:true c d;
+            use_fn g fc ~given:n c d;
             combine ~call:false ~ty:(named_type g "Fun")
-              (spread fc "pn_closure" ~first:[ Printf.sprintf "%s_with%d" c n ] (codes vs)) vs
+              (spread fc "pn_closure" ~first:[ Printf.sprintf "%s_arg%d" c (n + 1) ] (codes vs)) vs
           end
           else combine ~call:true ~ty:d.ret ~hint:(c ^ "_out") (call_code g fc c d (codes vs)) vs
       | None -> (
           match seq g fc env [ f; a ] with
-          | [ vf; va ] -> combine ~call:true (Printf.sprintf "pn_apply(%s, %s)" vf.code va.code) [ vf; va ]
+          | [ vf; va ] ->
+              let hint = match f with Var x -> mangle x ^ "_out" | _ -> "tmp" in
+              combine ~call:true ~hint (Printf.sprintf "pn_apply(%s, %s)" vf.code va.code) [ vf; va ]
           | _ -> assert false))
   | Tuple [] -> atom ~ty:(named_type g "Unit") "pn_unit" (* () は不滅の 0 個の組を 1 つだけ持つ *)
   | Tuple xs ->
       let vs = seq g fc env xs in
       combine ~call:false ~ty:(named_type g "Bundle") (spread fc "pn_tuple" (codes vs)) vs
   | Inject (s, tag, p) ->
-      let sum = sum_of g s in
-      let ty = sum.cn in
+      let ty = (sum_of g s).cn in
       if p = Tuple [] then begin
-        let code = Printf.sprintf "pn_new(%s, %s)" sum.cn (ctor_name sum tag) in
+        let code = Printf.sprintf "pn_new(%s, pn_unit)" (label g s tag) in
         if s = sum1 then Hashtbl.replace g.statics code (); (* Up () と Down () は不滅の値 *)
         atom ~ty code
       end
       else
         let vp = expr g fc env p in
-        combine ~call:false ~ty (Printf.sprintf "pn_new(%s, %s, %s)" sum.cn (ctor_name sum tag) vp.code) [ vp ]
+        combine ~call:false ~ty (Printf.sprintf "pn_new(%s, %s)" (label g s tag) vp.code) [ vp ]
   | Proj (i, tup) ->
       let vt = expr g fc env tup in
       combine ~call:true (Printf.sprintf "pn_proj(%s, %d)" vt.code i) [ vt ]
@@ -806,6 +917,7 @@ and bind g fc env x kfv value =
       else begin
         let ty = match local_type g fc x with t when t <> any -> t | _ -> v.ty in
         let n = new_local g fc ~ty (mangle x) in
+        if starts "%" x then Hashtbl.replace fc.temps n ();
         emit fc "%s = %s;" (declare g fc n) v.code;
         { env with vars = M.add x n env.vars; owned = n :: env.owned }
       end
@@ -847,12 +959,27 @@ and open_tuple g fc env xs t k =
 
 (* 束を作る C の式 code を開いて、使う成分(kfv にあるもの)を名前に入れる *)
 and open_into g fc env xs kfv code =
+  (* すぐ上の文で、コンパイラの名前に入れただけの束なら、名前を付けずに開く *)
+  let code =
+    match if Hashtbl.mem fc.temps code then find_decl fc code else None with
+    | Some (before, c, []) ->
+        rewrite fc before;
+        c
+    | _ -> code
+  in
   let names =
     List.map (fun x -> if S.mem x kfv then Some (x, new_local g fc ~ty:(local_type g fc x) (mangle x)) else None) xs
   in
   let used = List.filter_map Fun.id names in
   if used <> [] then emit fc "%s" (declare_all g fc (List.map snd used));
-  let outs = List.map (function Some (_, n) -> "&" ^ n | None -> "nullptr") names in
+  (* 使わない成分には、何を捨てたのかがわかるよう、名前を添える *)
+  let outs =
+    List.map2
+      (fun x -> function
+        | Some (_, n) -> "&" ^ n
+        | None -> skipped x)
+      xs names
+  in
   (if List.length xs <= max_count then emit fc "pn_open(%s);" (String.concat ", " (code :: outs))
    else emit fc "pn_open_n(%s, %d, (pn_val *[]){ %s });" code (List.length xs) (String.concat ", " outs));
   {
@@ -871,7 +998,7 @@ and ret g fc env v =
   | Some (before, code, []) ->
       rewrite fc before;
       emit fc "return %s;" code
-  | _ -> emit fc "return %s;" v.code
+  | _ -> emit_inlined fc ~safe:(not v.call) (Printf.sprintf "return %s;" v.code)
 
 (* 関数の末尾の呼び出し。持っている変数は、呼ぶより前に捨てる
    (呼び出しのあいだ持っていると、共有に見えてリストを写すことになる) *)
@@ -879,7 +1006,7 @@ and ret_call g fc env vs code =
   let to_drop = List.filter (fun c -> not (S.mem c fc.consumed)) env.owned in
   let vs = List.map (settle g fc to_drop) vs in
   drops fc to_drop;
-  emit fc "return %s;" (code (codes vs))
+  emit_inlined fc ~safe:(not (List.exists (fun v -> v.call) vs)) (Printf.sprintf "return %s;" (code (codes vs)))
 
 (* 自分への末尾呼び出し: 引数を書き換えて、for (;;) の先頭に戻る。
    まだ使う引数を上書きしないよう、あとの引数の式が読むものは、いったん別の名前に入れる *)
@@ -932,6 +1059,7 @@ and tail_expr g fc env (e : core) : unit =
       | Some (c, _, args), Def (self, params) when c = self -> loop_back g fc env params args
       | Some (c, d, args), (Def _ | Closure) ->
           use_fn g fc c d;
+          if d.bounces then fc.bounced <- true;
           let vs = seq g fc env args in
           let same_group = match fc.mode with Def _ -> d.group = g.now | _ -> false in
           ret_call g fc env vs (fun cs -> if same_group then spread fc "pn_tail" ~first:[ c ] cs else spread fc c cs)
@@ -940,6 +1068,7 @@ and tail_expr g fc env (e : core) : unit =
           ret_call g fc env vs (call_code g fc c d)
       | None, _ ->
           let vs = seq g fc env [ f; a ] in
+          if fc.mode <> Value then fc.bounced <- true;
           ret_call g fc env vs (spread fc (if fc.mode = Value then "pn_apply" else "pn_tailcall")))
   | Let (x, v, k) -> tail_expr g fc (bind g fc env x (fv k) v) k
   | Open (xs, t, k) -> tail_expr g fc (open_tuple g fc env xs t k) k
@@ -959,11 +1088,13 @@ and finish g fc env env' ~res body =
    どの枝も、分かれる前に持っていた変数から始める。末尾でない分岐では、
    ある枝で移した外の変数を、移さなかった枝の終わりで捨てて、合流したあとをそろえる *)
 and gen_arms _g fc env ~res (bodies : (int * (unit -> unit)) list) : Buffer.t list =
-  let c0 = fc.consumed and saved = fc.buf and ind0 = fc.ind in
+  let c0 = fc.consumed and saved = fc.buf and ind0 = fc.ind and l0 = fc.locals in
   let outs =
     List.map
       (fun (d, f) ->
         fc.consumed <- c0;
+        (* となりの枝とは別の { } なので、同じ名前を使ってよい *)
+        if List.length bodies > 1 then fc.locals <- Hashtbl.copy l0;
         fc.buf <- Buffer.create 256;
         fc.ind <- ind0 + d;
         f ();
@@ -982,6 +1113,7 @@ and gen_arms _g fc env ~res (bodies : (int * (unit -> unit)) list) : Buffer.t li
          outs;
        fc.consumed <- union
    | None -> fc.consumed <- c0);
+  if List.length bodies > 1 then fc.locals <- l0;
   fc.buf <- saved;
   fc.ind <- ind0;
   List.map (fun (b, _, _) -> b) outs
@@ -1006,12 +1138,16 @@ and switch g fc env ~res s arms e =
 and arm_body g fc env ?(take = fun base -> "pn_unwrap(" ^ base ^ ")") base owned ~res (a : arm) =
   let payload = if owned then take base else Printf.sprintf "pn_dup(pn_payload(%s))" base in
   match a.body with
+  | Inject (s, t, Var y) when owned && y = a.bind && s = a.sum && t = a.tag ->
+      (* 同じ札を付け直すだけの枝(->? の、失敗をそのまま渡すところ)。開けずに、値をそのまま渡す *)
+      finish g fc env { env with vars = M.add y base env.vars; owned = base :: env.owned } ~res (Var y)
   | Open (xs, Var y, k) when y = a.bind && not (S.mem y (S.diff (fv k) (S.of_list xs))) ->
       finish g fc env (open_into g fc env xs (fv k) payload) ~res k
   | _ ->
       let env' =
         if S.mem a.bind (fv a.body) then begin
           let n = new_local g fc ~ty:(local_type g fc a.bind) (mangle a.bind) in
+          if starts "%" a.bind then Hashtbl.replace fc.temps n ();
           emit fc "%s = %s;" (declare g fc n) payload;
           { env with vars = M.add a.bind n env.vars; owned = n :: env.owned }
         end
@@ -1046,29 +1182,29 @@ and if_chain fc ~res conds bs =
 
 and switch_general g fc env ~res s (arms : arm list) =
   let sum = match arms with a :: _ -> a.sum | [] -> assert false in
-  let cn = (sum_of g sum).cn in
   let vs = expr g fc (later env (arms_fv arms)) s in
   let tail = res = None in
-  (* どの枝も中身を使わず、値をここで手放すなら、札だけ取り出せば足りる *)
-  let only_tag = vs.dup_of = None && List.for_all (fun (a : arm) -> not (S.mem a.bind (fv a.body))) arms in
+  let one_ctor = List.length (sum_of g sum).ctors = 1 in
+  (* どの枝も中身を使わず、値をここで手放すなら、番号だけ受け取れば足りる *)
+  let only_tag =
+    vs.dup_of = None && (not one_ctor) && List.length arms > 1
+    && List.for_all (fun (a : arm) -> not (S.mem a.bind (fv a.body))) arms
+  in
   let base, owned = if only_tag then ("", false) else read_base g fc vs in
-  let tag = if only_tag then Printf.sprintf "pn_tag_take(%s, %s)" vs.code cn else Printf.sprintf "pn_tag_of(%s, %s)" base cn in
+  let tag = if only_tag then Printf.sprintf "pn_tag_drop(%s)" vs.code else Printf.sprintf "pn_tag(%s)" base in
   let body a () = arm_body g fc env base owned ~res a in
   let find t = List.find_opt (fun (a : arm) -> a.tag = t) arms in
   match (sum = sum1, arms, find tag1, find tag2) with
-  | _, [ a ], _, _ when List.length (sum_of g sum).ctors = 1 ->
-      (* 構成子が 1 つだけの和(名前の付いた束)は、分けることがない。和だけ確かめて、中身を取り出す *)
+  | _, [ a ], _, _ when one_ctor ->
+      (* 構成子が 1 つだけの和(名前の付いた束)は、分けることがない。中身を取り出すだけ *)
       declare_res g fc res;
-      let used = S.mem a.bind (fv a.body) in
-      if only_tag then emit fc "(void)%s;" tag else if not (owned && used) then emit fc "(void)%s;" tag;
-      let take = if owned && used then fun base -> Printf.sprintf "pn_unwrap_only(%s, %s)" base cn else fun b -> b in
-      arm_body g fc env ~take base owned ~res a
+      arm_body g fc env ~take:(fun base -> Printf.sprintf "pn_unwrap_as(%s, %s)" base (label g sum a.tag)) base owned ~res a
   | true, [ _; _ ], Some u, Some d ->
       let bs = gen_arms g fc env ~res [ (1, body u); ((if tail then 0 else 1), body d) ] in
       declare_res g fc res;
-      if_chain fc ~res [ Printf.sprintf "%s == %s" (tag_label g tag1) tag ] bs
+      if_chain fc ~res [ Printf.sprintf "%s == %s" (label g sum1 tag1) tag ] bs
   | _ ->
-      let label (a : arm) = if sum = sum1 then tag_label g a.tag else label g a.sum a.tag in
+      let label (a : arm) = label g a.sum a.tag in
       let bs = gen_arms g fc env ~res (List.map (fun a -> (1, body a)) arms) in
       declare_res g fc res;
       emit fc "switch (%s) {" tag;
@@ -1124,8 +1260,7 @@ and switch_mixed g fc env ~res s arms e =
   if_chain fc ~res
     (List.map
        (fun (a : arm) ->
-         let s = sum_of g a.sum in
-         Printf.sprintf "pn_is(%s, %s, %s)" base s.cn (ctor_name s a.tag))
+         Printf.sprintf "pn_is(%s, %s)" base (label g a.sum a.tag))
        arms)
     bs
 
@@ -1242,6 +1377,15 @@ and guard g fc env ~res (arms : garm list) e =
         finish g fc env { env with vars = M.add a.gbind b env.vars; owned = b :: env.owned } ~res a.gbody
     | Some tx -> (
         match a.gbody with
+        | Open ([ h; t ], Var y, k) when y = a.gbind && not (S.mem y (fv k) || S.mem h (fv k) || S.mem t (fv k)) ->
+            (* 空でないとわかれば足りる *)
+            emit fc "pn_drop(%s);" tx;
+            finish g fc env env ~res k
+        | Open ([ h; t ], Var y, k) when y = a.gbind && not (S.mem y (fv k) || S.mem h (fv k)) ->
+            let vt = new_local g fc ~ty:(local_type g fc t) (mangle t) in
+            emit fc "%s;" (declare g fc vt);
+            emit fc "pn_uncons(%s, %s, &%s);" tx (skipped h) vt;
+            finish g fc env { env with vars = M.add t vt env.vars; owned = vt :: env.owned } ~res k
         | Open ([ h; t ], Var y, k) when y = a.gbind && not (S.mem y (fv k)) ->
             let vh = new_local g fc ~ty:(local_type g fc h) (mangle h) in
             let vt = new_local g fc ~ty:(local_type g fc t) (mangle t) in
@@ -1275,7 +1419,12 @@ and closure ?fork g fc env ~param ~body : v =
   let caps = List.filter (fun x -> M.mem x env.vars) (S.elements free) in
   (* 不滅の値(定数の別名など)は捕まえず、中でもそのまま書く *)
   let known, caps = List.partition (fun x -> Hashtbl.mem g.statics (M.find x env.vars)) caps in
-  let fname = file_name g (fc.cdef ^ if fork = None then "_fn" else "_lane") in
+  let fname =
+    let ok n = not (bad_file n || Hashtbl.mem g.all_names n) in
+    let n = pick (fun n -> ok n && ok (n ^ "_value")) (fc.cdef ^ if fork = None then "_lambda" else "_lane") in
+    List.iter (fun n -> ignore (file_name g n)) [ n; n ^ "_value" ];
+    n
+  in
   let fc2 = new_fc g ~def:fc.def ~cdef:fc.cdef ~mode:Closure ~ind:1 in
   let a = new_local g fc2 ~ty:(local_type g fc param) (mangle param) in
   (* 捕まえた名前は、入口で pn_take して自分のものにする(関数が共有されていなければ移す) *)
@@ -1284,7 +1433,7 @@ and closure ?fork g fc env ~param ~body : v =
       (fun i x ->
         let ty = match Hashtbl.find_opt fc.tys (M.find x env.vars) with Some t -> t | None -> any in
         let c = new_local g fc2 ~ty (mangle x) in
-        emit fc2 "%s = pn_take(clo, %d);" (declare g fc2 c) i;
+        emit fc2 "%s = pn_take(self, %d);" (declare g fc2 c) i;
         (x, c))
       caps
   in
@@ -1293,9 +1442,17 @@ and closure ?fork g fc env ~param ~body : v =
   let vars = M.add param a vars in
   tail_expr g fc2 { vars; owned = a :: List.rev_map snd taken; after = S.empty } body;
   Buffer.add_string g.out
-    (Printf.sprintf "static pn_val %s(pn_obj *%s, %s) {\n" fname (if caps = [] then "" else "clo") (declare g fc2 a));
+    (Printf.sprintf "static %s %s(pn_obj *%s, %s) {\n" (if fc2.bounced then "pn_bounce" else "pn_val") fname (if caps = [] then "" else "self") (declare g fc2 a));
   Buffer.add_buffer g.out fc2.buf;
-  Buffer.add_string g.out "}\n\n";
+  (* 何も捕まえない関数は、1 つだけある不滅の値にする(使うたびに作らない) *)
+  let still = caps = [] && fork = None in
+  Buffer.add_string g.out (if still then Printf.sprintf "}\nstatic pn_obj %s_value = PN_FUN_VALUE(%s);\n\n" fname fname else "}\n\n");
+  if still then begin
+    let code = "&" ^ fname ^ "_value" in
+    Hashtbl.replace g.statics code ();
+    atom ~ty:(named_type g "Fun") code
+  end
+  else
   (* あとで使わない名前は、クロージャへ移す *)
   let vs = List.map (use_var g fc env) caps in
   (* --par のレーンは、クロージャを作らずに、関数と捕まえる値をレーンの入れ物に置く *)
@@ -1316,12 +1473,62 @@ let peel value =
   in
   go 0 value
 
-(* 定義 name を値として使うための名前(pn_rt.h の PN_VALUE_n が作る) *)
-let value_names c arity = (c ^ "_first") :: List.init arity (fun i -> Printf.sprintf "%s_with%d" c i)
+(* 定義 c を値として使うための名前: 値そのもの c_value と、k 番目の引数を受ける関数 c_argk *)
+let value_names c arity = (c ^ "_value") :: List.init arity (fun i -> Printf.sprintf "%s_arg%d" c (i + 1))
+
+(* その中身。given 個より多く渡したあとの形だけを書く(ps は、C の引数の宣言と名前)。
+   sara の関数は引数を 1 つずつ受けるので、c_argk は、前の k-1 個を self に持っていて、k 個目を受ける *)
+let value_forms c ~bounces given ps =
+  let n = List.length ps in
+  let held k = List.init k (fun i -> Printf.sprintf "pn_take(self, %d)" i) in
+  let step k =
+    (* k 個持っていて、次の 1 つを受ける *)
+    let decl, x = List.nth ps k in
+    let args = String.concat ", " (held k @ [ x ]) in
+    Printf.sprintf "static %s %s_arg%d(pn_obj *%s, %s) { return %s; }\n" (if bounces && k + 1 = n then "pn_bounce" else "pn_val") c (k + 1) (if k = 0 then "" else "self") decl
+      (if k + 1 = n then Printf.sprintf "%s(%s)" c args else Printf.sprintf "pn_closure(%s_arg%d, %s)" c (k + 2) args)
+  in
+  String.concat "" (List.init (n - given) (fun i -> step (n - 1 - i)))
+  ^ if given = 0 then Printf.sprintf "static pn_obj %s_value = PN_FUN_VALUE(%s_arg1);\n" c c else ""
 
 let fn_type (f : fn) = if f.bounces then "pn_bounce" else f.ret
 
-(* 定義 1 つを C の関数にする。返すのは、関数の頭(宣言にも使う) *)
+(* ループの本体(字下げは 4)を、for (;;) か while で包む。
+   先頭が if (条件) { … } で、続けるのがその中だけか、その外だけなら、while (条件) か while (!条件) と書く。
+   ループの最後の continue; は、なくても先頭に戻るので書かない *)
+let loop_text body =
+  let ls = lines body in
+  let dedent = List.map (fun l -> if starts "  " l then String.sub l 2 (String.length l - 2) else l) in
+  let continues = List.exists (fun l -> String.trim l = "continue;" || String.ends_with ~suffix:" continue;" l) in
+  let strip ind ls =
+    match List.rev ls with l :: rest when l = String.make ind ' ' ^ "continue;" -> List.rev rest | _ -> ls
+  in
+  let text ls = String.concat "" (List.map (fun l -> l ^ "\n") ls) in
+  let rec split acc = function
+    | "    }" :: rest -> Some (List.rev acc, rest)
+    | l :: rest when starts "      " l -> split (l :: acc) rest
+    | _ -> None
+  in
+  let general () = "  for (;;) {\n" ^ text (strip 4 ls) ^ "  }\n" in
+  match ls with
+  | first :: rest when starts "    if (" first && String.ends_with ~suffix:") {" first -> (
+      let cond = String.sub first 8 (String.length first - 11) in
+      match split [] rest with
+      | Some (inside, after) when continues inside && not (continues after) ->
+          (* 条件が成り立つあいだ回り、成り立たなくなったら下へ *)
+          "  while (" ^ cond ^ ") {\n" ^ text (dedent (strip 6 inside)) ^ "  }\n" ^ text (dedent after)
+      | Some (inside, after) when continues after && not (continues inside) ->
+          let not_cond =
+            match String.index_opt cond ' ' with
+            | Some i when String.length cond > i + 4 && String.sub cond i 4 = " == " ->
+                String.sub cond 0 i ^ " != " ^ String.sub cond (i + 4) (String.length cond - i - 4)
+            | _ -> if starts "pn_" cond then "!" ^ cond else "!(" ^ cond ^ ")"
+          in
+          "  while (" ^ not_cond ^ ") {\n" ^ text (strip 4 after) ^ "  }\n" ^ text (dedent (dedent inside))
+      | _ -> general ())
+  | _ -> general ()
+
+(* 定義 1 つを C の関数にする。返すのは、関数の頭(宣言にも使う)と、引数の宣言と名前 *)
 let define_fn g ~def ~cdef (f : fn) =
   let fc = new_fc g ~def ~cdef ~mode:(Def (cdef, [])) ~ind:(if f.loops then 2 else 1) in
   let params = List.map (fun p -> (p, new_local g fc ~ty:(local_type g fc p) (mangle p))) f.params in
@@ -1330,20 +1537,13 @@ let define_fn g ~def ~cdef (f : fn) =
   let vars = List.fold_left (fun m (p, c) -> M.add p c m) M.empty params in
   tail_expr g fc { vars; owned = List.rev cs; after = S.empty } f.body;
   if not f.bounces then ignore (use_type g f.ret);
-  let head = Printf.sprintf "static %s %s(%s)" (fn_type f) cdef (String.concat ", " (List.map (declare g fc) cs)) in
+  let ps = List.map (fun c -> (declare g fc c, c)) cs in
+  let head = Printf.sprintf "static %s %s(%s)" (fn_type f) cdef (String.concat ", " (List.map fst ps)) in
   let body = Buffer.contents fc.buf in
   Buffer.add_string g.out (head ^ " {\n");
-  if f.loops then begin
-    (* ループの最後の continue; は、なくても先頭に戻る *)
-    let last = "    continue;\n" in
-    let body =
-      if String.ends_with ~suffix:("\n" ^ last) body then String.sub body 0 (String.length body - String.length last) else body
-    in
-    Buffer.add_string g.out ("  for (;;) {\n" ^ body ^ "  }\n")
-  end
-  else Buffer.add_string g.out body;
+  Buffer.add_string g.out (if f.loops then loop_text body else body);
   Buffer.add_string g.out "}\n";
-  head
+  (head, ps)
 
 (* 値の定義は、計算する関数にする。いつ計算するかは、main(か sara_lib_setup)に並ぶ *)
 let define_value g ~def ~cdef ~fname ty value =
@@ -1390,14 +1590,35 @@ let export_params (e : export) =
      | KTup _ | KList _ -> assert false)
   ^ "char *err, size_t err_cap"
 
-let generate ?(lib : (string * export list) option) ?(par = false) ?rt ~(source : string) ~(view : Srcview.t)
-    (groups : group list) : string =
+(* out: 出力するファイルの名前(作り方のコメントに書く)。split なら、ランタイムを中に入れず、#include "pn.h" にして、
+   読み込んださらりは、元のファイルごとのヘッダーに分ける。返すのは、.c の中身と、分けたヘッダー(名前と中身) *)
+(* ライブラリの .c の先頭。ヘッダーを読む前に決めておくこと *)
+let lib_prologue = {|#define _GNU_SOURCE 1        /* pn_rt.h が使う(pthread_getattr_np) */
+/* ThreadSanitizer は longjmp を見張って、呼び出しの記録を巻き戻す。_FORTIFY_SOURCE(Ubuntu などの gcc の既定)だと
+   longjmp が __longjmp_chk になり、TSan に見えずに記録だけが積もって、エラーを繰り返すうちに TSan が落ちる */
+#if defined(__SANITIZE_THREAD__)
+#  undef _FORTIFY_SOURCE
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    undef _FORTIFY_SOURCE
+#  endif
+#endif
+|}
+
+let generate ?(lib : (string * export list) option) ?(par = false) ?(split = false) ?(out = "prog.c") ~(source : string) ~(view : Srcview.t)
+    (groups : group list) : string * (string * string) list =
   let file_names = Hashtbl.create 64 and all_names = Hashtbl.create 256 in
   let reserve n =
     Hashtbl.replace file_names n ();
     Hashtbl.replace all_names n ()
   in
   let free n = not (bad_file n || Hashtbl.mem all_names n) in
+  (* pn.h が決めている名前 *)
+  let base = base_types @ [ "List"; "Bundle"; "Fun"; "Unit" ] in
+  List.iter reserve ([ "上"; "下"; "二択" ] @ base);
+  (match Prelude.sums () with
+   | s :: _ when List.map (fun (c : Prelude.ctor) -> c.cname) (Prelude.members s) = [ "Up"; "Down" ] -> ()
+   | _ -> error "標準の二択が、pn.h と違います");
   (* 公開する関数の C の名前は外から見えるので、ほかの名前より先に取っておく *)
   (match lib with
    | Some (modname, exports) ->
@@ -1420,7 +1641,7 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?rt ~(source 
       groups
   in
   let cname (d : def) = List.assq d names in
-  (* 和の名前: 色、色_sum、色_Red … が全部あいている名前 *)
+  (* 和の名前: 色、色_Red … が全部あいている名前 *)
   let sums =
     Array.of_list
       (List.map
@@ -1430,8 +1651,8 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?rt ~(source 
                (fun (c : Prelude.ctor) -> (c.ctag, if ident_ok ("x" ^ c.cname) then c.cname else Printf.sprintf "番%d" c.ctag))
                (Prelude.members s)
            in
-           let all cn = cn :: (cn ^ "_sum") :: List.map (fun (_, l) -> cn ^ "_" ^ l) ctors in
-           let cn = pick (fun cn -> List.for_all free (all cn)) (mangle s) in
+           let all cn = cn :: List.map (fun (_, l) -> cn ^ "_" ^ l) ctors in
+           let cn = if s = List.hd (Prelude.sums ()) then "二択" else pick (fun cn -> List.for_all free (all cn)) (mangle s) in
            List.iter reserve (all cn);
            { cn; ctors })
          (Prelude.sums ()))
@@ -1441,14 +1662,13 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?rt ~(source 
       lib = lib <> None;
       fns = Hashtbl.create 64;
       sums;
-      used_sums = [ sum1 ];
+      used_sums = [];
       type_names = Hashtbl.create 16;
-      used_types = [];
       local_types = Hashtbl.create 256;
       consts = Hashtbl.create 16;
       statics = table [ "pn_unit"; "pn_nil" ];
-      const_decls = [];
-      const_inits = Buffer.create 256;
+      consts_made = [];
+      used_types = [];
       out = Buffer.create 4096;
       globals = [];
       file_names;
@@ -1458,9 +1678,7 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?rt ~(source 
     }
   in
   List.iteri (fun i s -> Hashtbl.replace g.type_names s sums.(i).cn) (Prelude.sums ());
-  List.iter
-    (fun t -> Hashtbl.replace g.type_names t (file_name g t))
-    [ "Int"; "Str"; "Char"; "List"; "Bundle"; "Fun"; "Unit" ];
+  List.iter (fun t -> Hashtbl.replace g.type_names t t) base;
   (* 型の検査が名前に結んだ型。同じ定義の中の同じ名前に、違う型が結ばれていれば、名前を付けない *)
   List.iter
     (fun (def, x, t) ->
@@ -1504,7 +1722,7 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?rt ~(source 
               Some
                 ( cname d,
                   { arity; params; body; group = i; loops = false; bounces = false; ret = result_type d.name arity;
-                    as_value = false; early = false; early_value = false } ))
+                    given = None; early = false; early_value = false } ))
         defs
     in
     (* 仲間への末尾呼び出しを見分けるため、先に全部を登録してから、末尾の形を調べる *)
@@ -1519,8 +1737,8 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?rt ~(source 
     if recursive then List.iter (fun (c, f) -> Hashtbl.replace g.fns c f) shaped else g.globals <- visible;
     shaped
   in
-  (* 値の定義を計算する順番(main に並べる)と、最後に手放す値 *)
-  let steps = ref [] and cleanup = ref [] in
+  (* 値の定義を計算する順番(main に並べる)*)
+  let steps = ref [] in
   let last_def = match List.rev groups with { defs; _ } :: _ -> (match List.rev defs with d :: _ -> Some d | [] -> None) | [] -> None in
   let main_code = ref "" in
   let chunks =
@@ -1538,8 +1756,8 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?rt ~(source 
                 match List.assoc_opt c shaped with
                 | Some f ->
                     let head = define_fn g ~def:d.name ~cdef:c f in
-                    if d.name = "main" then main_code := "pn_value(" ^ c ^ ")";
-                    if d.name = "main" then f.as_value <- true;
+                    if d.name = "main" then main_code := "&" ^ c ^ "_value";
+                    if d.name = "main" then f.given <- Some 0;
                     [ (c, f, head) ]
                 | None ->
                     let ty = match Hashtbl.find_opt g.local_types (d.name, "") with Some t -> t | None -> any in
@@ -1547,15 +1765,14 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?rt ~(source 
                     let fname = if is_main then "sara_main" else c ^ "_init" in
                     let last = match last_def with Some l -> l == d | None -> false in
                     (* ほかの定義から読む値は、大域変数に置く *)
-                    if not (is_main && last) then Buffer.add_string g.out (Printf.sprintf "static %s %s;\n" (use_type g ty) c);
+                    if not (is_main && last) then Buffer.add_string g.out (Printf.sprintf "static %s %s; /* 不滅。何度渡してもよい */\n" (use_type g ty) c);
                     define_value g ~def:d.name ~cdef:(if is_main then "main" else c) ~fname ty d.value;
                     if is_main && last then main_code := "sara_main()"
                     else begin
-                      (* --par: 大域の値は、作ったらすぐ不滅にする(どのスレッドからも読むだけになる) *)
-                      let code = if par && not is_main then Printf.sprintf "pn_global(%s())" fname else fname ^ "()" in
-                      steps := Printf.sprintf "%s = %s;" c code :: !steps;
-                      if is_main then main_code := "pn_dup(" ^ c ^ ")";
-                      cleanup := c :: !cleanup
+                      (* 大域の値は、作ったらすぐ不滅にする。使う側は、文字列や数の定数と同じように、名前を書くだけでよい *)
+                      Hashtbl.replace g.statics c ();
+                      steps := Printf.sprintf "%s = pn_keep(%s());" c fname :: !steps;
+                      if is_main then main_code := c
                     end;
                     []
               in
@@ -1576,92 +1793,261 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?rt ~(source 
   let steps = List.rev !steps in
   let b = Buffer.create 8192 in
   let add = Buffer.add_string b in
-  let runtime () =
-    match rt with
-    | Some file -> add (Printf.sprintf "#include \"%s\"\n" file)
-    | None -> add Runtime.header
-  in
-  let where = if rt = None then "。前半はランタイム(pn_rt.h)で、プログラムは「ここからプログラム」から" else "" in
+  let runtime () = add (if split then "#include \"pn.h\"\n" else Runtime.single) in
+  let where = if split then "" else "。前半はランタイム(pn.h と pn_rt.h)で、プログラムは「ここからプログラム」から" in
+  let exe = Filename.remove_extension out in
   (match lib with
    | None when par ->
        add (Printf.sprintf "/* sara2c --par が %s から生成した ISO C23 のコード(並列束のレーンを、ほかのスレッドでも動かす)%s */\n" source where);
-       add "/* ビルド: cc -std=c2x -O2 -pthread prog.c -o prog(スレッドの数は環境変数 PN_THREADS) */\n\n";
+       add (Printf.sprintf "/* ビルド: cc -std=c2x -O2 -pthread %s -o %s(スレッドの数は環境変数 PN_THREADS) */\n\n" out exe);
        add "#define PN_PAR 1\n"
    | None ->
        add (Printf.sprintf "/* sara2c が %s から生成した ISO C23 のコード%s */\n" source where);
-       add "/* ビルド: cc -std=c2x -O2 prog.c -o prog */\n\n"
+       add (Printf.sprintf "/* ビルド: cc -std=c2x -O2 %s -o %s */\n\n" out exe)
    | Some (m, _) ->
        add (Printf.sprintf "/* sara2c --lib が %s から生成した ISO C23 のコード(ライブラリ。main はない)%s */\n" source where);
        add (Printf.sprintf "/* ビルド: cc -std=c2x -O2 -c %s_sara.c(公開する関数は %s_sara.h に宣言してある) */\n\n" m m);
-       add "#define PN_LIB 1\n");
+       add ("#define PN_LIB 1\n" ^ lib_prologue));
   runtime ();
-  add (Printf.sprintf "\n/* ==== ここからプログラム: %s ====\n   関数の上の // は、元の sara。pn_ で始まる言葉の説明は、pn_rt.h の先頭にある */\n\n" source);
-  (* 型: 和の宣言と、構成子の名前。型の名前は、どれも pn_val の別名 *)
-  (* 使う和だけを書く。番号も詰めて振り直す(読んださらりの型の数で、出力が変わらないように)。標準の二択はいつも 1 *)
-  let sum_ids =
-    List.mapi (fun i s -> (i + 1, s, g.sums.(i))) (Prelude.sums ()) |> List.filter (fun (i, _, _) -> List.mem i g.used_sums)
+  (* 使う和だけを書く。番号も詰めて振り直す(読んださらりの型の数で、出力が変わらないように)。1 は pn.h の二択 *)
+  let sums =
+    List.mapi (fun i s -> (i + 1, s)) (Prelude.sums ())
+    |> List.filter (fun (i, _) -> i <> sum1 && List.mem i g.used_sums)
+    |> List.mapi (fun k (i, name) -> (k + 2, i, name, List.map (fun (t, _) -> label g i t) g.sums.(i - 1).ctors))
   in
-  List.iter
-    (fun (_, name, s) ->
-      add (Srcview.type_comment view name);
-      add
-        (Printf.sprintf "enum %s : uint8_t { %s };\n" s.cn
-           (wrap ~indent:2 (List.map (fun (t, l) -> Printf.sprintf "%s_%s%s" s.cn l (if t = 1 then " = 1" else "")) s.ctors))))
-    sum_ids;
-  (let alias t = match tag_label g t with l when l = label g sum1 t -> None | l -> Some (l ^ " = " ^ label g sum1 t) in
-   match List.filter_map alias [ tag1; tag2 ] with
-   | [] -> ()
-   | xs -> add (Printf.sprintf "enum : uint8_t { %s };\n" (String.concat ", " xs)));
-  add "\n/* 和の番号と、表示に使う構成子の名前 */\n";
-  add
-    (Printf.sprintf "enum : uint8_t { %s };\n"
-       (wrap ~indent:2 (List.map (fun (i, _, s) -> Printf.sprintf "%s_sum%s" s.cn (if i = sum1 then " = 1" else "")) sum_ids)));
-  add "static const char *const *const sara_names[] = {\n";
-  List.iter
-    (fun (_, name, s) ->
-      add
-        (Printf.sprintf "  [%s_sum] = PN_NAMES(%s),\n" s.cn
-           (wrap ~indent:4 (List.map (fun (c : Prelude.ctor) -> c_string c.cname) (Prelude.members name)))))
-    sum_ids;
-  add "};\n";
-  if g.used_types <> [] then
-    add (Printf.sprintf "\n/* 型の名前。C にとっては、どれも同じ pn_val */\ntypedef pn_val %s;\n" (wrap ~indent:4 (List.rev g.used_types)));
-  let has_consts = g.const_decls <> [] in
-  if has_consts then begin
-    add "\n/* 文字列と大きな数(起動時に 1 度だけ作る) */\n";
-    let decls = List.rev g.const_decls in
+  (* 元のファイルごとに分ける(--split)。読み込んださらりの順(使うものが先)に並べ、最後がこのプログラム。
+     組の並びがその順になっていなければ(ふつうは起きない)、分けずに 1 つにする *)
+  let files = (Srcview.builtin :: List.map (fun (lb : Front.lib) -> lb.rel) !Front.last_libs) @ [ source ] in
+  let index f = let rec go i = function [] -> List.length files - 1 | x :: r -> if x = f then i else go (i + 1) r in go 0 files in
+  let main_file = List.length files - 1 in
+  let group_files =
+    let rec go prev = function
+      | [] -> []
+      | (gr : group) :: rest ->
+          let i = match List.find_map (fun (d : def) -> Srcview.file_of_def view d.name) gr.defs with Some f -> index f | None -> prev in
+          i :: go i rest
+    in
+    let l = go main_file groups in
+    if List.sort compare l = l then l else List.map (fun _ -> main_file) l
+  in
+  let together = List.for_all (fun i -> i = main_file) group_files in
+  let type_file name =
+    if together then main_file else match Srcview.file_of_type view name with Some f -> index f | None -> main_file
+  in
+  (* 使った束の別名(type Cursor := (last: Int | rest: Token* )) *)
+  let bundles =
+    Hashtbl.fold
+      (fun n _ acc ->
+        match Hashtbl.find_opt g.type_names n with Some c when List.mem c g.used_types && not (List.mem n base) -> (n, c) :: acc | _ -> acc)
+      Types.aliases []
+    |> List.sort compare
+  in
+  (* ファイル f の中身: 型、文字列、関数。part = `All なら全部 *)
+  let types_of f =
+    let b = Buffer.create 256 in
     List.iter
-      (fun ty ->
-        match List.filter_map (fun (t, n) -> if t = ty then Some n else None) decls with
-        | [] -> ()
-        | names -> add ("static " ^ ty ^ " " ^ wrap ~indent:4 names ^ ";\n"))
-      (List.sort_uniq compare (List.map fst decls));
-    add "static void sara_consts(void) {\n";
-    Buffer.add_buffer b g.const_inits;
-    add "}\n"
+      (fun (k, i, name, labels) ->
+        if type_file name = f then begin
+          Buffer.add_string b (Srcview.type_comment view name);
+          Buffer.add_string b
+            (Printf.sprintf "typedef pn_val %s;\nenum : uint16_t { %s };\n\n" g.sums.(i - 1).cn
+               (wrap ~indent:2 (List.mapi (fun j l -> if j = 0 then Printf.sprintf "%s = PN_CTOR(%d)" l k else l) labels)))
+        end)
+      sums;
+    List.iter
+      (fun (name, c) ->
+        if type_file name = f then begin
+          Buffer.add_string b (Srcview.type_comment view name);
+          Buffer.add_string b (Printf.sprintf "typedef pn_val %s;\n\n" c)
+        end)
+      bundles;
+    Buffer.contents b
+  in
+  let made f = List.rev g.consts_made |> List.filter (fun m -> List.nth group_files m.first = f) in
+  let consts_of f =
+    let b = Buffer.create 256 in
+    let decls = made f in
+    if decls <> [] then begin
+      Buffer.add_string b "/* 文字列と大きな数。不滅。main が、はじめに中身を入れる */\n";
+      List.iter
+        (fun ty ->
+          let mine = List.filter (fun m -> m.ctype = ty) decls in
+          (match List.filter_map (fun m -> if m.text = None then Some m.cvar else None) mine with
+           | [] -> ()
+           | names -> Buffer.add_string b ("static " ^ ty ^ " " ^ wrap ~indent:4 names ^ ";\n"));
+          (* 名前から中身がわからないものは、隣に書く *)
+          List.iter
+            (fun m -> Option.iter (fun t -> Buffer.add_string b (Printf.sprintf "static %s %s; // %s\n" ty m.cvar t)) m.text)
+            mine)
+        (List.sort_uniq compare (List.map (fun m -> m.ctype) decls));
+      Buffer.add_char b '\n'
+    end;
+    Buffer.contents b
+  in
+  (* 定数を作る関数。ファイルごとに 1 つ *)
+  let consts_fn =
+    List.mapi
+      (fun f file ->
+        if made f = [] then None
+        else if f = main_file then Some "sara_consts"
+        else
+          let base = if file = Srcview.builtin then "std" else String.map (fun c -> if c = '/' then '_' else c) (Filename.remove_extension file) in
+          Some (file_name g (mangle (base ^ "_consts"))))
+      files
+  in
+  let consts_init f =
+    match List.nth consts_fn f with
+    | None -> ""
+    | Some fn ->
+        Printf.sprintf "static void %s(void) {\n%s}\n\n" fn
+          (String.concat "" (List.map (fun m -> Printf.sprintf "  %s = %s;\n" m.cvar m.init) (made f)))
+  in
+  let functions_of f =
+    let b = Buffer.create 4096 in
+    let add = Buffer.add_string b in
+    List.iter2
+      (fun gf (body, heads) ->
+        if gf = f then begin
+          (* 同じ組の中で、書くより前に使う定義の宣言と、値にする形 *)
+          let values l =
+            List.iter (fun (c, (fn : fn), (_, ps)) -> match fn.given with Some n -> add (value_forms c ~bounces:fn.bounces n ps) | None -> ()) l
+          in
+          let early = List.filter (fun (_, (fn : fn), _) -> fn.early || fn.early_value) heads in
+          List.iter (fun (_, _, (head, _)) -> add (head ^ ";\n")) early;
+          let ev, rest = List.partition (fun (_, (fn : fn), _) -> fn.early_value) heads in
+          values ev;
+          if early <> [] then add "\n";
+          let late = List.filter (fun (_, (fn : fn), _) -> fn.given <> None) rest in
+          let body = Buffer.contents body in
+          if late = [] then add body
+          else begin
+            add (String.sub body 0 (String.length body - 1)); (* 最後の空行の前に置く *)
+            values late;
+            add "\n"
+          end
+        end)
+      group_files chunks;
+    Buffer.contents b
+  in
+  let parts =
+    List.mapi (fun f file -> (f, file, types_of f ^ consts_of f ^ functions_of f ^ if f = main_file then "" else consts_init f)) files
+    |> List.filter (fun (f, _, text) -> f = main_file || text <> "")
+  in
+  (* 分けたヘッダーの名前: std/list.sara → std_list.h *)
+  let header_name file =
+    if file = Srcview.builtin then "sara_std.h"
+    else String.map (fun c -> if c = '/' || c = ' ' then '_' else c) (Filename.remove_extension file) ^ ".h"
+  in
+  (* 先に書いたヘッダーのうち、このファイルが使うもの。名前が出てくるかで決める(コメントは見ない) *)
+  let words text =
+    let h = Hashtbl.create 256 in
+    List.iter
+      (fun l ->
+        if not (starts "//" l) then begin
+          let part c = c >= '\x80' || c = '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') in
+          let n = String.length l and i = ref 0 in
+          while !i < n do
+            if part l.[!i] then begin
+              let j = ref !i in
+              while !j < n && part l.[!j] do incr j done;
+              Hashtbl.replace h (String.sub l !i (!j - !i)) ();
+              i := !j
+            end
+            else incr i
+          done
+        end)
+      (lines text);
+    h
+  in
+  let defined f =
+    List.concat (List.map2 (fun gf (gr : group) -> if gf = f then List.map cname gr.defs else []) group_files groups)
+  in
+  let consts_in f = List.map (fun m -> m.cvar) (made f) in
+  let names_in f =
+    List.concat_map (fun (_, i, name, labels) -> if type_file name = f then g.sums.(i - 1).cn :: labels else []) sums
+    @ List.filter_map (fun (n, c) -> if type_file n = f then Some c else None) bundles
+    @ consts_in f
+    @ List.concat_map
+        (fun c -> c :: (match Hashtbl.find_opt g.fns c with Some fn -> value_names c fn.arity | None -> []))
+        (defined f)
+  in
+  let includes f text =
+    let w = words text in
+    List.filter_map
+      (fun (f', file, _) ->
+        if f' >= f then None
+        else if List.exists (Hashtbl.mem w) (names_in f') then begin
+          (* 何を使うのか: 定義、型、文字列 *)
+          let some xs =
+            let shown = List.filteri (fun i _ -> i < 4) xs in
+            String.concat "、" shown ^ if List.length xs > 4 then Printf.sprintf " ほか %d" (List.length xs - 4) else ""
+          in
+          let used = List.filter (Hashtbl.mem w) in
+          let types =
+            List.filter_map
+              (fun (_, i, name, labels) ->
+                let cn = g.sums.(i - 1).cn in
+                if type_file name = f' && used (cn :: labels) <> [] then Some cn else None)
+              sums
+            @ used (List.filter_map (fun (n, c) -> if type_file n = f' then Some c else None) bundles)
+          in
+          let what =
+            String.concat "; "
+              (List.filter (( <> ) "")
+                 [ some (used (defined f')); (if types = [] then "" else "型 " ^ some types);
+                   (if used (consts_in f') = [] then "" else "文字列 " ^ some (used (consts_in f'))) ])
+          in
+          Some (Printf.sprintf "#include \"%s\" // %s\n" (header_name file) what)
+        end
+        else None)
+      parts
+    |> String.concat ""
+  in
+  let headers =
+    if not split then [] else
+    List.filter_map
+      (fun (f, file, text) ->
+        if f = main_file then None
+        else
+          let guard = "SARA_" ^ String.map (fun c -> if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') then Char.uppercase_ascii c else if c >= '\x80' then c else '_') (header_name file) in
+          Some
+            ( header_name file,
+              Printf.sprintf
+                "/* %s を C にしたもの(sara2c が %s から生成。使う定義だけ)\n   // は、元の sara(C ではない)。その下が、同じことをする C。pn_ で始まる言葉は、pn.h にある。\n   関数は全部 static。%s だけが読む */\n#ifndef %s\n#define %s\n\n#include \"pn.h\"\n%s\n%s#endif\n"
+                (if file = Srcview.builtin then "sara の標準" else "さらり " ^ file) source out guard guard (includes f text) text ))
+      parts
+  in
+  let main_text =
+    if split then match List.rev parts with (_, _, t) :: _ -> t | [] -> ""
+    else
+      (* 1 つのファイルなら、元のファイルの切れ目に見出しを付ける *)
+      String.concat ""
+        (List.map
+           (fun (_, file, t) ->
+             if List.length parts = 1 then t
+             else Printf.sprintf "/* ==== %s ==== */\n\n%s" (if file = Srcview.builtin then "sara の標準" else file) t)
+           parts)
+  in
+  if split then add (includes main_file main_text);
+  add
+    (Printf.sprintf
+       "\n/* ==== ここからプログラム: %s ====\n   // は、元の sara(C ではない)。その下が、同じことをする C。\n   pn_ で始まる言葉と、値の持ち主の約束は、pn.h の先頭にある */\n\n"
+       source);
+  add main_text;
+  (* 裏方: 名前、文字列、始まり *)
+  add "/* ---- ここから下は裏方 ---- */\n\n";
+  if sums <> [] then begin
+    add "/* 構成子の番号から、表示に使う名前 */\nstatic const char *sara_ctor_name(uint16_t ctor) {\n  switch (ctor) {\n";
+    List.iter
+      (fun (_, _, name, labels) ->
+        List.iter2 (fun l (c : Prelude.ctor) -> add (Printf.sprintf "  case %s: return %s;\n" l (c_string c.cname))) labels (Prelude.members name))
+      sums;
+    add "  default: return nullptr;\n  }\n}\n\n"
   end;
-  add "\n";
-  List.iter
-    (fun (body, heads) ->
-      (* 同じ組の中で、書くより前に使う定義の宣言と、値にする形 *)
-      let values l = List.iter (fun (c, (f : fn), _) -> add (Printf.sprintf "PN_VALUE_%d(%s)\n" f.arity c)) l in
-      let early = List.filter (fun (_, (f : fn), _) -> f.early || f.early_value) heads in
-      List.iter (fun (_, _, head) -> add (head ^ ";\n")) early;
-      let ev, rest = List.partition (fun (_, (f : fn), _) -> f.early_value) heads in
-      values ev;
-      if early <> [] then add "\n";
-      let late = List.filter (fun (_, (f : fn), _) -> f.as_value) rest in
-      let body = Buffer.contents body in
-      if late = [] then add body
-      else begin
-        add (String.sub body 0 (String.length body - 1)); (* 最後の空行の前に置く *)
-        values late;
-        add "\n"
-      end)
-    chunks;
+  add (consts_init main_file);
   let setup () =
-    add "  pn_init(sara_names);\n";
-    if has_consts then add "  sara_consts();\n";
+    add (if sums = [] then "  pn_init(nullptr);\n" else "  pn_init(sara_ctor_name);\n");
+    List.iter (Option.iter (fun fn -> add (Printf.sprintf "  %s();\n" fn))) consts_fn;
     List.iter (fun s -> add ("  " ^ s ^ "\n")) steps
   in
   match lib with
@@ -1732,12 +2118,11 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?rt ~(source 
         add (Printf.sprintf "\n/* 組やリストを返す関数の *out を手放す */\nvoid %s_free(int64_t *p) { free(p); }\n" modname);
       add "\n/* 試験用: 呼び出しの終わりに残っていた値の数(参照カウントの漏れ)。いつも 0 のはず */\n";
       add (Printf.sprintf "uint64_t %s_leaks(void) { return atomic_load(&pn_lib_leaks); }\n" modname);
-      Buffer.contents b
+      (Buffer.contents b, [])
   | None ->
   (* main は、このプログラムの目次: 値の定義を上から順に計算して、main の値を書く *)
   add "int main(void) {\n";
   setup ();
   add (Printf.sprintf "  pn_print_main(%s);\n" !main_code);
-  List.iter (fun c -> add (Printf.sprintf "  pn_drop(%s);\n" c)) !cleanup;
   add "  return pn_finish();\n}\n";
-  Buffer.contents b
+  (Buffer.contents b, headers)

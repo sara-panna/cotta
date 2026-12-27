@@ -1,30 +1,16 @@
 /* ==== ここからプログラム: loop_and_list.sara ====
-   関数の上の // は、元の sara。pn_ で始まる言葉の説明は、pn_rt.h の先頭にある */
-
-// type 二択 A B := Up A +| Down B;
-enum 二択 : uint8_t { 二択_Up = 1, 二択_Down };
-enum : uint8_t { 上 = 二択_Up, 下 = 二択_Down };
-
-/* 和の番号と、表示に使う構成子の名前 */
-enum : uint8_t { 二択_sum = 1 };
-static const char *const *const sara_names[] = {
-  [二択_sum] = PN_NAMES("Up", "Down"),
-};
-
-/* 型の名前。C にとっては、どれも同じ pn_val */
-typedef pn_val Int, List, Bundle;
+   // は、元の sara(C ではない)。その下が、同じことをする C。
+   pn_ で始まる言葉と、値の持ち主の約束は、pn.h の先頭にある */
 
 // loop : Int => Int => Int;
 // rec loop acc := _ -> n |-> { (n = 0)? -> acc ; else -> (n - 1) -> loop (acc + 2) };
 static Int loop(Int acc, Int n) {
-  for (;;) {
-    if (pn_eq(n, pn_int(0))) {
-      pn_drop(n);
-      return acc;
-    }
+  while (!pn_eq(n, pn_int(0))) {
     n = pn_sub(n, pn_int(1));
     acc = pn_add(acc, pn_int(2));
   }
+  pn_drop(n);
+  return acc;
 }
 
 // sumList : Int* => Int;
@@ -45,8 +31,10 @@ static Bundle sara_main(void) {
   return pn_tuple(loop_out, sumList(pn_list(pn_int(1), pn_int(2), pn_int(3))));
 }
 
+/* ---- ここから下は裏方 ---- */
+
 int main(void) {
-  pn_init(sara_names);
+  pn_init(nullptr);
   pn_print_main(sara_main());
   return pn_finish();
 }

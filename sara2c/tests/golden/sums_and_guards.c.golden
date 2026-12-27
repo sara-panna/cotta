@@ -1,39 +1,18 @@
 /* ==== ここからプログラム: sums_and_guards.sara ====
-   関数の上の // は、元の sara。pn_ で始まる言葉の説明は、pn_rt.h の先頭にある */
+   // は、元の sara(C ではない)。その下が、同じことをする C。
+   pn_ で始まる言葉と、値の持ち主の約束は、pn.h の先頭にある */
 
-// type 二択 A B := Up A +| Down B;
-enum 二択 : uint8_t { 二択_Up = 1, 二択_Down };
 // type 色 := Red +| Green +| Blue;
-enum 色 : uint8_t { 色_Red = 1, 色_Green, 色_Blue };
-enum : uint8_t { 上 = 二択_Up, 下 = 二択_Down };
+typedef pn_val 色;
+enum : uint16_t { 色_Red = PN_CTOR(2), 色_Green, 色_Blue };
 
-/* 和の番号と、表示に使う構成子の名前 */
-enum : uint8_t { 二択_sum = 1, 色_sum };
-static const char *const *const sara_names[] = {
-  [二択_sum] = PN_NAMES("Up", "Down"),
-  [色_sum] = PN_NAMES("Red", "Green", "Blue"),
-};
-
-/* 型の名前。C にとっては、どれも同じ pn_val */
-typedef pn_val Str, 色, Int, Bundle;
-
-/* 文字列と大きな数(起動時に 1 度だけ作る) */
+/* 文字列と大きな数。不滅。main が、はじめに中身を入れる */
 static Str str_Red, str_Green, str_Blue, str_赤, str_ほか, str_負, str_零, str_正;
-static void sara_consts(void) {
-  str_Red = pn_const_str("Red");
-  str_Green = pn_const_str("Green");
-  str_Blue = pn_const_str("Blue");
-  str_赤 = pn_const_str("赤");
-  str_ほか = pn_const_str("ほか");
-  str_負 = pn_const_str("負");
-  str_零 = pn_const_str("零");
-  str_正 = pn_const_str("正");
-}
 
 // 名前 : 色 => Str;
 // 名前 := _ -> { Red |-> "Red" ; Green |-> "Green" ; Blue |-> "Blue" };
 static Str 名前(色 in) {
-  switch (pn_tag_take(in, 色)) {
+  switch (pn_tag_drop(in)) {
   case 色_Red: return str_Red;
   case 色_Green: return str_Green;
   case 色_Blue: return str_Blue;
@@ -44,7 +23,7 @@ static Str 名前(色 in) {
 // 赤か : 色 => Str;
 // 赤か := _ -> { Red |-> "赤" ; else |-> "ほか" };
 static Str 赤か(色 in) {
-  if (pn_is(in, 色, Red)) {
+  if (pn_is(in, 色_Red)) {
     pn_drop(in);
     return str_赤;
   }
@@ -93,15 +72,38 @@ static Int 足す(Int a, Int b) {
 
 // main := ( () -> 色.Green -> 名前 | () -> 色.Blue -> 赤か | (0 - 3) -> 両方 | 12 -> 両方 | 2 -> 足す 3 );
 static Bundle sara_main(void) {
-  Str 名前_out = 名前(pn_new(色, Green));
-  Str 赤か_out = 赤か(pn_new(色, Blue));
+  Str 名前_out = 名前(pn_new(色_Green, pn_unit));
+  Str 赤か_out = 赤か(pn_new(色_Blue, pn_unit));
   Bundle 両方_out = 両方(pn_sub(pn_int(0), pn_int(3)));
   Bundle 両方_out2 = 両方(pn_int(12));
   return pn_tuple(名前_out, 赤か_out, 両方_out, 両方_out2, 足す(pn_int(3), pn_int(2)));
 }
 
+/* ---- ここから下は裏方 ---- */
+
+/* 構成子の番号から、表示に使う名前 */
+static const char *sara_ctor_name(uint16_t ctor) {
+  switch (ctor) {
+  case 色_Red: return "Red";
+  case 色_Green: return "Green";
+  case 色_Blue: return "Blue";
+  default: return nullptr;
+  }
+}
+
+static void sara_consts(void) {
+  str_Red = pn_const_str("Red");
+  str_Green = pn_const_str("Green");
+  str_Blue = pn_const_str("Blue");
+  str_赤 = pn_const_str("赤");
+  str_ほか = pn_const_str("ほか");
+  str_負 = pn_const_str("負");
+  str_零 = pn_const_str("零");
+  str_正 = pn_const_str("正");
+}
+
 int main(void) {
-  pn_init(sara_names);
+  pn_init(sara_ctor_name);
   sara_consts();
   pn_print_main(sara_main());
   return pn_finish();

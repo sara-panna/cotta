@@ -169,6 +169,17 @@ for f in sara2c/tests/saralib/*.sara; do
     if SARALIB=$FIX "$S2C" "$f" -o "$TMP/s.c" 2>"$TMP/ce" && "$cc" -std=c2x -O2 -Wall -Wextra -pedantic -Werror "$TMP/s.c" -o "$TMP/s" 2>"$TMP/cc.err" \
        && [ "$("$TMP/s" 2>&1)" = "$pinned" ]; then ok=$((ok+1)); echo "ok   [さらり $cc] $name"
     else bad=$((bad+1)); echo "FAIL [さらり $cc] $name: $(cat "$TMP/ce" "$TMP/cc.err" | head -3)"; fi
+    # --split: さらりのファイルごとに分けたヘッダーは、1 つだけ読んでも通り、合わせれば同じ結果になる
+    rm -rf "$TMP/ssplit"; mkdir "$TMP/ssplit"; alone=""
+    SARALIB=$FIX "$S2C" --split -o "$TMP/ssplit/s.c" "$f" 2>"$TMP/ce"
+    for h in "$TMP"/ssplit/*.h; do
+      [ "$(basename "$h")" = pn_rt.h ] && continue
+      printf '#include "%s"\nint main(void) { return 0; }\n' "$h" >"$TMP/h.c"
+      "$cc" -std=c2x -fsyntax-only -Wall -Wextra -pedantic -Werror "$TMP/h.c" 2>"$TMP/cc.err" || alone="$alone $(basename "$h")"
+    done
+    if [ -z "$alone" ] && "$cc" -std=c2x -O2 -Wall -Wextra -pedantic -Werror "$TMP/ssplit/s.c" -o "$TMP/s" 2>"$TMP/cc.err" \
+       && [ "$("$TMP/s" 2>&1)" = "$pinned" ]; then ok=$((ok+1)); echo "ok   [さらり --split $cc] $name"
+    else bad=$((bad+1)); echo "FAIL [さらり --split $cc] $name:$alone $(cat "$TMP/ce" "$TMP/cc.err" | head -3)"; fi
   done
 done
 for f in sara2c/tests/saralib/errors/*.sara; do
@@ -183,7 +194,7 @@ for f in sara2c/tests/saralib/errors/*.sara; do
     bad=$((bad+1)); echo "FAIL [さらり compile-error] $name"; echo "   期待: $want"; echo "   isara: $e1"; echo "   sara2c: $e2"
   fi
 done
-# 生成した C の見た目のテスト。golden/*.sara を変換して、ランタイム(pn_rt.h)より後ろの部分が
+# 生成した C の見た目のテスト。golden/*.sara を変換して、ランタイム(pn.h と pn_rt.h)より後ろの部分が
 # golden/*.c.golden と同じこと(生成器を変えて見た目が変わるときは、差分を読んでから
 # UPDATE_GOLDEN=1 sh sara2c/tests/run.sh で書き直す)。動かした結果も stage0 と同じこと。
 for f in sara2c/tests/golden/*.sara; do
@@ -196,12 +207,16 @@ for f in sara2c/tests/golden/*.sara; do
   if [ -n "${UPDATE_GOLDEN:-}" ]; then cp "$TMP/g.part" "$gold"; fi
   if cmp -s "$TMP/g.part" "$gold"; then ok=$((ok+1)); echo "ok   [見た目] $name"
   else bad=$((bad+1)); echo "FAIL [見た目] $name: 生成した C が $gold と違います"; diff -u "$gold" "$TMP/g.part" | head -20; fi
-  # --split: ランタイムを pn_rt.h に分けても、プログラムの部分は同じ(下で、分けたほうもビルドする)
-  mkdir -p "$TMP/split"
+  # --split: ランタイムは pn.h と pn_rt.h に、読み込んださらりは元のファイルごとのヘッダーに分ける。
+  # ランタイムのほかを並べたものが golden/*.split.golden と同じこと(下で、分けたほうもビルドする)
+  rm -rf "$TMP/split"; mkdir -p "$TMP/split"
   "$S2C" --split -o "$TMP/split/g.c" "$f"
-  if sed -n '/^\/\* ==== ここからプログラム/,$p' "$TMP/split/g.c" | cmp -s - "$gold" && cmp -s "$TMP/split/pn_rt.h" sara2c/pn_rt.h; then
+  sgold=${f%.sara}.split.golden
+  for h in "$TMP"/split/*; do case $h in */pn.h|*/pn_rt.h) ;; *) echo "---- $(basename "$h")"; cat "$h" ;; esac; done >"$TMP/split.part"
+  if [ -n "${UPDATE_GOLDEN:-}" ]; then cp "$TMP/split.part" "$sgold"; fi
+  if cmp -s "$TMP/split.part" "$sgold" && cmp -s "$TMP/split/pn.h" sara2c/pn.h && cmp -s "$TMP/split/pn_rt.h" sara2c/pn_rt.h; then
     ok=$((ok+1)); echo "ok   [見た目 --split] $name"
-  else bad=$((bad+1)); echo "FAIL [見た目 --split] $name"; fi
+  else bad=$((bad+1)); echo "FAIL [見た目 --split] $name"; diff -u "$sgold" "$TMP/split.part" | head -20; fi
   want=$("$ISARA" "$f" 2>&1)
   for cc in ${CCS:-gcc clang}; do
     command -v "$cc" >/dev/null 2>&1 || continue
