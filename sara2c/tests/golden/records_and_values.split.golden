@@ -1,0 +1,142 @@
+---- g.c
+/* sara2c が records_and_values.sara から生成した ISO C23 のコード */
+/* ビルド: cc -std=c2x -O2 g.c -o g */
+
+#include "pn.h"
+#include "sara_std.h" // map
+
+/* ==== ここからプログラム: records_and_values.sara ====
+   // は、元の sara(C ではない)。その下が、同じことをする C。
+   pn_ で始まる言葉と、値の持ち主の約束は、pn.h の先頭にある */
+
+// type 点 := 点 (Int | Int);
+typedef pn_val 点;
+enum : uint16_t { 点_点 = PN_CTOR(2) };
+
+// type 形 := 円 点 Int +| 多角形 点*;
+typedef pn_val 形;
+enum : uint16_t { 形_円 = PN_CTOR(3), 形_多角形 };
+
+/* 文字列と大きな数。不滅。main が、はじめに中身を入れる */
+static Str str_偶数, str_奇数;
+
+// 動かす : Int => 点 => 点;
+// 動かす d := _ -> { 点(x | y) |-> (x + d | y) -> 点.点 };
+static 点 動かす(Int d, 点 in) {
+  Int x, y;
+  pn_open(pn_unwrap_as(in, 点_点), &x, &y);
+  return pn_new(点_点, pn_tuple(pn_add(x, d), y));
+}
+static pn_val 動かす_arg2(pn_obj *self, 点 in) { return 動かす(pn_take(self, 0), in); }
+
+// 頂点 : 形 => 点*;
+// 頂点 := _ -> { 円(中心 | 半径) |-> <中心, 中心 -> 動かす 半径> ; 多角形(ps) |-> ps };
+static List 頂点(形 in) {
+  switch (pn_tag(in)) {
+  case 形_円: {
+    点 中心; Int 半径;
+    pn_open(pn_unwrap(in), &中心, &半径);
+    点 tmp = pn_dup(中心);
+    return pn_list(tmp, 動かす(半径, 中心));
+  }
+  case 形_多角形: return pn_unwrap(in);
+  default: pn_fail("合う枝がありません");
+  }
+}
+
+static pn_bounce 偶数か(Int in);
+static pn_bounce 奇数か(Int in);
+
+// rec 偶数か : Int => Str
+// and 奇数か : Int => Str;
+// 偶数か := _ -> { (_ = 0)? -> "偶数" ; else -> (_ - 1) -> 奇数か };
+static pn_bounce 偶数か(Int in) {
+  if (pn_eq(in, pn_int(0))) {
+    pn_drop(in);
+    return str_偶数;
+  }
+  return pn_tail(奇数か, pn_sub(in, pn_int(1)));
+}
+
+// 奇数か := _ -> { (_ = 0)? -> "奇数" ; else -> (_ - 1) -> 偶数か };
+static pn_bounce 奇数か(Int in) {
+  if (pn_eq(in, pn_int(0))) {
+    pn_drop(in);
+    return str_奇数;
+  }
+  return pn_tail(偶数か, pn_sub(in, pn_int(1)));
+}
+static pn_bounce 偶数か_arg1(pn_obj *, Int in) { return 偶数か(in); }
+static pn_obj 偶数か_value = PN_FUN_VALUE(偶数か_arg1);
+
+// 三角 := <(0 | 0) -> 点.点, (4 | 0) -> 点.点, (0 | 3) -> 点.点>;
+static List 三角; /* 不滅。何度渡してもよい */
+static List 三角_init(void) {
+  return pn_list(
+      pn_new(点_点, pn_tuple(pn_int(0), pn_int(0))),
+      pn_new(点_点, pn_tuple(pn_int(4), pn_int(0))),
+      pn_new(点_点, pn_tuple(pn_int(0), pn_int(3))));
+}
+
+// main := ( 三角 -> 形.多角形 -> 頂点 -> map (動かす 10)
+//         | (1 | 2) -> 点.点 -> (c) |-> (c | 5) -> 形.円 -> 頂点
+//         | <2, 3> -> map 偶数か );
+static Bundle sara_main(void) {
+  List x = 頂点(pn_new(形_多角形, 三角));
+  List map_out = map(pn_closure(動かす_arg2, pn_int(10)), x);
+  点 c = pn_new(点_点, pn_tuple(pn_int(1), pn_int(2)));
+  List 頂点_out = 頂点(pn_new(形_円, pn_tuple(c, pn_int(5))));
+  return pn_tuple(map_out, 頂点_out, map(&偶数か_value, pn_list(pn_int(2), pn_int(3))));
+}
+
+/* ---- ここから下は裏方 ---- */
+
+/* 構成子の番号から、表示に使う名前 */
+static const char *sara_ctor_name(uint16_t ctor) {
+  switch (ctor) {
+  case 点_点: return "点";
+  case 形_円: return "円";
+  case 形_多角形: return "多角形";
+  default: return nullptr;
+  }
+}
+
+static void sara_consts(void) {
+  str_偶数 = pn_const_str("偶数");
+  str_奇数 = pn_const_str("奇数");
+}
+
+int main(void) {
+  pn_init(sara_ctor_name);
+  sara_consts();
+  三角 = pn_keep(三角_init());
+  pn_print_main(sara_main());
+  return pn_finish();
+}
+
+/* ランタイムの中身。別にコンパイルせず、ここで 1 つにまとめる(小さな関数が、上のプログラムに展開されるように) */
+#include "pn_rt.c"
+---- sara_std.h
+/* sara の標準 を C にしたもの(sara2c が records_and_values.sara から生成。使う定義だけ)
+   // は、元の sara(C ではない)。その下が、同じことをする C。pn_ で始まる言葉は、pn.h にある。
+   関数は全部 static。g.c だけが読む */
+#ifndef SARA_SARA_STD_H
+#define SARA_SARA_STD_H
+
+#include "pn.h"
+
+// rec map : (A => B) => [A* => B*];
+// rec map f := _ -> (:)? -> { Up(h | t) |-> ((h -> f) | (t -> map f)) -> (:) ; Down |-> <> };
+static List map(Fun f, List in) {
+  if (pn_list_nonempty(in)) {
+    pn_val h; List t;
+    pn_uncons(in, &h, &t);
+    pn_val f_out = pn_apply(pn_dup(f), h);
+    return pn_cons(f_out, map(f, t));
+  }
+  pn_drop(in);
+  pn_drop(f);
+  return pn_nil;
+}
+
+#endif

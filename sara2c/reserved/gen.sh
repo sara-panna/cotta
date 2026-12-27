@@ -1,13 +1,14 @@
 #!/bin/sh
-# pn_rt.h(とそれが読むヘッダー)がファイルの水準で宣言する名前と、マクロの名前を書き出す。
+# pn.h と pn_rt.c(とそれが読むヘッダー)がファイルの水準で宣言する名前と、マクロの名前を書き出す。
 # sara2c は、生成する C の名前がこれとぶつからないようにする(ぶつかれば後ろに _ をつける)。
-# pn_rt.h のインクルードを変えたら、もう一度走らせる: sh sara2c/reserved/gen.sh
+# そのインクルードを変えたら、もう一度走らせる: sh sara2c/reserved/gen.sh
 # 要るもの: clang と python3
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cp "$here/../pn_rt.h" "$tmp/pn_rt.c"
+cp "$here/../pn.h" "$here/../pn_rt.c" "$tmp/"
+echo '#include "pn_rt.c"' > "$tmp/all.c"
 cat > "$tmp/decls.py" <<'PY'
 import json, sys
 names = set()
@@ -23,5 +24,5 @@ for n in sorted(names):
     if not n.startswith("_"):
         print(n)
 PY
-clang -std=c2x -fsyntax-only -Xclang -ast-dump=json "$tmp/pn_rt.c" | python3 -I "$tmp/decls.py" > "$here/decls.txt"
-clang -std=c2x -dM -E "$tmp/pn_rt.c" | awk '{ print $2 }' | sed 's/(.*//' | grep -v '^_' | LC_ALL=C sort -u > "$here/macros.txt"
+clang -std=c2x -fsyntax-only -Xclang -ast-dump=json "$tmp/all.c" | python3 -I "$tmp/decls.py" > "$here/decls.txt"
+clang -std=c2x -dM -E "$tmp/all.c" | awk '{ print $2 }' | sed 's/(.*//' | grep -v '^_' | LC_ALL=C sort -u > "$here/macros.txt"

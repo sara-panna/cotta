@@ -1,58 +1,29 @@
-/* 1 番目と 2 番目の構成子(Up と Down)の名前 */
-enum : uint8_t { PN_UP = PN_TAG_1, PN_DOWN = PN_TAG_2 };
-enum : uint8_t { 上 = PN_UP, 下 = PN_DOWN };
+/* ==== ここからプログラム: sums_and_guards.sara ====
+   // は、元の sara(C ではない)。その下が、同じことをする C。
+   pn_ で始まる言葉と、値の持ち主の約束は、pn.h の先頭にある */
 
-/* ---- 定数と大域変数 ---- */
-static pn_val str_Red;
-static pn_val str_Green;
-static pn_val str_Blue;
-static pn_val str_赤;
-static pn_val str_ほか;
-static pn_val int_0;
-static pn_val str_負;
-static pn_val str_零;
-static pn_val str_正;
-static pn_val int_10;
-static pn_val int_3;
-static pn_val int_12;
-static pn_val int_2;
-static pn_val 名前;
-static pn_val 赤か;
-static pn_val sign;
-static pn_val 両方;
-static pn_val 足す;
-static pn_val main_value; /* main */
+// type 色 := Red +| Green +| Blue;
+typedef pn_val 色;
+enum : uint16_t { 色_Red = PN_CTOR(2), 色_Green, 色_Blue };
 
-/* ---- 直接呼ぶ関数の宣言 ---- */
-static pn_val 足す_direct(pn_obj *, pn_val);
+/* 文字列と大きな数。不滅。main が、はじめに中身を入れる */
+static Str str_Red, str_Green, str_Blue, str_赤, str_ほか, str_負, str_零, str_正;
 
-/* ---- 宣言した和の構成子の番号 ---- */
-enum PN_AUTOGEN_色_RED_色_GREEN_色_BLUE : uint32_t { PN_色_RED = 1, PN_色_GREEN = 2, PN_色_BLUE = 3 };
-
-/* ---- 関数 ---- */
-
-static pn_val 名前_fn(pn_obj *, pn_val in) {
-  pn_check_sum(in, 2);
-  switch (pn_tag(in)) {
-  case PN_色_RED: {
-    pn_drop(in);
-    return str_Red;
-  }
-  case PN_色_GREEN: {
-    pn_drop(in);
-    return str_Green;
-  }
-  case PN_色_BLUE: {
-    pn_drop(in);
-    return str_Blue;
-  }
+// 名前 : 色 => Str;
+// 名前 := _ -> { Red |-> "Red" ; Green |-> "Green" ; Blue |-> "Blue" };
+static Str 名前(色 in) {
+  switch (pn_tag_drop(in)) {
+  case 色_Red: return str_Red;
+  case 色_Green: return str_Green;
+  case 色_Blue: return str_Blue;
   default: pn_fail("合う枝がありません");
   }
 }
 
-static pn_val 赤か_fn(pn_obj *, pn_val in) {
-  (void)pn_tag(in);
-  if (pn_is(in, 2, 1)) {
+// 赤か : 色 => Str;
+// 赤か := _ -> { Red |-> "赤" ; else |-> "ほか" };
+static Str 赤か(色 in) {
+  if (pn_is(in, 色_Red)) {
     pn_drop(in);
     return str_赤;
   }
@@ -60,90 +31,82 @@ static pn_val 赤か_fn(pn_obj *, pn_val in) {
   return str_ほか;
 }
 
-static pn_val sign_fn(pn_obj *, pn_val in) {
-  bool c = pn_lt_b(pn_dup(in), int_0);
-  bool c2 = pn_eq_b(in, int_0);
-  if ((int)c + (int)c2 > 1) pn_fail("2つの条件が同時に成り立ちました");
-  if (c) {
+// sign : Int => Str;
+// sign := _ -> {
+//   (_ < 0)? -> "負" ;
+//   (_ = 0)? -> "零" ;
+//   else -> "正"
+// };
+static Str sign(Int in) {
+  if (pn_lt(in, pn_int(0))) {
+    pn_drop(in);
     return str_負;
-  } else if (c2) {
+  }
+  if (pn_eq(in, pn_int(0))) {
+    pn_drop(in);
     return str_零;
   }
+  pn_drop(in);
   return str_正;
 }
 
-static pn_val 両方_fn(pn_obj *, pn_val n) {
-  pn_val tmp = pn_apply(pn_dup(sign), pn_dup(n));
+// 両方 : Int => (Str | Int);
+// 両方 := _ -> n |-> ( n -> sign | n -> (_ < 10)? -> { Up(x) |-> x ; Down |-> 10 } );
+static Bundle 両方(Int n) {
+  Str sign_out = sign(pn_dup(n));
   pn_val r;
-  if (pn_lt_b(pn_dup(n), int_10)) {
+  if (pn_lt(n, pn_int(10))) {
     r = n;
   } else {
-    r = int_10;
+    r = pn_int(10);
     pn_drop(n);
   }
-  return pn_tuple(2, (pn_val[]){ tmp, r });
+  return pn_tuple(sign_out, r);
 }
 
-static pn_val 足す_direct(pn_obj *clo, pn_val b) {
-  pn_val a = pn_take(clo, 0);
+// 足す : Int => Int => Int;
+// 足す := _ -> a |-> fn [ b |-> a + b ];
+static Int 足す(Int a, Int b) {
   return pn_add(a, b);
 }
 
-static pn_val 足す_fn(pn_obj *, pn_val a) {
-  return pn_closure(足す_direct, 1, (pn_val[]){ a });
+// main := ( () -> 色.Green -> 名前 | () -> 色.Blue -> 赤か | (0 - 3) -> 両方 | 12 -> 両方 | 2 -> 足す 3 );
+static Bundle sara_main(void) {
+  Str 名前_out = 名前(pn_new(色_Green, pn_unit));
+  Str 赤か_out = 赤か(pn_new(色_Blue, pn_unit));
+  Bundle 両方_out = 両方(pn_sub(pn_int(0), pn_int(3)));
+  Bundle 両方_out2 = 両方(pn_int(12));
+  return pn_tuple(名前_out, 赤か_out, 両方_out, 両方_out2, 足す(pn_int(3), pn_int(2)));
+}
+
+/* ---- ここから下は裏方 ---- */
+
+/* 構成子の番号から、表示に使う名前 */
+static const char *sara_ctor_name(uint16_t ctor) {
+  switch (ctor) {
+  case 色_Red: return "Red";
+  case 色_Green: return "Green";
+  case 色_Blue: return "Blue";
+  default: return nullptr;
+  }
 }
 
 static void sara_consts(void) {
-  str_Red = pn_const_str("Red", 3);
-  str_Green = pn_const_str("Green", 5);
-  str_Blue = pn_const_str("Blue", 4);
-  str_赤 = pn_const_str("赤", 3);
-  str_ほか = pn_const_str("ほか", 6);
-  int_0 = pn_const_int(INT64_C(0));
-  str_負 = pn_const_str("負", 3);
-  str_零 = pn_const_str("零", 3);
-  str_正 = pn_const_str("正", 3);
-  int_10 = pn_const_int(INT64_C(10));
-  int_3 = pn_const_int(INT64_C(3));
-  int_12 = pn_const_int(INT64_C(12));
-  int_2 = pn_const_int(INT64_C(2));
+  str_Red = pn_const_str("Red");
+  str_Green = pn_const_str("Green");
+  str_Blue = pn_const_str("Blue");
+  str_赤 = pn_const_str("赤");
+  str_ほか = pn_const_str("ほか");
+  str_負 = pn_const_str("負");
+  str_零 = pn_const_str("零");
+  str_正 = pn_const_str("正");
 }
-
-static void sara_init(void) {
-  名前 = pn_closure(名前_fn, 0, nullptr);
-  赤か = pn_closure(赤か_fn, 0, nullptr);
-  sign = pn_closure(sign_fn, 0, nullptr);
-  両方 = pn_closure(両方_fn, 0, nullptr);
-  足す = pn_closure(足す_fn, 0, nullptr);
-  pn_val tmp = pn_apply(pn_dup(名前), pn_inject(2, 2, pn_unit));
-  pn_val tmp2 = pn_apply(pn_dup(赤か), pn_inject(2, 3, pn_unit));
-  pn_val tmp3 = pn_apply(pn_dup(両方), pn_sub(int_0, int_3));
-  pn_val tmp4 = pn_apply(pn_dup(両方), int_12);
-  main_value = pn_tuple(5, (pn_val[]){ tmp, tmp2, tmp3, tmp4, pn_direct(足す_direct, 1, (pn_val[]){ int_3 }, int_2) });
-}
-
-static void sara_cleanup(void) {
-  pn_drop(名前);
-  pn_drop(赤か);
-  pn_drop(sign);
-  pn_drop(両方);
-  pn_drop(足す);
-  pn_drop(main_value);
-}
-
-/* ---- 構成子の名前の表(和ごと。0 番目は使わない) ---- */
-static const char *const pn_names_1[] = { nullptr, "Up", "Down" };
-static const char *const pn_names_2[] = { nullptr, "Red", "Green", "Blue" };
 
 int main(void) {
-  pn_sum_names[1] = pn_names_1;
-  pn_sum_names[2] = pn_names_2;
-  pn_init();
+  pn_init(sara_ctor_name);
   sara_consts();
-  sara_init();
-  fputs("main = ", stdout);
-  pn_show(stdout, main_value);
-  fputc('\n', stdout);
-  sara_cleanup();
+  pn_print_main(sara_main());
   return pn_finish();
 }
+
+/* ==== プログラムはここまで。ここから下はランタイムの中身(pn_rt.c) ==== */

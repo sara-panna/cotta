@@ -1,0 +1,49 @@
+---- g.c
+/* sara2c が loop_and_list.sara から生成した ISO C23 のコード */
+/* ビルド: cc -std=c2x -O2 g.c -o g */
+
+#include "pn.h"
+
+/* ==== ここからプログラム: loop_and_list.sara ====
+   // は、元の sara(C ではない)。その下が、同じことをする C。
+   pn_ で始まる言葉と、値の持ち主の約束は、pn.h の先頭にある */
+
+// loop : Int => Int => Int;
+// rec loop acc := _ -> n |-> { (n = 0)? -> acc ; else -> (n - 1) -> loop (acc + 2) };
+static Int loop(Int acc, Int n) {
+  while (!pn_eq(n, pn_int(0))) {
+    n = pn_sub(n, pn_int(1));
+    acc = pn_add(acc, pn_int(2));
+  }
+  pn_drop(n);
+  return acc;
+}
+
+// sumList : Int* => Int;
+// rec sumList := _ -> (:)? -> { Up(h | t) |-> h + (t -> sumList) ; Down |-> 0 };
+static Int sumList(List in) {
+  if (pn_list_nonempty(in)) {
+    Int h; List t;
+    pn_uncons(in, &h, &t);
+    return pn_add(h, sumList(t));
+  }
+  pn_drop(in);
+  return pn_int(0);
+}
+
+// main := ( 10 -> loop 0 | <1, 2, 3> -> sumList );
+static Bundle sara_main(void) {
+  Int loop_out = loop(pn_int(0), pn_int(10));
+  return pn_tuple(loop_out, sumList(pn_list(pn_int(1), pn_int(2), pn_int(3))));
+}
+
+/* ---- ここから下は裏方 ---- */
+
+int main(void) {
+  pn_init(nullptr);
+  pn_print_main(sara_main());
+  return pn_finish();
+}
+
+/* ランタイムの中身。別にコンパイルせず、ここで 1 つにまとめる(小さな関数が、上のプログラムに展開されるように) */
+#include "pn_rt.c"

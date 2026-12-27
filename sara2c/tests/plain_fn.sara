@@ -1,0 +1,53 @@
+(* 定義をふつうの C の関数にしたときに、まちがえやすい所。値として渡す、一部だけ渡す、多めに渡す、
+   引数の入れ替わる自分への末尾呼び出し、使わない引数、9 個以上の引数、17 個以上の束とリスト *)
+add : Int => Int => Int => Int;
+add a b c := a * 100 + b * 10 + c;
+(* 引数が入れ替わる。上書きする前に、古い値を取っておく *)
+swap : Int => A => A => (A | A);
+rec swap n x y := { (n = 0)? -> (x | y) ; else -> swap (n - 1) y x };
+rotate : Str => Str => Str => Int => (Str | Str | Str);
+rec rotate a b c := _ -> n |-> { (n = 0)? -> (a | b | c) ; else -> (n - 1) -> rotate b c a };
+(* 同じ引数を 2 度使う、前の引数を後の引数が読む *)
+grow : Int* => Int* => Int => (Int* | Int*);
+rec grow xs ys := _ -> n |-> { (n = 0)? -> (xs | ys) ; else -> (n - 1) -> grow ((n | ys) -> (:)) xs };
+twice : Int* => Int* => Int => (Int* | Int*);
+rec twice xs ys := _ -> n |-> { (n = 0)? -> (xs | ys) ; else -> (n - 1) -> twice xs xs };
+(* 使わない引数を持ち回る *)
+skip : A => B => Int => Int;
+rec skip a b := _ -> n |-> { (n = 0)? -> 7 ; else -> (n - 1) -> skip a b };
+nine : Int => Int => Int => Int => Int => Int => Int => Int => Int => Int;
+nine a b c d e f g h := _ -> i |-> a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + i * 9;
+ten : Int => Int => Int => Int => Int => Int => Int => Int => Int => Int => Int;
+rec ten a b c d e f g h i := _ -> n |-> { (n = 0)? -> a + b * 2 + h * 8 + i * 9 ; else -> (n - 1) -> ten b c d e f g h i a };
+(* 関数を返す定義。引数を多めに渡す *)
+choose : Int => Int => Int;
+choose := _ -> n |-> { (n = 0)? -> add 0 1 ; else -> add 1 n };
+(* 組の仲間を、値として渡す。名前のない関数の中から、自分の組を呼ぶ *)
+rec ping : Int => Int* => Int*
+and pong : Int => Int* => Int*
+and each : Int => Int => Int;
+ping n := _ -> xs |-> { (n = 0)? -> xs ; else -> xs -> map (each n) -> pong (n - 1) };
+pong n := _ -> xs |-> { (n = 0)? -> xs ; else -> (n | xs) -> (:) -> ping (n - 1) };
+each n := _ -> k |-> { (k = 0)? -> n ; else -> <k> -> map (fn [ j |-> 0 -> each (n + j) ]) -> fold_left 0 (fn [ (h | r) |-> h + r ]) };
+(* C の名前とぶつかりうる名前 *)
+add_with1 : Int => Int;
+add_with1 := _ -> _ + 1;
+int : Int => Int;
+int main_value := main_value * 2;
+at9 : (Int => Int) => Int;
+at9 f := 9 -> f;
+main := ( add 1 2 3
+        | <1, 2, 3> -> map (add 4 5)
+        | <1, 2, 3> -> map (add 4) -> map at9
+        | (swap 3 "x" "y" | swap 4 "x" "y")
+        | 100_001 -> rotate "a" "b" "c"
+        | (5 -> grow <> <0> | 3 -> twice <1> <2>)
+        | 3 -> skip <1, 2> "s"
+        | 9 -> nine 1 2 3 4 5 6 7 8
+        | <9, 8> -> map (nine 1 2 3 4 5 6 7 8)
+        | 10 -> ten 1 2 3 4 5 6 7 8 9
+        | (5 -> choose 0 | 5 -> choose 7)
+        | <0, 1, 2> -> ping 4
+        | (1 -> add_with1 -> int | <3> -> map add_with1 | <3> -> map int)
+        | <1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17>
+        );

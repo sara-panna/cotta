@@ -1,0 +1,10 @@
+(* 元の sara を C のコメントに並べても、C が壊れないこと。行の終わりの \\、閉じかっこに見える */、
+   見えない書式文字、main より下の定義、main を読む定義、行の途中のコメント *)
+type EOF := NULL Int +| Red' (Int | Int) +| Int;
+f : EOF => Int;
+f := _ -> { NULL(x) |-> x (* ここで行が終わる \
+  *) ; Red'(a | b) |-> a * b (* // /* */ ??/
+  *) ; Int |-> 0 };
+main := ( 3 -> EOF.NULL -> f | (4 | 5) -> EOF.Red' -> f | () -> EOF.Int -> f | "‮逆‬" );
+after := main;
+base := <1, 2>;
