@@ -406,9 +406,9 @@ let sum_of g id =
   g.sums.(id - 1)
 let ctor_name (s : sum) tag = List.assoc tag s.ctors
 
-(* 構成子の C の名前: 色_Red。最初の和(標準の二択)だけは、pn.h が決めた 上 と 下(標準の別名と同じ)で書く。
+(* 構成子の C の名前: 色_Red。最初の和(標準の二択)だけは、pn.h が決めた Up と Down で書く(表示や、上に並べる sara と同じ字)。
    作るときも分けるときも、この 1 つの名前を使う *)
-let label g id tag = if id = sum1 then if tag = tag1 then "上" else "下" else let s = sum_of g id in s.cn ^ "_" ^ ctor_name s tag
+let label g id tag = if id = sum1 then if tag = tag1 then "Up" else "Down" else let s = sum_of g id in s.cn ^ "_" ^ ctor_name s tag
 
 (* ---- 定数 ----
    小さい Int と Char は、即値なので、使うところにそのまま書く(どの大きさのポインタでも箱にならない範囲)。
@@ -1125,8 +1125,8 @@ and branch g fc env ~res e =
   | _ -> assert false
 (* 和を受けて、構成子ごとに枝を分ける。
    標準の二択(Up と Down)の 2 枝なら if / else、それ以外は switch。
-   Up / Down の枝は、C では 上 / 下 と書く。宣言した和の枝は 色_Red のように書く。
-   定数を左に置く(どの行も聞いているのは同じ札だから、上か下かを目で拾いやすい)。
+   Up / Down の枝は、C でも Up / Down と書く。宣言した和の枝は 色_Red のように書く。
+   定数を左に置く(どの行も聞いているのは同じ札だから、Up か Down かを目で拾いやすい)。
    末尾の位置では、どの枝も return するので、最後の枝は else に入れずに続けて書く *)
 and switch g fc env ~res s arms e =
   match arms, e with
@@ -1615,7 +1615,7 @@ let generate ?(lib : (string * export list) option) ?(par = false) ?(split = fal
   let free n = not (bad_file n || Hashtbl.mem all_names n) in
   (* pn.h が決めている名前 *)
   let base = base_types @ [ "List"; "Bundle"; "Fun"; "Unit" ] in
-  List.iter reserve ([ "上"; "下"; "二択" ] @ base);
+  List.iter reserve ([ "Up"; "Down"; "二択" ] @ base);
   (match Prelude.sums () with
    | s :: _ when List.map (fun (c : Prelude.ctor) -> c.cname) (Prelude.members s) = [ "Up"; "Down" ] -> ()
    | _ -> error "標準の二択が、pn.h と違います");

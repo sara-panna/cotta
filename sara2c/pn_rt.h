@@ -2075,7 +2075,7 @@ PN_API void pn_show(FILE *o, pn_val v) {
     case PN_INJECT: {
       /* 構成子の名前は、生成するコードが作った関数から。なければ「タグ3」のように番号 */
       uint16_t ctor = pn_tag(v);
-      const char *nm = ctor == 上 ? "Up" : ctor == 下 ? "Down" : pn_ctor_name != nullptr ? pn_ctor_name(ctor) : nullptr;
+      const char *nm = ctor == Up ? "Up" : ctor == Down ? "Down" : pn_ctor_name != nullptr ? pn_ctor_name(ctor) : nullptr;
       if (nm) fprintf(o, "%s ", nm);
       else fprintf(o, "タグ%u ", (unsigned)v->tag);
       pn_show(o, v->f[0]);

@@ -36,7 +36,7 @@ typedef pn_val Byte, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, F
 typedef pn_val List;           /* リスト <a, b, c> */
 typedef pn_val Bundle, Unit;   /* 束 (a | b | c) と、中身のない束 () */
 typedef pn_val Fun;            /* 関数の値 */
-typedef pn_val 二択;           /* 上 か 下 のどちらか(下の「構成子」) */
+typedef pn_val 二択;           /* Up か Down のどちらか(下の「構成子」) */
 
 /* ---- 値を作る。中身に渡した値は、作ったもののものになる ---- */
 
@@ -53,9 +53,9 @@ static pn_val pn_new(uint16_t ctor, pn_val x);    /* 構成子の札を付ける
    enum { Order_Cash = PN_CTOR(3), Order_Card, … } は、3 番目の型の、1 つ目、2 つ目 … の構成子の番号 */
 #define PN_CTOR(type) ((type) << 8 | 1)
 
-/* どの型より先に決めてある二択。上 は「成り立つ、うまくいった」、下 は「そうでない」(sara では Up と Down)。
-   失敗するかもしれない関数は、pn_new(上, 答え) か pn_new(下, わけ) を返す */
-enum : uint16_t { 上 = PN_CTOR(1), 下 };
+/* どの型より先に決めてある二択。Up は「成り立つ、うまくいった」、Down は「そうでない」(sara では 上 と 下 とも書く)。
+   失敗するかもしれない関数は、pn_new(Up, 答え) か pn_new(Down, わけ) を返す */
+enum : uint16_t { Up = PN_CTOR(1), Down };
 
 /* ---- 持ち主を増やす、減らす ---- */
 

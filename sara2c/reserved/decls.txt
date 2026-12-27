@@ -12,6 +12,7 @@ CLD_KILLED
 CLD_STOPPED
 CLD_TRAPPED
 Char
+Down
 FILE
 FPE_CONDTRAP
 FPE_FLTDIV
@@ -120,6 +121,7 @@ UInt32
 UInt64
 UInt8
 Unit
+Up
 a64l
 abort
 abs
@@ -624,6 +626,4 @@ wcstombs
 wcstoumax
 wctomb
 write
-上
-下
 二択
